@@ -131,7 +131,10 @@ pub(crate) mod log_excerpt;
 pub(crate) mod test_http;
 
 // A loopback address that refuses connections, for the transport-failure tests.
-#[cfg(all(test, any(feature = "alpaca", feature = "hyperliquid")))]
+#[cfg(all(
+    test,
+    any(feature = "alpaca", feature = "hyperliquid", feature = "ibkr")
+))]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 pub(crate) mod test_refusing;
 

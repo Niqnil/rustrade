@@ -8582,10 +8582,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_refused_account_stream_connection_says_so() {
-            // Bound and never listening, so that the port refuses and no other test can take it.
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-            let address = socket.local_addr().unwrap();
+            let (_socket, address) = crate::client::test_refusing::refusing_addr();
             let refusal = std::net::TcpStream::connect(address).unwrap_err();
             let mut config = config_with(NetworkOptions::default());
             config.ws_url_override = Some(format!("ws://{address}"));

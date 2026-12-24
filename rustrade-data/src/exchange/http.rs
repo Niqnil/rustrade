@@ -201,8 +201,9 @@ pub(crate) mod refused_test {
     /// words for the refusal: the innermost cause of a request there, which a `reqwest::Error`'s
     /// own message leaves out.
     ///
-    /// The socket is bound and never listens, so the port refuses while the socket lives. Keep it
-    /// until the request has failed: once it is dropped, another test's server may take the port.
+    /// The socket is bound and never listens, so Linux refuses a connection to the port while the
+    /// socket lives; another system may leave it unanswered instead. Keep the socket until the
+    /// request has failed: once it is dropped, another test's server may take the port.
     pub(crate) fn refusing_server() -> (TcpSocket, String, String) {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
