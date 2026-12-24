@@ -5148,7 +5148,10 @@ impl SimulatedVenue {
                 self.margin_effect(None)
             });
         let band = self.band_limit(&order.key.instrument, order.side);
-        if let Some((price, liquidity)) = self.estimate(&proposed, band, Some(&market), reference)
+        // Asked first, so that the fill model prices nothing for an account of any other kind.
+        if self.stock_margin().is_some()
+            && let Some((price, liquidity)) =
+                self.estimate(&proposed, band, Some(&market), reference)
             && self
                 .check_stock_margin_at(&proposed, terms, Some(&market), price, liquidity)
                 .is_err()
@@ -12018,8 +12021,9 @@ struct Replacing<'a> {
     /// What is held against it, or `None` for one seeded through `initial_state`.
     reservation: Option<&'a Reservation>,
     /// For an order held for a market and now released to one, which decides it as an arrival is
-    /// decided: the orders the same release decides after it. They come behind it, so it is
-    /// decided as if they had not arrived. `None` for an amend.
+    /// decided: the orders the same release decides after it. They come behind it, so what they
+    /// would trade does not count against it, though what they hold is still not free. `None` for
+    /// an amend.
     released_before: Option<&'a [ClientOrderId]>,
 }
 

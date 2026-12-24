@@ -470,7 +470,8 @@ fn of_orders_held_for_one_bar_the_first_to_arrive_is_decided_first() {
     assert_eq!(trades_in(&bar(&mut venue, "100", "100", 3)).len(), 1);
     fills(&mut venue, spy_name(), Side::Sell, "100");
     fills(&mut venue, spy_name(), Side::Sell, "101");
-    let events = bar(&mut venue, "10", "10", 4);
+    // At 4 the second would need 404 of the 400 the shares are worth.
+    let events = bar(&mut venue, "4", "4", 4);
     assert_eq!(traded(&events), [(Side::Sell, d("100"))]);
     assert!(unaffordable(&events));
 }
@@ -522,6 +523,30 @@ fn a_limit_order_released_by_a_bar_the_model_cannot_price_is_checked_at_the_bar_
     let trades = trades_in(&events);
     assert_eq!(trades.len(), 1, "{events:?}");
     assert_eq!(trades[0].price, d("100"));
+}
+
+#[test]
+fn an_arriving_order_values_the_stock_as_the_rest_of_the_account_is_valued() {
+    // The same stock listed twice: the first by name values it.
+    let second = InstrumentNameExchange::new("SPY_B");
+    let mut listed = instruments();
+    listed.insert(
+        second.clone(),
+        Instrument {
+            name_internal: InstrumentNameInternal::new("spy_b"),
+            name_exchange: second.clone(),
+            ..spy_instrument()
+        },
+    );
+    let mut venue = SimulatedVenue::new_market_driven(&config_with("10000", finra()), listed);
+    advance(&mut venue, time(1));
+    quote_at(&mut venue, spy_name(), "100", "100", 1);
+    quote_at(&mut venue, second.clone(), "200", "200", 1);
+
+    refused(
+        &market(&mut venue, second, Side::Buy, "90"),
+        "an equity of 1000 usd against a maintenance requirement of 2250",
+    );
 }
 
 #[test]

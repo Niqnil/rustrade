@@ -229,6 +229,13 @@ impl StockAccount<'_> {
 }
 
 impl SimulatedVenue {
+    /// The rules of a US stock margin account, or `None` for an account of any other kind.
+    pub(super) fn stock_margin(&self) -> Option<&UsEquityMarginConfig> {
+        self.spot_margin
+            .as_ref()
+            .and_then(SpotMarginRegime::us_equity)
+    }
+
     /// What a share of `stock` is worth in `cash`: at the market this venue holds, else at the
     /// snapshot `priced` gives for that stock, or the other way round if it comes
     /// [first](PricedStock::first). `None` if neither has a positive price.
@@ -372,12 +379,7 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         market: Option<&MarketSnapshot>,
     ) -> Result<(), UnindexedApiError> {
-        if self
-            .spot_margin
-            .as_ref()
-            .and_then(SpotMarginRegime::us_equity)
-            .is_none()
-        {
+        if self.stock_margin().is_none() {
             return Ok(());
         }
         let band = self.band_limit(order.instrument, order.side);
@@ -399,11 +401,7 @@ impl SimulatedVenue {
         price: Decimal,
         liquidity: Liquidity,
     ) -> Result<(), UnindexedApiError> {
-        let Some(config) = self
-            .spot_margin
-            .as_ref()
-            .and_then(SpotMarginRegime::us_equity)
-        else {
+        let Some(config) = self.stock_margin() else {
             return Ok(());
         };
         let spot = match terms.settles {
