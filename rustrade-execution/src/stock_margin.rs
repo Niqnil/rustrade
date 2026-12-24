@@ -353,7 +353,10 @@ impl MarginEnforcement {
 ///
 /// While a stock the account holds or owes has no price yet, as after a restore, the venue checks
 /// neither, and warns once; a cutoff passed meanwhile leaves its day's trades to the next one. An
-/// asset held that no instrument of the venue prices counts for nothing.
+/// asset held that no instrument of the venue prices counts for nothing. So does a stock sold since
+/// the cutoff before and without a price now, in what the day's trades are measured from: the
+/// initial shortfall can then be more than those trades added, a fall in price included, though
+/// never more than what the equity lacks.
 ///
 /// A shortfall is liquidated at the first input at or after it is due, if it is still there then.
 /// A driver that does not stop at each
@@ -376,12 +379,13 @@ impl MarginEnforcement {
 /// shortfall: the position whose closing frees the most of the requirement first, then the next.
 /// Each trade is sized with its spread and fee counted and rounded up to the instrument's quantity
 /// step, else to a whole share; a fee charged only from some order size can make it larger than it
-/// need be. A position that cannot end the shortfall is closed whole, even where its spread and fee
-/// cost more than closing it frees. A trade fills as a market order would on arrival, within the
-/// price band and the depth on offer, however old the market is
-/// ([`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) holds orders, not these), and is reported
-/// as a [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation)'s trades are. There is no
-/// liquidation fee. Covering a short borrows the cash it lacks.
+/// need be, and one paid in a [`fee_asset`](crate::client::mock::MockExecutionConfig::fee_asset) is
+/// not counted, so that a further trade may follow. A position that cannot end the shortfall is
+/// closed whole, even where its spread and fee cost more than closing it frees. A trade fills as a
+/// market order would on arrival, within the price band and the depth on offer, however old the
+/// market is ([`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) holds orders, not these), and
+/// is reported as a [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation)'s trades are.
+/// There is no liquidation fee. Covering a short borrows the cash it lacks.
 ///
 /// A stock that is halted, or whose session is closed under a
 /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy) other than `Off`, is not

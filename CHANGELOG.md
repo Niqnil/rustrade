@@ -227,8 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless set with `UsEquityMarginConfig::with_enforcement`. The venue then checks the account's
   maintenance requirement after every input, and Regulation T's 50% (`with_initial` sets another) at
   a daily cutoff before each session's close, for what the day's trades opened. So an account may
-  hold four times its equity during the day and twice overnight, and a fall in price alone never
-  fails the daily check. `MarginEnforcement::Liquidate` liquidates at once. `MarginEnforcement::Call`
+  hold four times its equity during the day and twice overnight, and a fall in price alone does not
+  fail the daily check. `MarginEnforcement::Liquidate` liquidates at once. `MarginEnforcement::Call`
   sends a `NoticeKind::MarginCall`, whose status is `maintenance` or `initial`, and liquidates what
   is left of the shortfall a set number of business days later. A liquidation cancels the open
   orders and closes only as much as ends the shortfall, the position that frees the most first, and

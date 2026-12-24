@@ -813,6 +813,23 @@ fn a_stock_sold_since_the_last_cutoff_and_never_priced_again_leaves_the_call_as_
     assert_eq!(told(&events), says(NoticeKind::MarginCall, "initial"));
 }
 
+#[test]
+fn a_cutoff_is_checked_though_a_stock_held_at_the_one_before_has_no_price() {
+    let config = config_with("10000", finra().with_enforcement(call(1))).with_sessions(sessions());
+    let mut venue = account_at("10000", call(1), "2023-11-15T15:00:00Z");
+    fills(&mut venue, qqq_name(), Side::Buy, "100");
+    let _ = venue.advance_time(at("2023-11-15T20:50:00Z"));
+    let _ = set(&mut venue, qqq_name(), "100", "2023-11-16T15:00:00Z");
+    fills(&mut venue, qqq_name(), Side::Sell, "100");
+
+    let mut restored =
+        SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap();
+    let _ = set(&mut restored, spy_name(), "100", "2023-11-16T16:00:00Z");
+    fills(&mut restored, spy_name(), Side::Buy, "400");
+    let events = restored.advance_time(at("2023-11-16T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::MarginCall, "initial"));
+}
+
 /// An account of 400 SPY at 99, being liquidated once SPY trades again.
 fn waiting_on_a_halt() -> SimulatedVenue {
     let mut venue = account("10000", LIQUIDATE);
