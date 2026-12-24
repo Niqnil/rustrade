@@ -9,7 +9,10 @@ use super::{
 use crate::{
     balance::MarginDetails,
     client::mock::MockExecutionConfig,
-    exchange::mock::account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+    exchange::mock::{
+        account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+        orders::LocatedShares,
+    },
     short_option::Collateral,
     slippage::Slippage,
     stored::FormatVersion,
@@ -55,6 +58,7 @@ use thiserror::Error;
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
 ///   the prices over the borrow price window, and how far the slippage stream has drawn.
+/// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
 /// - The id of every corporate action the venue applied, so a restored venue applies none of them
 ///   again, and the strike each option a split restated took, which the restore gives the option
 ///   in place of the strike it is constructed with.
@@ -131,6 +135,11 @@ pub struct SimulatedVenueSnapshot {
     /// field ignores it, so it restores such a snapshot with every instruction dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lapse_instructed: Vec<InstrumentNameExchange>,
+    /// Sorted by asset. The shares of each stock located and not yet borrowed. Left out when
+    /// empty, and read as empty when absent, as `corporate_actions_applied` is. A release from
+    /// before the field ignores it, so it charges the next short for a locate the account has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    located: Vec<(AssetNameExchange, LocatedShares)>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -385,6 +394,14 @@ impl SimulatedVenue {
                 .cloned()
                 .sorted_unstable()
                 .collect(),
+            located: self
+                .located
+                .iter()
+                .filter_map(|(asset, unused)| {
+                    let unused = LocatedShares::live(Some(*unused), self.time_exchange_latest)?;
+                    Some((asset.clone(), unused))
+                })
+                .collect(),
         }
     }
 
@@ -570,6 +587,7 @@ impl SimulatedVenue {
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))
+            .or_else(|| first_repeat(snapshot.located.iter().map(|(asset, _)| asset)))
         {
             return Err(VenueRestoreError::DuplicateAsset(repeat.clone()));
         }
@@ -630,6 +648,7 @@ impl SimulatedVenue {
             corporate_actions_applied,
             restated_strikes,
             lapse_instructed,
+            located,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -675,6 +694,7 @@ impl SimulatedVenue {
         venue.corporate_actions_applied = corporate_actions_applied.into_iter().collect();
         venue.restated_strikes = restated_strikes.into_iter().collect();
         venue.lapse_instructed = lapse_instructed.into_iter().collect();
+        venue.located = located.into_iter().collect();
         venue.refresh_next_charge();
         venue.refresh_next_loan_charge();
         venue.refresh_next_option_expiry();

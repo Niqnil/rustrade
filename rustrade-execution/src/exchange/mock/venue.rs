@@ -15,7 +15,9 @@ use crate::{
     },
     exchange::mock::{
         account::{AccountState, BalanceInsufficient, Committed, Credit, Debit, Delivery, Lending},
-        orders::{AlreadyResting, NotQueued, OpenOrder, Rank, Reservation, RestingOrder},
+        orders::{
+            AlreadyResting, LocatedShares, NotQueued, OpenOrder, Rank, Reservation, RestingOrder,
+        },
     },
     expiry::{
         ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry, SellOutAffordability,
@@ -57,7 +59,7 @@ use crate::{
     short_option::{Collateral, ShortPutCollateral},
     shortability::{Shortability, ShortabilityProvider},
     slippage::Slippage,
-    stock_borrow::{HeldShort, StockBorrowError, StockBorrowModel},
+    stock_borrow::{HeldShort, Locate, StockBorrowError, StockBorrowModel},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin},
 };
 use fnv::{FnvHashMap, FnvHashSet};
@@ -82,7 +84,11 @@ use rustrade_instrument::{
 use rustrade_integration::collection::snapshot::Snapshot;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, ToSmolStr};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tracing::warn;
 
 mod config;
@@ -451,6 +457,17 @@ pub enum VenueRegime {
 /// the account is short then, as `[balance, cash flow]`: a [`CashFlowKind::BorrowFee`] in
 /// the asset the stock is quoted in, naming the stock, so a consumer can apply it to the position.
 ///
+/// Such a model may also charge for locating the shares an order borrows, once, as the venue lends
+/// them (see [`StockBorrowModel`]'s `# Locates`). The fee is debited from `free` with the loan, and
+/// reported as a [`CashFlowKind::LocateFee`] carrying the loan and the order's instrument, when
+/// interest charged on that loan would be: after the order's first fill, or with its end. An order
+/// `free` cannot pay the fee for is refused with [`ApiError::BalanceInsufficient`], as is an amend
+/// that borrows more, and a resting order whose fill borrows more is cancelled. A resting sell
+/// seeded by `initial_state` pays at its fill, so the seeded balances must cover its fee too. The
+/// fee is checked apart from a trading fee taken in a fee asset: where the stock is quoted in that
+/// asset and sold through an instrument quoted in another, the two together can take `free` below
+/// zero.
+///
 /// It liquidates the account only when the configuration says so, with
 /// [`SpotMarginConfig::with_liquidation`]: then, after each input, an account whose margin level
 /// has fallen to the configured level has its open orders cancelled and every debt closed by
@@ -706,9 +723,13 @@ pub enum VenueRegime {
 /// the restriction applies to it, as when a resting sell is amended to a marketable price. One that
 /// lacks base and whose [`MarginEffect`] is not [`Borrow`](MarginEffect::Borrow) is refused for its
 /// balance instead. An exercised option's delivery cannot be refused, so it borrows whatever the
-/// provider says.
+/// provider says, and no locate is charged for what it borrows.
 ///
-/// Unknown values allow the short. An order is checked once, on arrival: a resting order fills
+/// Unknown values allow the short, with one exception: a margin account's short in a stock its
+/// [`StockBorrowModel`] charges is refused with
+/// [`InventoryUnavailable`](BorrowRejectReason::InventoryUnavailable) where the provider does not
+/// say how much is [`available`](Shortability::available), since such a stock is hard to borrow.
+/// An order is checked once, on arrival: a resting order fills
 /// whatever the provider says later, and no short is closed because the lender wants the asset
 /// back. The easy-to-borrow flag and fee rate are not read here: a borrow fee is charged by a
 /// [`HoldingCostModel`] on a CFD, and by a [`StockBorrowModel`] on a margin account's short.
@@ -1385,6 +1406,9 @@ pub struct SimulatedVenue {
     /// [`instruct_exercise`](Self::instruct_exercise). An option leaves it when its position goes
     /// flat or short, so a position opened later carries no instruction.
     lapse_instructed: FnvHashSet<InstrumentNameExchange>,
+    /// The shares of each stock the account has located and not yet borrowed: see
+    /// [`StockBorrowModel`]'s `# Locates`. Lapsed ones may linger, and count for nothing.
+    located: BTreeMap<AssetNameExchange, LocatedShares>,
     /// The options, by rule then name, that an expiry-day rule needing a session calendar
     /// (anchored to the session calendar, or a lapse deadline held to the expiry day) cannot yet
     /// place, having none. Left for
@@ -1640,6 +1664,7 @@ impl SimulatedVenue {
             lapse_deadline: config.lapse_deadline,
             lapse_deadlines: FnvHashMap::default(),
             lapse_instructed: FnvHashSet::default(),
+            located: BTreeMap::new(),
             expiry_rules_unplaced: Vec::new(),
             corporate_actions_applied: FnvHashSet::default(),
             restated_strikes: FnvHashMap::default(),
@@ -1694,7 +1719,12 @@ impl SimulatedVenue {
     ///
     /// Each charge is debited from the asset the stock is quoted in, whether or not the account can
     /// cover it, and reported as `[balance, cash flow]` stamped at the boundary, the cash flow
-    /// naming the stock. See the type's `# Spot margin`.
+    /// naming the stock. The model may also charge a locate fee for the shares each order borrows.
+    /// See the type's `# Spot margin`.
+    ///
+    /// A venue with a [`ShortabilityProvider`] then also refuses a short in a charged stock whose
+    /// [`available`](Shortability::available) it does not give. One without a provider lends
+    /// whatever is asked.
     ///
     /// # Errors
     /// [`StockBorrowError`] if this venue has no [`MockExecutionConfig::spot_margin`], so it lends
@@ -3063,13 +3093,181 @@ impl SimulatedVenue {
         time_exchange: Timestamp,
     ) -> Released {
         let repays = self.repays_at_cancel();
+        // Read only for a located loan, so any other release costs nothing more.
+        let owed = LocatedShares::live(reservation.located, time_exchange)
+            .map(|located| (located, self.account.borrowed(&reservation.asset)));
         let balance = self
             .account
             .release_reservation(&reservation, repays, time_exchange);
+        if let Some((located, owed)) = owed {
+            let repaid = owed - self.account.borrowed(&reservation.asset);
+            self.return_located(&reservation.asset, located.at_most(repaid), time_exchange);
+        }
         Released {
             balance,
             interest: reservation.unreported_interest,
         }
+    }
+
+    /// Keeps `returned`, shares of `asset` an order borrowed and repaid unsold, for the account's
+    /// next short.
+    fn return_located(
+        &mut self,
+        asset: &AssetNameExchange,
+        returned: LocatedShares,
+        now: Timestamp,
+    ) {
+        let unused = self.located.get(asset).copied();
+        if let Some(unused) = LocatedShares::join(unused, Some(returned), now) {
+            self.located.insert(asset.clone(), unused);
+        }
+    }
+
+    /// Locates the shares the arrival committed by the same arguments would borrow, first from
+    /// those located and unused, then at the [`StockBorrowModel`]'s charge, which is debited here.
+    /// `None` when it borrows no stock the model charges, or one that needs no locate.
+    ///
+    /// # Errors
+    /// As [`AccountState::commit`], and if the free balance does not cover the fee. Nothing moves
+    /// then. After an `Ok`, that commit cannot fail.
+    ///
+    /// # Panics
+    /// If the model breaks its contract with a negative fee, fewer shares than it was asked for,
+    /// or a boundary not after `time_exchange`.
+    fn locate(
+        &mut self,
+        debit: &Debit,
+        credit: Option<&Credit>,
+        effect: MarginEffect,
+        lending: Lending,
+        borrower: Option<&Borrower<'_>>,
+        time_exchange: Timestamp,
+    ) -> Result<Option<Located>, BalanceInsufficient> {
+        // An order that may not borrow is lent nothing to locate, and the commit refuses it if it
+        // needed a loan.
+        if effect != MarginEffect::Borrow {
+            return Ok(None);
+        }
+        let Some(borrow) = &mut self.stock_borrow else {
+            return Ok(None);
+        };
+        let Some((stock, quote)) = borrow.charged.get(&debit.asset) else {
+            return Ok(None);
+        };
+        let shares = self
+            .account
+            .loan_for(debit, credit, effect, lending)?
+            .borrowed;
+        if shares.is_zero() {
+            return Ok(None);
+        }
+
+        let unused = LocatedShares::live(self.located.get(&debit.asset).copied(), time_exchange);
+        let lacking = shares - unused.map_or(Decimal::ZERO, |unused| unused.shares);
+        if let Some(unused) = unused
+            && lacking <= Decimal::ZERO
+        {
+            let left = LocatedShares {
+                shares: -lacking,
+                ..unused
+            };
+            self.located.insert(debit.asset.clone(), left);
+            return Ok(Some(Located {
+                shares: Some(unused.at_most(shares)),
+                fee: None,
+            }));
+        }
+        let charge = match borrow.model.locate(stock, lacking, time_exchange) {
+            answer @ (Locate::NotNeeded | Locate::Unpriced) => {
+                if answer == Locate::Unpriced && borrow.unpriced.insert(debit.asset.clone()) {
+                    warn!(
+                        exchange = %self.exchange,
+                        %stock,
+                        shares = %lacking,
+                        %time_exchange,
+                        "SimulatedVenue charged no locate fee on shares it lent: the stock borrow \
+                         model has nothing to price the locate with, such as no locate price yet; \
+                         warned once per stock"
+                    );
+                }
+                // What was located already is used up, though the rest needed none.
+                self.located.remove(&debit.asset);
+                return Ok(unused.map(|unused| Located {
+                    shares: Some(unused),
+                    fee: None,
+                }));
+            }
+            Locate::Located(charge) => charge,
+        };
+        assert!(
+            charge.fee >= Decimal::ZERO && charge.shares >= lacking,
+            "StockBorrowModel {:?} located {} of the {lacking} {stock} asked for at \
+             {time_exchange}, for a fee of {}",
+            borrow.model,
+            charge.shares,
+            charge.fee
+        );
+
+        // A fill whose own fee exceeds its proceeds takes that from the same balance.
+        let taken = match credit {
+            Some(Credit::Delivery(delivery)) if delivery.asset == *quote => {
+                (-delivery.amount).max(Decimal::ZERO)
+            }
+            _ => Decimal::ZERO,
+        };
+        let free = self.account.free(quote);
+        let required = charge.fee + taken;
+        if charge.fee > Decimal::ZERO && free < required {
+            return Err(BalanceInsufficient {
+                asset: quote.clone(),
+                free,
+                required,
+                borrowable: None,
+                min_borrow: None,
+                max_borrow: None,
+            });
+        }
+
+        // A stock with no boundary has nothing for its locates to lapse at.
+        let until = next_borrow_boundary(borrow.model.as_ref(), stock, time_exchange)
+            .unwrap_or(Timestamp::MAX);
+        let (stock, quote) = (stock.clone(), quote.clone());
+        let left = LocatedShares {
+            shares: charge.shares - lacking,
+            until,
+        };
+        self.located.insert(debit.asset.clone(), left);
+        let bought = LocatedShares {
+            shares: lacking,
+            until,
+        };
+        let fee = (!charge.fee.is_zero()).then(|| {
+            let balance = self.account.charge(&quote, -charge.fee, time_exchange);
+            let id = CashFlowId::new(self.cash_flow_sequence.to_smolstr());
+            self.cash_flow_sequence += 1;
+            let flow = CashFlow::new(
+                CashFlowKind::LocateFee {
+                    price: charge.price,
+                    quantity: Some(charge.shares),
+                },
+                quote,
+                -charge.fee,
+                Some(stock),
+                time_exchange,
+                Some(id),
+            );
+            LocateFee {
+                balance,
+                flow: Some(match borrower {
+                    Some(borrower) => borrower.lent(flow),
+                    None => flow,
+                }),
+            }
+        });
+        Ok(Some(Located {
+            shares: LocatedShares::join(unused, Some(bought), time_exchange),
+            fee,
+        }))
     }
 
     /// Whether a loan its order no longer needs is repaid: the spot margin configuration's
@@ -5208,12 +5406,13 @@ impl SimulatedVenue {
         let remainder = held.map(|held| {
             let unreported_interest = if trade.is_none() && order.state.filled_quantity.is_zero() {
                 let mut held = std::mem::take(&mut committed.held_interest);
-                held.extend(committed.interest.take().map(|flow| *flow));
+                held.extend(committed.take_charges());
                 held
             } else {
                 Vec::new()
             };
             Reservation {
+                located: committed.located_of(loan.min(held.requirement()) + excess_borrowed),
                 borrowed: loan.min(held.requirement()),
                 excess_borrowed,
                 amount: held.requirement(),
@@ -5505,6 +5704,7 @@ impl SimulatedVenue {
                 if let Some((reservation, _)) = &released {
                     loan += reservation.borrowed;
                     excess_borrowed += reservation.excess_borrowed;
+                    commitment.join_located(reservation.located, time_exchange);
                 }
                 // A fill that cost less than was held needs less of the loan; the account's own
                 // funds pay first, so the unused loan is the smaller of the loan and the surplus.
@@ -5514,10 +5714,16 @@ impl SimulatedVenue {
                     let unused = reservation.borrowed.min(surplus);
                     if unused > Decimal::ZERO {
                         debug_assert_eq!(commitment.committed.paid.asset, reservation.asset);
+                        let owed = self.account.borrowed(&reservation.asset);
                         commitment.committed.paid =
                             self.account
                                 .repay_loan(&reservation.asset, unused, time_exchange);
                         loan -= unused;
+                        // Interest is repaid first, so fewer shares may be repaid than `unused`.
+                        let repaid = owed - self.account.borrowed(&reservation.asset);
+                        if let Some(returned) = commitment.take_located(repaid) {
+                            self.return_located(&reservation.asset, returned, time_exchange);
+                        }
                     }
                 }
                 commitment.held_interest = held_interest;
@@ -5545,11 +5751,11 @@ impl SimulatedVenue {
     }
 
     /// Appends the balances one commitment restated, the asset paid with first, then `trade`, the
-    /// fill they paid for, then the cash flows reporting the interest its loans were charged: what
-    /// the order's hold was charged, then what this commitment borrowed.
+    /// fill they paid for, then the cash flows reporting what its loans were charged, a locate fee
+    /// before the interest: what the order's hold was charged, then what this commitment borrowed.
     ///
-    /// The balances come before the fill that spent them, and the interest after it, once the
-    /// position the loan funds exists, so a consumer attributing the interest to that position
+    /// The balances come before the fill that spent them, and the charges after it, once the
+    /// position the loan funds exists, so a consumer attributing the charges to that position
     /// finds it. The balances already include the interest, so a consumer applying the events in
     /// order never holds more than the account does. With no `trade` the interest follows the
     /// balances, so nothing a caller left in `commitment` goes unreported.
@@ -5563,14 +5769,27 @@ impl SimulatedVenue {
             committed: Committed { paid, received, .. },
             interest,
             held_interest,
+            located,
             fee,
             collateral,
         } = commitment;
+        let (located, locate_fee) = match located.and_then(|located| located.fee) {
+            Some(fee) => (Some(fee.balance), fee.flow),
+            None => (None, None),
+        };
         // The instant the interest is reported: the fill's, or with no fill the restatement's.
         let reported_at = trade
             .as_ref()
             .map_or(paid.time_exchange, |trade| trade.time_exchange);
         events.push(self.build_account_event(Snapshot(paid)));
+        // What the fill delivers into the same asset already has the locate fee taken out.
+        if let Some(located) = located.filter(|located| {
+            received
+                .as_ref()
+                .is_none_or(|received| received.asset != located.asset)
+        }) {
+            events.push(self.build_account_event(Snapshot(located)));
+        }
         if let Some(received) = received {
             events.push(self.build_account_event(Snapshot(received)));
         }
@@ -5585,7 +5804,10 @@ impl SimulatedVenue {
         }
         self.push_interest(
             events,
-            held_interest.into_iter().chain(interest.map(|flow| *flow)),
+            held_interest
+                .into_iter()
+                .chain(locate_fee)
+                .chain(interest.map(|flow| *flow)),
             reported_at,
         );
     }
@@ -5618,9 +5840,9 @@ impl SimulatedVenue {
         if !settlement.fee_apart || settlement.fees.fees.is_zero() {
             return;
         }
-        // `fee_in_fee_asset` saw the free balance cover the fee before the fill moved anything,
-        // and the fill exchanges neither its base nor its quote for the fee asset, nor lends it,
-        // so the balance still covers it.
+        // `fee_in_fee_asset` saw the free balance cover the fee before the fill moved anything, and
+        // the fill exchanges neither its base nor its quote for the fee asset, nor lends it, so the
+        // balance still covers it, unless a locate fee was paid from it: see `# Spot margin`.
         commitment.fee = Some(Box::new(self.account.charge(
             &settlement.fees.asset,
             -settlement.fees.fees,
@@ -5666,13 +5888,13 @@ impl SimulatedVenue {
     /// Commits one arrival's whole ledger effect through [`AccountState::commit`], lending what
     /// [`borrowable`](Self::borrowable) and the asset's borrow cap allow, and at least the asset's
     /// minimum borrow, to an order whose `effect` borrows, then charges interest on whatever it
-    /// lent.
+    /// lent. Stock it lends is [located](Self::locate) first.
     ///
     /// The interest is charged at `time_exchange` on the amount lent, so the restated
     /// [`Committed::paid`] includes it, and [`Commitment::interest`] reports it.
     ///
     /// # Errors
-    /// As [`AccountState::commit`]: the ledger is left untouched and nothing is charged.
+    /// As [`locate`](Self::locate): the ledger is left untouched and nothing is charged.
     fn commit(
         &mut self,
         debit: &Debit,
@@ -5694,6 +5916,10 @@ impl SimulatedVenue {
                 .as_ref()
                 .and_then(|config| config.max_borrow(&debit.asset)),
         };
+        // Before the loan is taken, so an order that cannot pay for its locate borrows nothing.
+        let located = self
+            .locate(debit, credit, effect, lending, borrower, time_exchange)?
+            .map(Box::new);
         let mut committed = self
             .account
             .commit(debit, credit, effect, lending, time_exchange)?;
@@ -5716,6 +5942,7 @@ impl SimulatedVenue {
         };
         Ok(Commitment {
             interest,
+            located,
             ..Commitment::from(committed)
         })
     }
@@ -6055,7 +6282,9 @@ impl SimulatedVenue {
     /// and the asset's borrow cap leave, as [`SpotMarginConfig`]'s `# How much it lends` says.
     /// For a sell it is also no more than a [`ShortabilityProvider`] leaves to borrow now, and zero
     /// for an instrument the provider says is not shortable. A short-sale restriction leaves it as
-    /// it is, since a sell priced above the bid may still borrow.
+    /// it is, since a sell priced above the bid may still borrow. So does the fee a
+    /// [`StockBorrowModel`] charges to locate the shares, which an order is refused for if the
+    /// account's free cash cannot pay it.
     /// It is zero when that is below the asset's minimum borrow, which no loan may be under, and
     /// while a liquidation is under way, when this venue lends nothing.
     /// [`account_limit`](BorrowCapacity::account_limit) is the asset's cap, unset when it has none.
@@ -6153,7 +6382,8 @@ impl SimulatedVenue {
 
     /// How much more of `base`, `instrument`'s base asset, the [`ShortabilityProvider`] leaves this
     /// margin account to borrow for a short now: nothing for an instrument that is not shortable,
-    /// and `None` where the provider sets no limit, or there is none.
+    /// or for one charged a borrow fee whose limit the provider does not give, and `None` where the
+    /// provider sets no limit for any other, or there is none.
     ///
     /// By the rule, and on the figures, [`check_shortability`](Self::check_shortability) applies to
     /// an order.
@@ -6166,6 +6396,7 @@ impl SimulatedVenue {
         let now = self.time_exchange();
         let provider = self.shortability.as_ref()?;
         match lendable(&provider.shortability(instrument, now), now) {
+            Ok(None) if self.charges_borrow(base) => Some(Decimal::ZERO),
             Ok(available) => {
                 let resting = BaseStock {
                     free: self.account.free(base),
@@ -6380,8 +6611,10 @@ impl SimulatedVenue {
             // balance restates.
             // Any interest a loan for it was charged waits in its reservation until it trades or
             // ends: see `Reservation::unreported_interest`.
-            Some(OpenOrderNotifications::Rested { balance }) => {
-                vec![self.build_account_event(balance)]
+            Some(OpenOrderNotifications::Rested { balance, located }) => {
+                let mut events = vec![self.build_account_event(balance)];
+                events.extend(located.map(|located| self.build_account_event(Snapshot(located))));
+                events
             }
             None => Vec::new(),
         };
@@ -8215,7 +8448,12 @@ impl SimulatedVenue {
 
         let debit = settlement.reserved();
         let effect = self.margin_effect(request.state.margin_effect);
-        let (committed, interest) = match self.commit(
+        let Rested {
+            committed,
+            charges,
+            fee_balance,
+            located,
+        } = match self.commit(
             &debit,
             None,
             effect,
@@ -8226,11 +8464,7 @@ impl SimulatedVenue {
         ) {
             // A fresh commitment holds no earlier order's interest, so `held_interest` is
             // empty.
-            Ok(Commitment {
-                committed,
-                interest,
-                ..
-            }) => (committed, interest),
+            Ok(commitment) => commitment.rested(),
             Err(insufficient) => {
                 return (
                     build_open_order_err_response(
@@ -8267,7 +8501,8 @@ impl SimulatedVenue {
             borrowed: committed.shortfall_borrowed(),
             excess_borrowed: committed.excess_borrowed,
             effect,
-            unreported_interest: interest.map(|flow| vec![*flow]).unwrap_or_default(),
+            unreported_interest: charges,
+            located,
         };
         let held = RestingOrder::new(order.clone(), Some(reservation))
             .with_deadline(deadline)
@@ -8283,6 +8518,7 @@ impl SimulatedVenue {
             order.map_state(OrderState::active),
             Some(OpenOrderNotifications::Rested {
                 balance: Snapshot(committed.paid),
+                located: fee_balance,
             }),
         )
     }
@@ -8508,6 +8744,20 @@ impl SimulatedVenue {
         }
     }
 
+    /// Whether a short in an instrument with `terms` is refused where the
+    /// [`ShortabilityProvider`] does not say how much there is to borrow: one in a stock the
+    /// [`StockBorrowModel`] charges, which is hard to borrow, so an unknown amount is not enough.
+    fn needs_available(&self, terms: &InstrumentTerms) -> bool {
+        matches!(terms.settles, Settles::Spot) && self.charges_borrow(&terms.underlying.base)
+    }
+
+    /// Whether the [`StockBorrowModel`] charges for a short in `base`.
+    fn charges_borrow(&self, base: &AssetNameExchange) -> bool {
+        self.stock_borrow
+            .as_ref()
+            .is_some_and(|borrow| borrow.charged.contains_key(base))
+    }
+
     /// The resting spot sells of `base` that hold nothing yet, and take it only when they fill, in
     /// the order they are taken to fill: best price first, and at one price in the book's order.
     ///
@@ -8572,6 +8822,16 @@ impl SimulatedVenue {
                 )))
             };
             let available = match lendable(&provider.shortability(instrument, now), now) {
+                Ok(None) if self.needs_available(terms) => {
+                    return Err(ApiError::BorrowRejected(BorrowReject::new(
+                        BorrowRejectReason::InventoryUnavailable,
+                        None,
+                        format!(
+                            "{instrument} cannot be sold short on {exchange} at {now}: it is \
+                             charged a borrow fee, and nothing says how much there is to borrow"
+                        ),
+                    )));
+                }
                 Ok(available) => available,
                 Err(NotLent::Delisted(at)) => {
                     return refuse(format!(
@@ -9056,7 +9316,7 @@ impl SimulatedVenue {
             },
             held,
             remainder.deadline(),
-            &commitment.committed,
+            &commitment,
             time_exchange,
         );
 
@@ -9077,7 +9337,7 @@ impl SimulatedVenue {
     /// Records what an order that traded on arrival became, and reports the state it answers with.
     ///
     /// The three outcomes are the three things a taker fill can leave behind: nothing, a remainder
-    /// with nowhere to wait, or a remainder on the book. `committed` says what a margin account
+    /// with nowhere to wait, or a remainder on the book. The commitment says what a margin account
     /// lent the arrival, part of which a remainder on the book holds, and `deadline` is when that
     /// remainder expires, if its order has a deadline of its own (see [`RestingOrder::deadline`]).
     fn retire_filled(
@@ -9087,7 +9347,7 @@ impl SimulatedVenue {
         fill: Fill,
         held: Option<Settlement>,
         deadline: Option<Timestamp>,
-        committed: &Committed,
+        commitment: &Commitment,
         time_exchange: Timestamp,
     ) -> UnindexedOrderState {
         // Spelled out per arm rather than shared: a closure would be monomorphic in the state
@@ -9115,8 +9375,18 @@ impl SimulatedVenue {
                     Reservation {
                         // The fill spent the account's own balance first, so whatever was lent of
                         // the shortfall is held against the remainder.
-                        borrowed: committed.shortfall_borrowed().min(held.requirement()),
-                        excess_borrowed: committed.excess_borrowed,
+                        located: commitment.located_of(
+                            commitment
+                                .committed
+                                .shortfall_borrowed()
+                                .min(held.requirement())
+                                + commitment.committed.excess_borrowed,
+                        ),
+                        borrowed: commitment
+                            .committed
+                            .shortfall_borrowed()
+                            .min(held.requirement()),
+                        excess_borrowed: commitment.committed.excess_borrowed,
                         amount: held.requirement(),
                         asset: held.asset,
                         effect: self.margin_effect(request.state.margin_effect),
@@ -9309,7 +9579,12 @@ impl SimulatedVenue {
             .market(&request.key.instrument)
             .map(|market| market.snapshot);
         let effect = self.margin_effect(request.state.margin_effect);
-        let (committed, interest) = match self.commit(
+        let Rested {
+            committed,
+            charges,
+            fee_balance,
+            located,
+        } = match self.commit(
             &debit,
             None,
             effect,
@@ -9320,11 +9595,7 @@ impl SimulatedVenue {
         ) {
             // Nothing traded, so nothing is delivered: the one balance is the hold. A fresh
             // commitment holds no earlier order's interest, so `held_interest` is empty.
-            Ok(Commitment {
-                committed,
-                interest,
-                ..
-            }) => (committed, interest),
+            Ok(commitment) => commitment.rested(),
             Err(insufficient) => {
                 let error = self.insufficient_error(insufficient, request.state.side);
                 return (build_open_order_err_response(request, error), None);
@@ -9356,7 +9627,8 @@ impl SimulatedVenue {
                 excess_borrowed: committed.excess_borrowed,
                 effect,
                 // Nothing traded: the interest waits for a position to belong to.
-                unreported_interest: interest.map(|flow| vec![*flow]).unwrap_or_default(),
+                unreported_interest: charges,
+                located,
             },
             deadline,
             request.state.reduce_only,
@@ -9376,6 +9648,7 @@ impl SimulatedVenue {
             order_response,
             Some(OpenOrderNotifications::Rested {
                 balance: Snapshot(committed.paid),
+                located: fee_balance,
             }),
         )
     }
@@ -10077,6 +10350,8 @@ struct StockBorrow {
     charged: FnvHashMap<AssetNameExchange, (InstrumentNameExchange, AssetNameExchange)>,
     /// Every spot instrument that borrows each asset, by name.
     stocks: FnvHashMap<AssetNameExchange, BTreeSet<InstrumentNameExchange>>,
+    /// The assets already warned of as lent with nothing to price their locate.
+    unpriced: FnvHashSet<AssetNameExchange>,
 }
 
 impl StockBorrow {
@@ -10116,6 +10391,7 @@ impl StockBorrow {
             model,
             charged,
             stocks,
+            unpriced: FnvHashSet::default(),
         })
     }
 }
@@ -11206,8 +11482,12 @@ enum OpenOrderNotifications {
     /// The open rests on the book, or is held for its bar: the balance now held against it, and
     /// nothing traded. Interest charged on what a margin account lent it is held back in its
     /// [`Reservation::unreported_interest`], since no position exists yet for it to belong to.
+    ///
+    /// `located` is the balance a locate fee for what it was lent was paid from, that fee's cash
+    /// flow being held back with the interest.
     Rested {
         balance: Snapshot<AssetBalance<AssetNameExchange>>,
+        located: Option<AssetBalance<AssetNameExchange>>,
     },
 }
 
@@ -11274,6 +11554,11 @@ struct Commitment {
     /// its hold's balance already included, handed over from its
     /// [`Reservation::unreported_interest`] to be reported after the fill.
     held_interest: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
+    /// How the shares [`Committed::borrowed`] were located, or `None` if they needed no locate.
+    ///
+    /// Boxed for the reason [`interest`](Self::interest) is: only a short in a stock whose locates
+    /// are charged has one.
+    located: Option<Box<Located>>,
     /// The fee asset's balance, restated when a fill's fee was
     /// [taken apart](Settlement::fee_apart) from it.
     ///
@@ -11293,10 +11578,102 @@ impl From<Committed> for Commitment {
             committed,
             interest: None,
             held_interest: Vec::new(),
+            located: None,
             fee: None,
             collateral: None,
         }
     }
+}
+
+impl Commitment {
+    /// The located shares among the `loan` an order still has of what this commitment left it.
+    /// Those not located count as sold first.
+    fn located_of(&self, loan: Decimal) -> Option<LocatedShares> {
+        let located = self.located.as_ref()?.shares?.at_most(loan);
+        (located.shares > Decimal::ZERO).then_some(located)
+    }
+
+    /// Adds `earlier`, the shares located for a loan the order took before this commitment and
+    /// still owes, less what has lapsed at `now`.
+    fn join_located(&mut self, earlier: Option<LocatedShares>, now: Timestamp) {
+        let Some(earlier) = LocatedShares::live(earlier, now) else {
+            return;
+        };
+        let located = self.located.get_or_insert_with(|| {
+            Box::new(Located {
+                shares: None,
+                fee: None,
+            })
+        });
+        located.shares = LocatedShares::join(located.shares, Some(earlier), now);
+    }
+
+    /// Takes the located shares among `repaid` that the order's loan no longer needs.
+    fn take_located(&mut self, repaid: Decimal) -> Option<LocatedShares> {
+        let shares = self.located.as_mut()?.shares.as_mut()?;
+        let taken = shares.at_most(repaid);
+        shares.shares -= taken.shares;
+        Some(taken)
+    }
+
+    /// Takes the cash flows reporting what the loan this commitment took was charged, the locate
+    /// fee first, leaving the balances they were paid from.
+    fn take_charges(
+        &mut self,
+    ) -> impl Iterator<Item = CashFlow<AssetNameExchange, InstrumentNameExchange>> + use<> {
+        // The balance the fee was paid from is still to be restated, so only its flow is taken.
+        let locate_fee = self
+            .located
+            .as_mut()
+            .and_then(|located| located.fee.as_mut()?.flow.take());
+        locate_fee
+            .into_iter()
+            .chain(self.interest.take().map(|flow| *flow))
+    }
+
+    /// What an arrival that rests or is held, having traded nothing, keeps of this commitment.
+    fn rested(mut self) -> Rested {
+        let charges = self.take_charges().collect();
+        let (located, fee) = self
+            .located
+            .map_or((None, None), |located| (located.shares, located.fee));
+        Rested {
+            committed: self.committed,
+            charges,
+            fee_balance: fee.map(|fee| fee.balance),
+            located,
+        }
+    }
+}
+
+/// What an order that rests or is held, having traded nothing, keeps of its [`Commitment`].
+#[derive(Debug)]
+struct Rested {
+    committed: Committed,
+    /// What its loan was charged, to report once it trades or ends.
+    charges: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
+    /// The balance a locate fee was paid from.
+    fee_balance: Option<AssetBalance<AssetNameExchange>>,
+    /// The shares it borrowed that were located.
+    located: Option<LocatedShares>,
+}
+
+/// How the shares one commitment borrowed were located.
+#[derive(Debug)]
+struct Located {
+    /// The shares located, or `None` if none needed to be.
+    shares: Option<LocatedShares>,
+    /// The fee they cost, or `None` if shares already located covered them or it was free.
+    fee: Option<LocateFee>,
+}
+
+/// A locate fee, charged.
+#[derive(Debug)]
+struct LocateFee {
+    /// The balance it was paid from, as it left it.
+    balance: AssetBalance<AssetNameExchange>,
+    /// The cash flow reporting it, until it is taken to be reported.
+    flow: Option<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
 }
 
 /// What releasing an order's hold restated, and the interest its loan was charged when the order
@@ -24550,6 +24927,7 @@ mod tests {
     mod immediate_remainder;
     mod lapse;
     mod liquidation;
+    mod locate;
     mod margin_shortability;
     mod one_sided_book;
     mod options;

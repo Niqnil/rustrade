@@ -18,7 +18,8 @@ use std::{collections::BTreeMap, fmt::Debug};
 ///
 /// Every field is optional, as no venue reports all of them: `None` means not known, never
 /// "no". A consumer treats an unknown value as it sees fit; the simulated venue treats it as
-/// allowing the short.
+/// allowing the short, except an unknown [`available`](Self::available) for a stock whose
+/// [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel) charges a borrow fee.
 ///
 /// # Advisory
 /// The values describe the venue's lending as it reported it, not a promise to lend. A venue can
@@ -130,7 +131,8 @@ pub trait ShortabilityProvider: Debug + Send + Sync {
 /// An instrument with no entry, or a time before its first one, is described by `missing`, which
 /// [`new`](Self::new) takes so that whoever builds the table decides what a gap in the data means.
 /// An entry replaces `missing` whole: a field the entry leaves unknown stays unknown, and an
-/// unknown field allows the short. An instrument is unrestricted outside its windows.
+/// unknown field allows the short, but for the exception [`Shortability`] names. An instrument is
+/// unrestricted outside its windows.
 #[derive(Debug, Clone)]
 pub struct ShortabilityTable {
     missing: Shortability,

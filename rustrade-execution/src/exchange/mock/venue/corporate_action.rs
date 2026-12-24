@@ -624,6 +624,10 @@ impl SimulatedVenue {
         } = plan;
 
         self.cancel_each(cancel, time_exchange, &EndReason::CorporateAction, events);
+        // Shares located before the split are not the shares lent after it.
+        if let Some(traded) = self.instruments.get(instrument) {
+            self.located.remove(&traded.underlying.base);
+        }
 
         if let Some(SplitHolding {
             after_cancels,

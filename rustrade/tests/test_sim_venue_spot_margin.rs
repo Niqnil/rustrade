@@ -484,10 +484,11 @@ fn a_liquidation_flattens_the_engine_position_and_leaves_its_balances_the_venues
     );
 }
 
-/// A stock borrow fee names the stock and is paid in its quote asset, so the engine adds it to the
-/// short position's carry, as a live venue's would be.
+/// A stock borrow fee names the stock, and a locate fee the order it was charged for, and both are
+/// paid in the quote asset, so the engine adds them to the short position's carry, as a live venue's
+/// would be.
 #[test]
-fn a_stock_borrow_fee_is_carry_of_the_engines_short_position() {
+fn stock_borrow_and_locate_fees_are_carry_of_the_engines_short_position() {
     let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
     let indexer = AccountEventIndexer::new(Arc::new(
         generate_execution_instrument_map(&instruments, EXCHANGE).unwrap(),
@@ -505,7 +506,10 @@ fn a_stock_borrow_fee_is_carry_of_the_engines_short_position() {
         DayCount::Act360,
     );
     let closes = CloseSeries::new(vec![(TIME, dec!(100))]).unwrap();
-    let terms = StockBorrowTerms::new(RateSeries::constant(dec!(0.36)), closes).unwrap();
+    let terms = StockBorrowTerms::new(RateSeries::constant(dec!(0.36)), closes)
+        .unwrap()
+        .with_locate_prices(RateSeries::constant(dec!(0.01)))
+        .unwrap();
     let mut venue = venue(SpotFeeAsset::default())
         .with_stock_borrow(Arc::new(
             StockBorrowFee::new(accrual).with_stock(instrument_name(), terms),
@@ -528,6 +532,6 @@ fn a_stock_borrow_fee_is_carry_of_the_engines_short_position() {
         (position.side, position.quantity_abs),
         (Side::Sell, dec!(150))
     );
-    // Two cutoffs, each 200 shares at 102 for 0.1% a day.
-    assert_eq!(position.carry, dec!(-40.8));
+    // 200 shares located at 0.01, then two cutoffs, each 200 shares at 102 for 0.1% a day.
+    assert_eq!(position.carry, dec!(-42.8));
 }

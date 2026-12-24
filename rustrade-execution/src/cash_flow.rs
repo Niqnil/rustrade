@@ -37,7 +37,9 @@ use std::fmt::{Display, Formatter};
 ///   The caller drops what it has already read.
 /// - The simulated venue: whatever its configured
 ///   [`HoldingCostModel`](crate::holding_cost::HoldingCostModel)s and
-///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, and the
+///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, the
+///   [`BorrowFee`](CashFlowKind::BorrowFee)s and [`LocateFee`](CashFlowKind::LocateFee)s of its
+///   [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel), and the
 ///   [`LiquidationFee`](CashFlowKind::LiquidationFee) of a configured
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation), each flow once, with an id
 ///   from its own sequence.
@@ -233,6 +235,16 @@ pub enum CashFlowKind {
         rate: Option<Decimal>,
         /// The quantity the fee was charged on, in units of what was borrowed. A venue may charge
         /// for more than was borrowed, such as whole lots.
+        quantity: Option<Decimal>,
+    },
+    /// A one-off fee for locating shares to borrow before selling them short, due whether or not
+    /// they are then sold.
+    ///
+    /// Separate from the [`BorrowFee`](Self::BorrowFee) charged for as long as the short is held.
+    LocateFee {
+        /// The fee per share.
+        price: Option<Decimal>,
+        /// The shares located. A venue may locate more than the short needs, such as whole lots.
         quantity: Option<Decimal>,
     },
     /// Interest on borrowed cash or assets.
