@@ -233,16 +233,18 @@ fn a_position_whose_closing_costs_more_than_it_frees_is_closed_whole() {
 }
 
 #[test]
-fn a_position_with_an_instrument_step_is_closed_by_that_step() {
-    let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
-    let mut rules = OrderRules::default();
-    rules.quantity.step = Some(d("0.5"));
-    config.order_rules.insert(spy_name(), rules);
-    let mut venue = venue_of(&config);
-    fills(&mut venue, spy_name(), Side::Buy, "400");
-    // 300 short, at 24.75 a share: 12.1.
-    let events = set_at(&mut venue, spy_name(), "99", time(2));
-    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("12.5"))]);
+fn a_position_is_closed_by_its_instrument_s_step() {
+    // 300 short, at 24.75 a share: 12.1. A step of zero is no step.
+    for (step, sold) in [("0.5", "12.5"), ("0", "13")] {
+        let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+        let mut rules = OrderRules::default();
+        rules.quantity.step = Some(d(step));
+        config.order_rules.insert(spy_name(), rules);
+        let mut venue = venue_of(&config);
+        fills(&mut venue, spy_name(), Side::Buy, "400");
+        let events = set_at(&mut venue, spy_name(), "99", time(2));
+        assert_eq!(forced(&events), [(spy_name(), Side::Sell, d(sold))]);
+    }
 }
 
 #[test]
@@ -299,6 +301,22 @@ fn a_short_is_bought_back_as_far_as_needed_and_its_loan_repaid() {
     let events = set_at(&mut venue, spy_name(), "103", time(2));
     assert_eq!(forced(&events), [(spy_name(), Side::Buy, d("42"))]);
     assert_eq!(venue.account.borrowed(&spy()), d("291"));
+}
+
+#[test]
+fn a_short_bought_back_with_exactly_the_cash_held_borrows_nothing() {
+    let mut venue = account("10000", LIQUIDATE);
+    fills(&mut venue, spy_name(), Side::Sell, "100");
+    let events = set_at(&mut venue, spy_name(), "200", time(2));
+    assert_eq!(forced(&events), [(spy_name(), Side::Buy, d("100"))]);
+    assert_eq!(net(&venue, usd()), Decimal::ZERO);
+    let restated = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, AccountEventKind::BalanceSnapshot(balance) if balance.0.asset == spy())
+        })
+        .count();
+    assert_eq!(restated, 1, "the buy repays the shares itself: {events:?}");
 }
 
 #[test]
