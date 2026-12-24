@@ -627,6 +627,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
   start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
   never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+- **A cross margin account restored without a liquidation setting borrows again**
+  (`rustrade-execution`). A `SimulatedVenue` snapshot taken during a liquidation, restored with a
+  `SpotMarginConfig` that sets none, stayed "being liquidated" for good and refused every loan. The
+  restore now ends the liquidation, and drops an outstanding margin call.
 - **A simulated venue no longer prices against an L1 book the market has moved past** (`rustrade`,
   #1285). On a feed that turns from quotes to bars, `DefaultInstrumentMarketData::market_snapshot`
   passed the last book's bid and ask through, however old, beside a newer candle's close. Under
