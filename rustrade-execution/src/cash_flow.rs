@@ -235,6 +235,16 @@ pub enum CashFlowKind {
         /// for more than was borrowed, such as whole lots.
         quantity: Option<Decimal>,
     },
+    /// A one-off fee for locating shares to borrow before selling them short, due whether or not
+    /// they are then sold.
+    ///
+    /// Separate from the [`BorrowFee`](Self::BorrowFee) charged for as long as the short is held.
+    LocateFee {
+        /// The fee per share.
+        price: Option<Decimal>,
+        /// The shares located. A venue may locate more than the short needs, such as whole lots.
+        quantity: Option<Decimal>,
+    },
     /// Interest on borrowed cash or assets.
     MarginInterest {
         /// The interest rate charged, as its source quotes it: per the venue's own period from a

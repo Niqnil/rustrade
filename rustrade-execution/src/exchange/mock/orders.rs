@@ -54,9 +54,9 @@ pub struct Reservation {
     /// default at placement, so that a resting order's later fill borrows or repays as it
     /// was placed to.
     pub effect: MarginEffect,
-    /// The interest a margin account charged on [`borrowed`](Self::borrowed) when it lent it, not
-    /// yet reported. Empty unless the order borrowed when it rested or was held and has traded
-    /// nothing since: the interest on a loan a fill takes is reported after that fill.
+    /// What a margin account charged for [`borrowed`](Self::borrowed) when it lent it, interest and
+    /// any locate fee, not yet reported. Empty unless the order borrowed when it rested or was held
+    /// and has traded nothing since: the charge on a loan a fill takes is reported after that fill.
     ///
     /// The balance restated when the order rested already includes the charge. Its cash flow is
     /// held back because nothing has traded: no position exists yet for it to belong to. The
@@ -67,6 +67,11 @@ pub struct Reservation {
     /// An order still open when a run stops has reported neither. Its balance includes the charge,
     /// but no cash flow reports it until the order is cancelled or expires.
     pub unreported_interest: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
+    /// When the locates for the shares it [`borrowed`](Self::borrowed) lapse, or `None` if they
+    /// needed none. Shares repaid before then are still located, for the account's next short.
+    /// Where they were located at different times, the earliest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located_until: Option<Timestamp>,
 }
 
 impl Reservation {
@@ -1261,6 +1266,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located_until: None,
         };
 
         let Err(AlreadyResting(refused)) = open.insert(RestingOrder::new(
@@ -1524,6 +1530,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located_until: None,
         }
     }
 

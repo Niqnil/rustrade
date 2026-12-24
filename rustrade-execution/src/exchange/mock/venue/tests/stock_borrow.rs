@@ -15,7 +15,7 @@ fn daily_fee() -> StockBorrowFee {
 }
 
 /// [`daily_fee`] with no stock given terms.
-fn unpriced_fee() -> StockBorrowFee {
+pub(super) fn unpriced_fee() -> StockBorrowFee {
     StockBorrowFee::new(DailyAccrual::new(
         Time::constant(20, 0, 0, 0),
         rustrade_instrument::zone::new_york().clone(),
@@ -25,16 +25,16 @@ fn unpriced_fee() -> StockBorrowFee {
     .with_lot(d("1"))
 }
 
-fn close(price: &str) -> CloseSeries {
+pub(super) fn close(price: &str) -> CloseSeries {
     CloseSeries::new(vec![(Timestamp::MIN, d(price))]).unwrap()
 }
 
-fn at(text: &str) -> Timestamp {
+pub(super) fn at(text: &str) -> Timestamp {
     text.parse().unwrap()
 }
 
 /// The first three cutoffs of a run, which starts at 17:13 in New York on 2023-11-14.
-fn cutoffs() -> [Timestamp; 3] {
+pub(super) fn cutoffs() -> [Timestamp; 3] {
     [
         at("2023-11-15T01:00:00Z"),
         at("2023-11-16T01:00:00Z"),
@@ -43,13 +43,13 @@ fn cutoffs() -> [Timestamp; 3] {
 }
 
 /// A margin account holding `usdt` of quote and no BTC, its book at 49,000 / 49,100, charged `fee`.
-fn charged_venue(usdt: &str, fee: StockBorrowFee) -> SimulatedVenue {
+pub(super) fn charged_venue(usdt: &str, fee: StockBorrowFee) -> SimulatedVenue {
     margin_market_venue("0", usdt)
         .with_stock_borrow(Arc::new(fee))
         .unwrap()
 }
 
-fn trade(venue: &mut SimulatedVenue, side: Side, quantity: &str, effect: MarginEffect) {
+pub(super) fn trade(venue: &mut SimulatedVenue, side: Side, quantity: &str, effect: MarginEffect) {
     let outcome = venue.open_order(with_effect(
         market_order("order", side, quantity, TimeInForce::ImmediateOrCancel),
         effect,
@@ -58,7 +58,7 @@ fn trade(venue: &mut SimulatedVenue, side: Side, quantity: &str, effect: MarginE
 }
 
 /// The cash flows of `events`, each with the balance restated right before it.
-fn fees(
+pub(super) fn fees(
     events: &[UnindexedAccountEvent],
 ) -> Vec<(
     AssetBalance<AssetNameExchange>,

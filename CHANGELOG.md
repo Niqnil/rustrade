@@ -197,8 +197,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
   each of which refuses an empty history. Set a model with `SimVenueOptions::with_stock_borrow` or
   `SimulatedVenue::with_stock_borrow`. Shares borrowed for a sell that has not filled cost
-  nothing. Not modelled: monthly posting, locates and recalls. The new `AccountState::short` gives
+  nothing. Not modelled: monthly posting and recalls. The new `AccountState::short` gives
   how much of an asset the account is short.
+- **A locate fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, #910). A short in a stock whose `StockBorrowTerms` have prices from the new
+  `with_locate_prices` pays, when the order that borrows the shares is accepted, a fee per share
+  for whole lots of them, reported as the new `CashFlowKind::LocateFee`. What a lot leaves over
+  covers the next short until the day's cutoff. Buying a short back returns no locate, no fee is
+  refunded, and an order whose fee the free balance cannot pay is refused. A caller's own model
+  answers `StockBorrowModel::locate`, which charges nothing unless implemented. A venue with a
+  shortability provider now refuses a short in a stock charged a borrow fee where the provider does
+  not say how much there is to borrow. Not modelled: the separate request for a locate that some
+  brokers require before the order. `Reservation` has a new field, `located_until`.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request

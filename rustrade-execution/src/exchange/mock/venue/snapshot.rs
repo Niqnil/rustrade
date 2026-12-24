@@ -2,7 +2,7 @@
 
 use super::price_window::PriceWindow;
 use super::{
-    NetPosition, SimulatedVenue, VenueRegime,
+    NetPosition, SimulatedVenue, UnusedLocate, VenueRegime,
     config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules},
     liquidation::LiquidationState,
 };
@@ -131,6 +131,11 @@ pub struct SimulatedVenueSnapshot {
     /// field ignores it, so it restores such a snapshot with every instruction dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lapse_instructed: Vec<InstrumentNameExchange>,
+    /// Sorted by asset. The shares of each stock located and not yet borrowed. Left out when
+    /// empty, and read as empty when absent, as `corporate_actions_applied` is. A release from
+    /// before the field ignores it, so it charges the next short for a locate the account has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    located: Vec<(AssetNameExchange, UnusedLocate)>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -385,6 +390,14 @@ impl SimulatedVenue {
                 .cloned()
                 .sorted_unstable()
                 .collect(),
+            located: self
+                .located
+                .iter()
+                .filter(|(_, unused)| {
+                    !unused.shares.is_zero() && self.time_exchange_latest < unused.until
+                })
+                .map(|(asset, unused)| (asset.clone(), *unused))
+                .collect(),
         }
     }
 
@@ -570,6 +583,7 @@ impl SimulatedVenue {
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))
+            .or_else(|| first_repeat(snapshot.located.iter().map(|(asset, _)| asset)))
         {
             return Err(VenueRestoreError::DuplicateAsset(repeat.clone()));
         }
@@ -630,6 +644,7 @@ impl SimulatedVenue {
             corporate_actions_applied,
             restated_strikes,
             lapse_instructed,
+            located,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -675,6 +690,7 @@ impl SimulatedVenue {
         venue.corporate_actions_applied = corporate_actions_applied.into_iter().collect();
         venue.restated_strikes = restated_strikes.into_iter().collect();
         venue.lapse_instructed = lapse_instructed.into_iter().collect();
+        venue.located = located.into_iter().collect();
         venue.refresh_next_charge();
         venue.refresh_next_loan_charge();
         venue.refresh_next_option_expiry();

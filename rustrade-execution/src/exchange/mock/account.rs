@@ -883,18 +883,53 @@ impl AccountState {
         lending: Lending,
         time_exchange: Timestamp,
     ) -> Result<Committed, BalanceInsufficient> {
-        let (funding, delivery) = match credit {
-            Some(Credit::PaidBack(amount)) => {
-                debug_assert!(
-                    !amount.is_sign_negative(),
-                    "a credit of {amount} {} is negative: a loss beyond the margin is debited",
-                    debit.asset
-                );
-                (*amount, None)
-            }
-            Some(Credit::Delivery(delivery)) => (Decimal::ZERO, Some(delivery)),
-            None => (Decimal::ZERO, None),
-        };
+        let Loan {
+            borrowed,
+            excess_borrowed,
+        } = self.loan_for(debit, credit, effect, lending)?;
+        let (funding, delivery) = funding_of(debit, credit);
+        let required = debit.settled + debit.reserved;
+
+        // Applied only now that every requirement is covered, so a refusal moves nothing.
+        if !borrowed.is_zero() {
+            self.borrow(&debit.asset, borrowed, time_exchange);
+        }
+        if !funding.is_zero() {
+            let balance = self.balance_expect(&debit.asset);
+            balance.balance.total += funding;
+            balance.balance.free += funding;
+        }
+
+        // Infallible: `free` now covers the whole requirement. `total` cannot fall below `free`,
+        // which the reserve takes the whole requirement out of, and whatever was reserved and not
+        // settled stays held.
+        self.reserve(&debit.asset, required, time_exchange)?;
+        let paid = self.settle(&debit.asset, debit.settled, time_exchange);
+        let received = delivery.map(|delivery| self.deliver(delivery, effect, time_exchange));
+
+        Ok(Committed {
+            paid,
+            received,
+            borrowed,
+            excess_borrowed,
+        })
+    }
+
+    /// The loan [`commit`](Self::commit) would take for the same arguments, moving nothing.
+    ///
+    /// # Errors
+    /// As [`commit`](Self::commit), which refuses exactly what this does.
+    ///
+    /// # Panics
+    /// If a cash account has no balance in the paying asset, as [`commit`](Self::commit) does.
+    pub(super) fn loan_for(
+        &mut self,
+        debit: &Debit,
+        credit: Option<&Credit>,
+        effect: MarginEffect,
+        lending: Lending,
+    ) -> Result<Loan, BalanceInsufficient> {
+        let (funding, delivery) = funding_of(debit, credit);
 
         // Asked for as one requirement, so a refusal refuses the arrival rather than half of it.
         // A margin account lends the shortfall, or the asset's minimum borrow if that is more,
@@ -919,10 +954,13 @@ impl AccountState {
             .filter(|room| *room < borrowable);
         let lendable = capped.unwrap_or(borrowable);
         let shortfall = required - (free + funding);
-        let loan = shortfall.max(min_borrow);
-        let (borrowed, excess_borrowed) = match shortfall > Decimal::ZERO {
-            false => (Decimal::ZERO, Decimal::ZERO),
-            true if lends && loan <= lendable => (loan, loan - shortfall),
+        let least = shortfall.max(min_borrow);
+        let loan = match shortfall > Decimal::ZERO {
+            false => Loan::default(),
+            true if lends && least <= lendable => Loan {
+                borrowed: least,
+                excess_borrowed: least - shortfall,
+            },
             true => {
                 return Err(BalanceInsufficient {
                     asset: debit.asset.clone(),
@@ -956,29 +994,7 @@ impl AccountState {
             }
         }
 
-        // Applied only now that every requirement is covered, so a refusal moves nothing.
-        if !borrowed.is_zero() {
-            self.borrow(&debit.asset, borrowed, time_exchange);
-        }
-        if !funding.is_zero() {
-            let balance = self.balance_expect(&debit.asset);
-            balance.balance.total += funding;
-            balance.balance.free += funding;
-        }
-
-        // Infallible: `free` now covers the whole requirement. `total` cannot fall below `free`,
-        // which the reserve takes the whole requirement out of, and whatever was reserved and not
-        // settled stays held.
-        self.reserve(&debit.asset, required, time_exchange)?;
-        let paid = self.settle(&debit.asset, debit.settled, time_exchange);
-        let received = delivery.map(|delivery| self.deliver(delivery, effect, time_exchange));
-
-        Ok(Committed {
-            paid,
-            received,
-            borrowed,
-            excess_borrowed,
-        })
+        Ok(loan)
     }
 
     #[allow(clippy::expect_used)] // Documented panic: an absent balance is a mis-specified fixture.
@@ -1009,6 +1025,29 @@ fn repay(balance: &mut Balance, available: Decimal) -> bool {
     balance.total -= repaid;
     balance.free -= repaid;
     principal > Decimal::ZERO && margin.borrowed.is_zero()
+}
+
+/// The loan one arrival takes: see [`Committed::borrowed`] and [`Committed::excess_borrowed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Loan {
+    pub borrowed: Decimal,
+    pub excess_borrowed: Decimal,
+}
+
+/// What `credit` pays back into the asset `debit` pays with, and what it delivers into another.
+fn funding_of<'a>(debit: &Debit, credit: Option<&'a Credit>) -> (Decimal, Option<&'a Delivery>) {
+    match credit {
+        Some(Credit::PaidBack(amount)) => {
+            debug_assert!(
+                !amount.is_sign_negative(),
+                "a credit of {amount} {} is negative: a loss beyond the margin is debited",
+                debit.asset
+            );
+            (*amount, None)
+        }
+        Some(Credit::Delivery(delivery)) => (Decimal::ZERO, Some(delivery)),
+        None => (Decimal::ZERO, None),
+    }
 }
 
 /// What one arriving order does to one asset's balance, as a single commitment.
@@ -1876,6 +1915,7 @@ mod tests {
             excess_borrowed,
             effect: MarginEffect::Borrow,
             unreported_interest: vec![],
+            located_until: None,
         };
         // The second's loan is more than the first's repay leaves free, so the order counts.
         let reservations = [
