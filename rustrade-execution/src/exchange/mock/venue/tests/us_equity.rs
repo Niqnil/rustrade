@@ -238,9 +238,9 @@ fn the_spread_and_fee_an_order_pays_lower_the_equity_it_is_checked_against() {
 }
 
 #[test]
-fn a_fee_taken_in_another_asset_counts_too() {
+fn a_fee_taken_in_another_asset_counts_undiscounted() {
     let mut config = config_with("10000", finra())
-        .with_fee_asset(FeeAssetConfig::new(qqq(), Decimal::ZERO).unwrap());
+        .with_fee_asset(FeeAssetConfig::new(qqq(), d("0.25")).unwrap());
     config.fee_model = FeeModelConfig::Percentage(PercentageFeeModel::new(d("0.01")));
     config.initial_state.balances.push(funded(qqq(), d("10")));
     let mut venue = venue_of(&config);
@@ -341,8 +341,14 @@ fn an_account_below_the_minimum_equity_borrows_nothing_to_open() {
         "an equity of 1999 usd is below the minimum of 2000",
     );
     refused(&market(&mut venue, spy_name(), Side::Sell, "1"), "minimum");
-    // Paid for with cash.
+    // Paid for with cash, to the last dollar.
+    let mut venue = account("1900");
     fills(&mut venue, spy_name(), Side::Buy, "19");
+    // An amend may spend what the order holds.
+    let mut venue = account("1900");
+    rests(&mut venue, spy_name(), Side::Buy, "90", "20", "spy");
+    let more = AmendPatch::default().with_quantity(d("21"));
+    assert_eq!(amend_refusal(amend(&mut venue, "spy", more)), None);
 
     let mut venue = account("2000");
     fills(&mut venue, spy_name(), Side::Buy, "21");
@@ -386,6 +392,16 @@ fn an_option_s_premium_comes_off_the_equity() {
         "an equity of 6000 usd against a maintenance requirement of 6025",
     );
     fills(&mut venue, spy_name(), Side::Buy, "240");
+}
+
+#[test]
+fn selling_a_covered_call_is_not_refused_for_margin() {
+    let mut config = config_with("10000", finra());
+    config.initial_state.balances = vec![funded(usd(), d("10000")), funded(spy(), d("100"))];
+    let mut venue = venue_of(&config);
+    // An equity of 20,000 backs exactly this.
+    fills(&mut venue, qqq_name(), Side::Buy, "700");
+    fills(&mut venue, option_name(), Side::Sell, "1");
 }
 
 #[test]
@@ -487,7 +503,7 @@ fn capacity(
 #[test]
 fn the_borrow_capacity_is_the_loan_behind_the_largest_order_accepted() {
     type Setup = fn(&mut SimulatedVenue);
-    let cases: [(Setup, &str, &str); 7] = [
+    let cases: [(Setup, &str, &str); 11] = [
         // 40,000 of stock on 10,000 of cash; 333.33 shares short.
         (|_| {}, "30000", "333.33"),
         // Holding 100: the rest of the 40,000; sold, then 333.33 short.
@@ -526,6 +542,48 @@ fn the_borrow_capacity_is_the_loan_behind_the_largest_order_accepted() {
             "18000",
             "200",
         ),
+        // Long 100, and a resting sell of 200 takes 6,600 of a sell's room, none of a buy's.
+        (
+            |venue| {
+                fills(venue, spy_name(), Side::Buy, "100");
+                rests(venue, spy_name(), Side::Sell, "110", "200", "rest");
+            },
+            "30000",
+            "213.33",
+        ),
+        // 3,250 left for SPY: selling all 100 would leave two resting sells to open 3,450, so
+        // 6.06 stay for the lower of them to close.
+        (
+            |venue| {
+                fills(venue, spy_name(), Side::Buy, "100");
+                rests(venue, spy_name(), Side::Sell, "120", "50", "far");
+                rests(venue, spy_name(), Side::Sell, "110", "50", "near");
+                fills(venue, qqq_name(), Side::Buy, "270");
+            },
+            "3000",
+            "93.93",
+        ),
+        // The mirror image: 3,250 left, and two resting buys would open 4,250, so 44.44 of the
+        // short stay for the higher of them to close. Selling opens 250 more at 30 a share.
+        (
+            |venue| {
+                fills(venue, spy_name(), Side::Sell, "100");
+                rests(venue, spy_name(), Side::Buy, "80", "100", "far");
+                rests(venue, spy_name(), Side::Buy, "90", "100", "near");
+                fills(venue, qqq_name(), Side::Buy, "270");
+            },
+            "5555.55",
+            "8.33",
+        ),
+        // Nothing to close, and just room for what rests.
+        (
+            |venue| {
+                rests(venue, spy_name(), Side::Buy, "80", "100", "rest");
+                fills(venue, qqq_name(), Side::Buy, "320");
+            },
+            "0",
+            "66.66",
+        ),
     ];
     for (index, (setup, buy, sell)) in cases.into_iter().enumerate() {
         for (side, expected) in [(Side::Buy, buy), (Side::Sell, sell)] {
@@ -553,7 +611,9 @@ fn the_borrow_capacity_is_the_loan_behind_the_largest_order_accepted() {
                 ),
                 REQUIREMENT,
             );
-            fills(&mut venue, spy_name(), side, &most.to_string());
+            if !most.is_zero() {
+                fills(&mut venue, spy_name(), side, &most.to_string());
+            }
         }
     }
 }

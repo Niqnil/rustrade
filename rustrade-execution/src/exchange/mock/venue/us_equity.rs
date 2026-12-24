@@ -76,17 +76,23 @@ impl Stock {
         })
     }
 
-    /// What the stock requires once every order resting on `side` has filled, best price first,
-    /// each closing what it can of the position before it opens any.
-    fn requires_filled(&self, side: Side, maintenance: &StockMarginRequirement) -> Decimal {
+    /// The orders resting on `side`, best price first: the order they fill in.
+    fn best_first(&self, side: Side) -> Vec<Shares> {
         let mut orders = self.resting(side).to_vec();
         orders.sort_by_key(|order| order.price);
         if side == Side::Buy {
             orders.reverse();
         }
+        orders
+    }
+
+    /// What the stock requires once every order resting on `side` has filled, best price first,
+    /// each closing what it can of the position before it opens any.
+    fn requires_filled(&self, side: Side, maintenance: &StockMarginRequirement) -> Decimal {
         let closable = self.closable(side);
         let mut left = closable;
-        let opened: Decimal = orders
+        let opened: Decimal = self
+            .best_first(side)
             .iter()
             .map(|order| {
                 let closes = left.min(order.quantity);
@@ -94,12 +100,16 @@ impl Stock {
                 maintenance.required(side, order.quantity - closes, order.price)
             })
             .sum();
-        let closed = closable - left;
-        let net = match side {
-            Side::Buy => self.net + closed,
-            Side::Sell => self.net - closed,
-        };
-        self.position_requires(net, maintenance) + opened
+        let after = self.moved(side, closable - left);
+        self.position_requires(after, maintenance) + opened
+    }
+
+    /// The position once `quantity` has traded on `side`.
+    fn moved(&self, side: Side, quantity: Decimal) -> Decimal {
+        match side {
+            Side::Buy => self.net + quantity,
+            Side::Sell => self.net - quantity,
+        }
     }
 
     /// The equity this stock must be backed by: the most of what it requires as it is, and with
@@ -111,7 +121,7 @@ impl Stock {
     }
 
     /// The most shares an order on `side` may trade at the mark while this stock requires no more
-    /// than `limit`, or `None` without a mark. Never less than closes what is
+    /// than `limit`, or `None` without a mark. Never less than what is
     /// [left to close](Self::left_to_close), which no requirement stops.
     fn most(
         &self,
@@ -121,50 +131,60 @@ impl Stock {
     ) -> Option<Decimal> {
         let mark = self.mark?;
         let least = self.left_to_close(side);
-        // The order closes first, so once it opens anything every order resting on its side opens
-        // in full.
-        let resting: Decimal = self
-            .resting(side)
-            .iter()
-            .map(|order| maintenance.required(side, order.quantity, order.price))
-            .sum();
         let closable = self.closable(side);
         let held = match closable.is_zero() {
             true => self.position_requires(self.net, maintenance),
             false => Decimal::ZERO,
         };
-        let room = limit - held - resting;
-        if room < Decimal::ZERO {
-            return Some(least);
-        }
-        let per_share = maintenance.required(side, Decimal::ONE, mark);
-        let opens = room
-            .checked_div(per_share)
-            .unwrap_or(Decimal::MAX / Decimal::TEN);
-        let quantity = closable + opens;
+        let orders = self.best_first(side);
+        let opened: Decimal = orders
+            .iter()
+            .map(|order| maintenance.required(side, order.quantity, order.price))
+            .sum();
+        // With the whole position closed, every order resting on its side opens in full.
+        let room = limit - held - opened;
+        let quantity = if room >= Decimal::ZERO {
+            let per_share = maintenance.required(side, Decimal::ONE, mark);
+            closable + shares_worth(room, per_share)?
+        } else {
+            // It must leave some of the position for those orders to close, the best first.
+            let mut over = -room;
+            let mut leaves = Decimal::ZERO;
+            for order in orders {
+                let per_share = maintenance.required(side, Decimal::ONE, order.price);
+                let closes = order.quantity.min(over.checked_div(per_share)?);
+                over -= closes * per_share;
+                leaves += closes;
+            }
+            (closable - leaves).trunc_with_scale(SHARE_DECIMALS)
+        };
 
-        // The orders on the other side open less as the position on `side` grows, so if they still
-        // require too much at this size, they do at every smaller one.
+        // The orders on the other side, or the position left, may require too much at that size,
+        // and then they do at every smaller one.
         let after = Stock {
-            net: match side {
-                Side::Buy => self.net + quantity,
-                Side::Sell => self.net - quantity,
-            },
+            net: self.moved(side, quantity),
             mark: self.mark,
             buys: self.buys.clone(),
             sells: self.sells.clone(),
         };
-        let other = match side {
-            Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy,
-        };
-        let opposed =
-            !after.resting(other).is_empty() && after.requires_filled(other, maintenance) > limit;
-        Some(match opposed {
+        Some(match after.requires(maintenance) > limit {
             true => least,
             false => quantity.max(least),
         })
     }
+}
+
+/// How many decimal places of a share [`Stock::most`] answers to, rounded down, so that what it
+/// answers is within the limit whatever its divisions rounded.
+const SHARE_DECIMALS: u32 = 12;
+
+/// The shares that `equity` backs at `per_share` each, or `None` if that is too many to count.
+fn shares_worth(equity: Decimal, per_share: Decimal) -> Option<Decimal> {
+    Some(
+        equity
+            .checked_div(per_share)?
+            .trunc_with_scale(SHARE_DECIMALS),
+    )
 }
 
 /// A US stock margin account as its rules see it: its equity, and what its stocks require.
@@ -300,6 +320,7 @@ impl SimulatedVenue {
         let Some((price, liquidity)) = self.estimate(order, band, market) else {
             return Ok(());
         };
+        // Its fee is in quote and undiscounted, as a hold's is, whatever asset the fill pays it in.
         let settlement = self.settlement(
             terms,
             self.net_position(terms, order.instrument),
@@ -365,9 +386,6 @@ impl SimulatedVenue {
                     };
                     stock.net += shares;
                     account.equity += shares * mark + paid;
-                    if settlement.fee_apart {
-                        account.equity -= settlement.fees.fees_quote.unwrap_or_default();
-                    }
                 }
             }
         } else {
