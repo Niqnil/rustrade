@@ -31,7 +31,7 @@ use crate::{
         PostOnlyCrossing, QueueModel, RestingFill, RestingLiquidity, StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
-    margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
+    margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig, SpotMarginRegime},
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
     market::{
         MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade, VenuePriceBand,
@@ -1299,7 +1299,7 @@ pub struct SimulatedVenue {
     queue_unsized: Throttled,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
-    spot_margin: Option<SpotMarginConfig>,
+    spot_margin: Option<SpotMarginRegime>,
     /// The third asset this venue charges spot fees in, or `None` to charge every fee under
     /// [`spot_fee_asset`](Self::spot_fee_asset). Fixed at construction from
     /// [`MockExecutionConfig::fee_asset`].
@@ -3275,7 +3275,7 @@ impl SimulatedVenue {
     fn repays_at_cancel(&self) -> bool {
         self.spot_margin
             .as_ref()
-            .is_some_and(SpotMarginConfig::auto_repay_at_cancel)
+            .is_some_and(SpotMarginRegime::auto_repay_at_cancel)
     }
 
     /// The most a margin account may borrow of the asset `debit` pays with, for an arrival on an
@@ -3311,7 +3311,7 @@ impl SimulatedVenue {
             .unwrap_or(Decimal::ZERO)
     }
 
-    /// How much more of `asset` the leverage limit of `config` lets this account borrow, whatever
+    /// How much more of `asset` the leverage limit of `regime` lets this account borrow, whatever
     /// order would borrow it: `(max_leverage − 1) · equity − debt`, never negative, in units of
     /// `asset`. See [`SpotMarginConfig`]'s `# How much it lends`.
     ///
@@ -3323,16 +3323,17 @@ impl SimulatedVenue {
     /// current ones. See [`SpotMarginConfig`]'s `# Borrow price window`.
     fn leverage_room(
         &self,
-        config: &SpotMarginConfig,
+        regime: &SpotMarginRegime,
         asset: &AssetNameExchange,
         priced: Option<(&Underlying<AssetNameExchange>, &MarketSnapshot)>,
     ) -> Option<Decimal> {
+        let SpotMarginRegime::Cross(config) = regime;
         let room = |prices: Prices<'_>| {
             // The asset being borrowed: owed, under the window, whatever the account owes now.
             let asset_price =
                 self.price_of(asset, config.valuation_asset(), priced, prices, true)?;
             let Valued { equity, debt } =
-                self.valued(config, MarginCheck::Borrow, priced, prices)?;
+                self.valued(regime, MarginCheck::Borrow, priced, prices)?;
 
             let headroom = (config.max_leverage() - Decimal::ONE) * equity - debt;
             // `price_of` never values an asset at zero, so the division is safe.
@@ -3419,7 +3420,7 @@ impl SimulatedVenue {
     /// account alike but for the ratios and the borrow price window.
     fn valued(
         &self,
-        config: &SpotMarginConfig,
+        config: &SpotMarginRegime,
         check: MarginCheck,
         priced: Option<(&Underlying<AssetNameExchange>, &MarketSnapshot)>,
         prices: Prices<'_>,
@@ -3929,6 +3930,7 @@ impl SimulatedVenue {
         let Some(window) = self
             .spot_margin
             .as_ref()
+            .and_then(SpotMarginRegime::cross)
             .and_then(SpotMarginConfig::borrow_price_window)
         else {
             return;
@@ -6389,7 +6391,7 @@ impl SimulatedVenue {
     /// an order.
     fn short_room(
         &self,
-        config: &SpotMarginConfig,
+        config: &SpotMarginRegime,
         instrument: &InstrumentNameExchange,
         base: &AssetNameExchange,
     ) -> Option<Decimal> {
@@ -10634,7 +10636,8 @@ enum MarginCheck {
 
 impl MarginCheck {
     /// The fraction of `asset`'s positive net that counts as equity for this check.
-    fn collateral_ratio(self, config: &SpotMarginConfig, asset: &AssetNameExchange) -> Decimal {
+    fn collateral_ratio(self, regime: &SpotMarginRegime, asset: &AssetNameExchange) -> Decimal {
+        let SpotMarginRegime::Cross(config) = regime;
         match self {
             Self::Borrow => config.borrow_collateral_ratio(asset),
             Self::Liquidation => config.liquidation_collateral_ratio(asset),
@@ -11943,7 +11946,7 @@ impl BaseStock {
     fn after_unheld(
         self,
         unheld: &[&OpenOrder],
-        config: &SpotMarginConfig,
+        config: &SpotMarginRegime,
         base: &AssetNameExchange,
     ) -> Self {
         if config.margin_effect() != MarginEffect::Borrow {
@@ -22223,7 +22226,7 @@ mod tests {
     ) -> SimulatedVenue {
         let mut config = margin_config("0", "100", "2")
             .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
-        config.spot_margin = Some(adjust(
+        config = config.with_spot_margin(adjust(
             SpotMarginConfig::new(quote(), d("2"), effect).unwrap(),
         ));
         let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -22309,16 +22312,27 @@ mod tests {
     // Spot margin: an asset's minimum borrow.
     // ---------------------------------------------------------------------------------------
 
+    /// `config`, its cross margin settings adjusted by `adjust`.
+    fn with_cross(
+        mut config: MockExecutionConfig,
+        adjust: impl FnOnce(SpotMarginConfig) -> SpotMarginConfig,
+    ) -> MockExecutionConfig {
+        let margin = config
+            .spot_margin
+            .take()
+            .and_then(SpotMarginRegime::into_cross);
+        config.with_spot_margin(adjust(margin.unwrap()))
+    }
+
     /// `config`, its spot margin lending no less than `min_borrow` of `asset`.
     fn with_min_borrow(
-        mut config: MockExecutionConfig,
+        config: MockExecutionConfig,
         asset: AssetNameExchange,
         min_borrow: &str,
     ) -> MockExecutionConfig {
-        config.spot_margin = config
-            .spot_margin
-            .map(|margin| margin.with_min_borrow(asset, d(min_borrow)).unwrap());
-        config
+        with_cross(config, |margin| {
+            margin.with_min_borrow(asset, d(min_borrow)).unwrap()
+        })
     }
 
     #[test]
@@ -22500,10 +22514,8 @@ mod tests {
 
     #[test]
     fn without_auto_repay_at_cancel_a_cancel_leaves_the_whole_minimum_owed() {
-        let mut config = with_min_borrow(margin_config("0", "100000", "3"), base(), "0.5");
-        config.spot_margin = config
-            .spot_margin
-            .map(|margin| margin.with_auto_repay_at_cancel(false));
+        let config = with_min_borrow(margin_config("0", "100000", "3"), base(), "0.5");
+        let config = with_cross(config, |margin| margin.with_auto_repay_at_cancel(false));
         let mut venue = market_venue_for(&config);
         venue.open_order(limit_request("rest", Side::Sell, "0.1", "50000", gtc()));
 
@@ -23050,14 +23062,13 @@ mod tests {
 
     /// `config`, its spot margin letting the account owe no more than `max_borrow` of `asset`.
     fn with_max_borrow(
-        mut config: MockExecutionConfig,
+        config: MockExecutionConfig,
         asset: AssetNameExchange,
         max_borrow: &str,
     ) -> MockExecutionConfig {
-        config.spot_margin = config
-            .spot_margin
-            .map(|margin| margin.with_max_borrow(asset, d(max_borrow)).unwrap());
-        config
+        with_cross(config, |margin| {
+            margin.with_max_borrow(asset, d(max_borrow)).unwrap()
+        })
     }
 
     /// A venue holding 10,000 USDT and no BTC, at leverage 3: the leverage limit lends up to 0.4

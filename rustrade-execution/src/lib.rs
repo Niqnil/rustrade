@@ -143,7 +143,7 @@ pub mod margin;
 pub use margin::{
     DailyMarginInterest, InterestCharge, InterestDue, InterestSchedule, MarginEffect,
     MarginInterestModel, PeriodicMarginInterest, SpotMarginConfig, SpotMarginConfigError,
-    SpotMarginLiquidation,
+    SpotMarginLiquidation, SpotMarginRegime,
 };
 pub mod margin_debt;
 pub use margin_debt::{MarginDebtKind, MarginDebtUpdate};

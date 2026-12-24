@@ -428,8 +428,11 @@ fn the_orders_working_on_the_option_are_cancelled_before_it_is_sold() {
 fn on_a_margin_venue_what_it_would_lend_counts_towards_a_call() {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
         selling_out("10000", "0", sell_out())(config);
-        config.spot_margin =
-            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
     });
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "1");
@@ -626,7 +629,8 @@ fn during_a_liquidation_what_the_venue_would_lend_does_not_count_towards_a_call(
             SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
                 .unwrap()
                 .with_liquidation(SpotMarginLiquidation::new(d("1.1"), d("0")).unwrap())
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     });
     feed(&mut venue, "100", "1.5", time(2));

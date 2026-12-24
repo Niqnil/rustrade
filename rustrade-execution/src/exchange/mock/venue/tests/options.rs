@@ -566,8 +566,11 @@ fn an_exercised_put_without_the_shares_takes_the_underlying_below_zero() {
 #[test]
 fn an_exercised_put_without_the_shares_on_a_margin_venue_borrows_them() {
     let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
-        config.spot_margin =
-            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
     });
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "1");
@@ -593,8 +596,11 @@ fn an_exercised_put_without_the_shares_on_a_margin_venue_borrows_them() {
 #[test]
 fn an_exercised_put_borrows_shares_that_are_not_shortable() {
     let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
-        config.spot_margin =
-            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
     })
     .with_shortability(Arc::new(ShortabilityTable::new(
         Shortability::new().with_shortable(false),
@@ -2502,7 +2508,8 @@ fn an_exercised_call_without_the_cash_on_a_margin_venue_borrows_it_and_charges_i
             SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
                 .unwrap()
                 .with_max_borrow(usd(), d("1"))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     })
     .with_margin_interest(Arc::new(super::FlatAtBorrow));

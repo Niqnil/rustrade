@@ -219,10 +219,9 @@ fn a_resting_margin_sell_has_borrowed_what_it_holds() {
 fn a_raised_margin_sell_borrows_only_what_it_adds() {
     let to = |quantity: &str| AmendPatch::default().with_quantity(d(quantity));
     for repays in [true, false] {
-        let mut config = margin_config("0", "1000000", "3");
-        config.spot_margin = config
-            .spot_margin
-            .map(|margin| margin.with_auto_repay_at_cancel(repays));
+        let config = with_cross(margin_config("0", "1000000", "3"), |margin| {
+            margin.with_auto_repay_at_cancel(repays)
+        });
         let mut venue = lending_venue(&config, available("1.5"));
         let rested = venue.open_order(gtc_limit("resting", Side::Sell, "1", "50000"));
         assert!(rested.response.state.is_accepted());
@@ -541,8 +540,11 @@ fn a_seeded_order_that_will_not_borrow_base_takes_nothing_from_what_is_available
     );
 
     let mut config = seeding(margin_config("0.5", "1000000", "3"), Side::Sell, "1", "0");
-    config.spot_margin =
-        Some(SpotMarginConfig::new(quote(), d("3"), MarginEffect::NoSideEffect).unwrap());
+    config.spot_margin = Some(
+        SpotMarginConfig::new(quote(), d("3"), MarginEffect::NoSideEffect)
+            .unwrap()
+            .into(),
+    );
     let mut venue = lending_venue(&config, available("0.2"));
     assert_eq!(capacity(&venue, Side::Sell), Some(d("0.2")));
     let mut short = |cid, quantity| {
@@ -614,7 +616,11 @@ fn a_restriction_counts_base_a_seeded_sell_will_take() {
     let seeded = seeding(margin_config("0", "1000000", "3"), Side::Sell, "1", "0");
     for effect in [MarginEffect::Borrow, MarginEffect::NoSideEffect] {
         let mut config = seeded.clone();
-        config.spot_margin = Some(SpotMarginConfig::new(quote(), d("3"), effect).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(quote(), d("3"), effect)
+                .unwrap()
+                .into(),
+        );
         config.initial_state.balances[0].balance =
             Balance::new_margin(d("1.5"), d("1.5"), d("1"), Decimal::ZERO);
         let table = ShortabilityTable::new(Shortability::new()).with_short_sale_restriction(

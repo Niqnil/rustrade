@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use rustrade_execution::{
     AccountSnapshot, InstrumentAccountSnapshot, UnindexedAccountSnapshot,
     balance::{AssetBalance, Balance, MarginDetails},
-    margin::SpotMarginConfig,
+    margin::SpotMarginRegime,
     position::{Position, PositionReport},
 };
 use rustrade_instrument::{
@@ -291,7 +291,7 @@ impl SimStart {
         self,
         exchange: ExchangeId,
         instruments: &FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
-        spot_margin: Option<&SpotMarginConfig>,
+        spot_margin: Option<&SpotMarginRegime>,
     ) -> Result<(UnindexedAccountSnapshot, Vec<PositionSeed>), SimStartError> {
         let lends = spot_margin.is_some();
 
@@ -506,11 +506,11 @@ impl SimStart {
 /// Values as the venue's own lending limit does, so that a start it accepts is one the venue
 /// would have lent: equity is each asset's net holding, debt each asset's principal and interest.
 fn check_leverage(
-    config: &SpotMarginConfig,
+    regime: &SpotMarginRegime,
     balances: &FnvIndexMap<AssetNameExchange, (Decimal, MarginDetails)>,
     prices: &[StartPrice<'_>],
 ) -> Result<(), SimStartError> {
-    let valuation = config.valuation_asset();
+    let valuation = regime.valuation_asset();
     let mut equity = Decimal::ZERO;
     let mut debt = Decimal::ZERO;
     let mut unvalued = Vec::new();
@@ -533,7 +533,11 @@ fn check_leverage(
         debt += owed * price;
     }
 
-    let max_leverage = config.max_leverage();
+    // The one regime there is, though the enum is non-exhaustive outside its crate.
+    let Some(cross) = regime.cross() else {
+        return Ok(());
+    };
+    let max_leverage = cross.max_leverage();
     if debt > (max_leverage - Decimal::ONE) * equity {
         unvalued.sort();
         return Err(SimStartError::OverLeveraged {
@@ -580,7 +584,7 @@ mod tests {
     use super::*;
     use crate::execution::builder::generate_mock_exchange_instruments;
     use rust_decimal_macros::dec;
-    use rustrade_execution::margin::MarginEffect;
+    use rustrade_execution::margin::{MarginEffect, SpotMarginConfig};
     use rustrade_instrument::{
         index::IndexedInstruments,
         instrument::kind::{
@@ -636,13 +640,14 @@ mod tests {
     }
 
     /// Spot margin lending up to `max_leverage`, valued in USDT.
-    fn lends(max_leverage: Decimal) -> SpotMarginConfig {
+    fn lends(max_leverage: Decimal) -> SpotMarginRegime {
         SpotMarginConfig::new(
             AssetNameExchange::new("usdt"),
             max_leverage,
             MarginEffect::Borrow,
         )
         .unwrap()
+        .into()
     }
 
     /// The venue's instruments, plus BTC quoted in ETH.

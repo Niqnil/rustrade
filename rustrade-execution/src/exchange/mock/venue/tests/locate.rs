@@ -416,9 +416,9 @@ fn an_order_held_for_a_fresh_market_pays_once() {
 /// Where a cancelled order's loan stays owed, its shares are still borrowed, so none are returned.
 #[test]
 fn a_cancel_that_repays_nothing_returns_no_locate() {
-    let mut config = margin_config("0", "100000", "3");
-    let margin = config.spot_margin.take().unwrap();
-    let config = config.with_spot_margin(margin.with_auto_repay_at_cancel(false));
+    let config = with_cross(margin_config("0", "100000", "3"), |margin| {
+        margin.with_auto_repay_at_cancel(false)
+    });
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
         .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d("2")))))
         .unwrap();

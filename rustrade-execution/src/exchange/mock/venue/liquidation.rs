@@ -10,7 +10,7 @@ use crate::{
     cash_flow::{CashFlow, CashFlowId, CashFlowKind},
     exchange::mock::account::{Credit, Delivery},
     fee::Liquidity,
-    margin::{MarginEffect, SpotMarginLiquidation},
+    margin::{MarginEffect, SpotMarginLiquidation, SpotMarginRegime},
     notice::{AccountNotice, NoticeKind},
     order::{id::StrategyId, state::EndReason},
     trade::{TimeSource, Trade, TradeOrigin},
@@ -109,7 +109,8 @@ impl SimulatedVenue {
         let Some(config) = self.spot_margin.as_ref() else {
             return;
         };
-        let Some(liquidation) = config.liquidation() else {
+        let SpotMarginRegime::Cross(cross) = config;
+        let Some(liquidation) = cross.liquidation() else {
             return;
         };
         let valuation = config.valuation_asset().clone();

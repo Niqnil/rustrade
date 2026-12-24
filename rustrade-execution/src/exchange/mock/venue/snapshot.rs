@@ -13,6 +13,7 @@ use crate::{
         account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
         orders::LocatedShares,
     },
+    margin::SpotMarginRegime,
     short_option::Collateral,
     slippage::Slippage,
     stored::FormatVersion,
@@ -673,6 +674,7 @@ impl SimulatedVenue {
         if config
             .spot_margin
             .as_ref()
+            .and_then(SpotMarginRegime::cross)
             .is_some_and(|margin| margin.borrow_price_window().is_some())
         {
             venue.borrow_prices = borrow_prices.into_iter().collect();

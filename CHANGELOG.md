@@ -405,6 +405,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AccountState::borrowed` gives the principal owed of an asset, without interest.
 - **`BorrowReject::available` on a refused amend is what is left beyond what the order already
   takes** (`rustrade-execution`, #910). For a CFD sell it used to include the order's own quantity.
+- **BREAKING: `MockExecutionConfig::spot_margin` holds a `SpotMarginRegime`** (`rustrade-execution`,
+  #911), so that a simulated margin account can follow rules other than a crypto venue's.
+  `SpotMarginRegime::Cross` holds today's `SpotMarginConfig`, whose behaviour is unchanged.
+  `with_spot_margin` takes either. Code that sets the field wraps the configuration with `.into()`,
+  and code that reads it calls `cross` or `into_cross`. Serialised, the configuration now sits under
+  its regime's name: `"spot_margin": {"cross": {..}}`.
 - **BREAKING: `ShortabilityTable::new` takes how to describe an instrument it has no entry for**
   (`rustrade-execution`, #910), and the table no longer implements `Default`. A gap in the data used
   to allow every short. Pass `Shortability::new().with_shortable(false)` to refuse one, or
