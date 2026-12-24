@@ -424,6 +424,15 @@ impl SimulatedVenue {
         if order.quantity <= left_to_close {
             return Ok(());
         }
+        if self.liquidation.under_way() {
+            return Err(ApiError::BalanceInsufficient(
+                Some(config.valuation_asset().clone()),
+                format!(
+                    "cannot open {}: the account is being liquidated",
+                    order.instrument
+                ),
+            ));
+        }
         // Its fee is in quote and undiscounted, as a hold's is, whatever asset the fill pays it in.
         let settlement = self.settlement(
             terms,
@@ -540,7 +549,8 @@ impl SimulatedVenue {
             mark: Some(mark),
             ..Stock::default()
         });
-        let quantity = match account.equity < config.minimum_equity() {
+        let closes_only = self.liquidation.under_way() || account.equity < config.minimum_equity();
+        let quantity = match closes_only {
             // It borrows nothing to open a position, but what closes one is lent.
             true => position.left_to_close(side),
             // Without `stock`, so what every other stock leaves for it.

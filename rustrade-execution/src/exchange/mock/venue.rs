@@ -96,6 +96,7 @@ mod corporate_action;
 mod expiry_rules;
 mod lapse;
 mod liquidation;
+mod margin_call;
 mod price_window;
 mod queue;
 mod reference;
@@ -476,7 +477,9 @@ pub enum VenueRegime {
 /// [`SpotMarginConfig::with_liquidation`]: then, after each input, an account whose margin level
 /// has fallen to the configured level has its open orders cancelled and every debt closed by
 /// forced trades, reported as [`TradeOrigin::Liquidation`] fills, and is charged a fee. See
-/// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation).
+/// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation). A US stock margin account has
+/// rules of its own, margin calls among them: see
+/// [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig).
 ///
 /// [`Balance::margin`]: crate::balance::Balance::margin
 ///
@@ -1334,6 +1337,11 @@ pub struct SimulatedVenue {
     /// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation): whether a liquidation is
     /// under way, and whether a margin call is outstanding.
     liquidation: liquidation::LiquidationState,
+    /// A US stock margin account's calls, and the positions its trades are measured from.
+    stock_calls: margin_call::StockCalls,
+    /// The next daily cutoff of a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement)
+    /// after the instant reached, if it has one.
+    next_margin_cutoff: Option<Timestamp>,
     /// How many checkpoints this venue has taken, which numbers the next. Kept in its snapshot, so
     /// a restored venue never repeats an id.
     checkpoint_sequence: u64,
@@ -1651,6 +1659,8 @@ impl SimulatedVenue {
             next_loan_charge_loans: 0,
             reported_debt,
             liquidation: Default::default(),
+            stock_calls: Default::default(),
+            next_margin_cutoff: None,
             checkpoint_sequence: 0,
             long_option_expiry: config.long_option_expiry,
             short_put_collateral: config.short_put_collateral,
@@ -1819,6 +1829,7 @@ impl SimulatedVenue {
         });
         // A window judged under the calendar replaced no longer holds.
         self.session_cache = SessionCache::default();
+        self.refresh_next_margin_cutoff();
         self.resolve_seeded_deadlines()
             .map_err(VenueConfigError::SessionCalendar)?;
         self.resolve_expiry_rules()?;
@@ -1906,7 +1917,8 @@ impl SimulatedVenue {
     /// The next instant at which this venue has something to do of its own accord: an open order
     /// reaching its deadline, a holding-cost boundary of a position it holds, an interest boundary
     /// of a loan it made, a stock borrow model's boundary while it has lent stock, an option it
-    /// lists expiring, or an [expiry sell-out](MockExecutionConfig::expiry_sell_out) check.
+    /// lists expiring, an [expiry sell-out](MockExecutionConfig::expiry_sell_out) check, or the
+    /// daily cutoff of a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement).
     ///
     /// For a driver with a timeline of its own, such as `SimRunner`, which moves the clock to this
     /// instant so that an expiry or a charge happens when it is due rather than when the next
@@ -1931,9 +1943,11 @@ impl SimulatedVenue {
     /// [`advance_time`](Self::advance_time) and [`apply_market`](Self::apply_market), and
     /// [`open_order`](Self::open_order) for an option the cutoff is not placed for, and
     /// [`instruct_exercise`](Self::instruct_exercise) for one the lapse deadline is not placed
-    /// for.
+    /// for. Nor does it run on without one when a
+    /// [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) has a daily cutoff.
     pub fn next_deadline(&self) -> Option<Timestamp> {
         self.assert_expiry_rules_placed();
+        self.assert_margin_cutoff_placed();
         let expiry = self.account.orders().next_expiry();
         expiry
             .into_iter()
@@ -1941,6 +1955,7 @@ impl SimulatedVenue {
             .chain(self.next_loan_charge)
             .chain(self.next_option_expiry)
             .chain(self.next_sell_out)
+            .chain(self.next_margin_cutoff)
             .min()
     }
 
@@ -2067,7 +2082,9 @@ impl SimulatedVenue {
     /// Last, a spot margin account configured with a
     /// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) is checked at
     /// `time_exchange`, and the notices, cancels, forced trades and fee that check causes follow
-    /// everything else, stamped there too.
+    /// everything else, stamped there too. So it is for a US stock margin account with a
+    /// [`MarginEnforcement`](crate::stock_margin::MarginEnforcement), but that a call its daily
+    /// cutoff finds is stamped at the cutoff, among the charges.
     ///
     /// # The clock never moves back
     /// An instant earlier than the latest this venue has reached, through this call or through
@@ -2093,6 +2110,8 @@ impl SimulatedVenue {
     /// - If a configured [`HoldingCostModel`], [`MarginInterestModel`] or [`StockBorrowModel`]
     ///   breaks its contract: a boundary not after the instant it was asked from, or a negative
     ///   interest or borrow fee.
+    /// - If a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) has a daily cutoff and
+    ///   this venue has no session calendar of its own to place it.
     /// - If an [expiry sell-out](MockExecutionConfig::expiry_sell_out),
     ///   [expiry-day cutoff](MockExecutionConfig::expiry_day_cutoff) or
     ///   [lapse deadline](MockExecutionConfig::lapse_deadline) needing a session calendar still
@@ -2135,7 +2154,8 @@ impl SimulatedVenue {
     /// being charged, and a gap of several boundaries is caught up exactly. Interest charged at
     /// one boundary is not principal, so it does not change what the next one charges. The
     /// exception is an option's expiry, whose delivery can lend, so the clock stops at each one on
-    /// the way, and the boundaries after it are charged on what it left. An expiry sell-out changes
+    /// the way, and the boundaries after it are charged on what it left. It stops at each daily
+    /// margin cutoff too, which is checked once everything due by then is charged. An expiry sell-out changes
     /// no loan: an option order never borrows, and what the sale is paid goes to `free`.
     ///
     /// # Panics
@@ -2144,21 +2164,31 @@ impl SimulatedVenue {
     /// [`MarginInterestModel`] and [`StockBorrowModel`].
     fn accrue(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
         let mut events = Vec::new();
-        while let Some(expiry) = self.next_option_expiry.filter(|expiry| {
-            *expiry < now
-                && self
-                    .accrued_through
-                    .is_some_and(|reached| *expiry > reached)
-        }) {
-            events.append(&mut self.accrue_through(expiry));
+        loop {
+            let reached = self.accrued_through;
+            let ahead = |stop: &Timestamp| reached.is_some_and(|reached| *stop > reached);
+            let cutoff = self.next_margin_cutoff.filter(ahead);
+            let stop = self
+                .next_option_expiry
+                .filter(ahead)
+                .into_iter()
+                .chain(cutoff)
+                .min()
+                .map_or(now, |stop| stop.min(now));
+            events.append(&mut self.accrue_through(stop));
+            if cutoff == Some(stop) {
+                self.end_margin_day(stop, &mut events);
+            }
+            if stop >= now {
+                return events;
+            }
         }
-        events.append(&mut self.accrue_through(now));
-        events
     }
 
     /// [`accrue`](Self::accrue), over a stretch with no option expiry before `now` itself.
     fn accrue_through(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
         self.assert_expiry_rules_placed();
+        self.assert_margin_cutoff_placed();
         let after = match self.accrued_through {
             // The clock's first move: charging starts here.
             None => {
@@ -2169,6 +2199,7 @@ impl SimulatedVenue {
                 // A sell-out check at or before this instant is not run: the venue holds no
                 // market yet to sell at, as charging starts here.
                 self.refresh_next_sell_out();
+                self.start_margin_day();
                 let mut events = Vec::new();
                 // An option already expired when the clock first moves, held or with orders since
                 // `initial_state`, has its orders retired now, and its position settles on the
@@ -3307,7 +3338,7 @@ impl SimulatedVenue {
         };
         if effect != MarginEffect::Borrow
             || terms.holds_position()
-            || self.liquidation.under_way()
+            || self.lending_stopped()
             || self.account.free(&debit.asset) >= debit.settled + debit.reserved
         {
             return Decimal::ZERO;
@@ -3327,6 +3358,12 @@ impl SimulatedVenue {
                 debit.settled + debit.reserved - self.account.free(&debit.asset)
             }
         }
+    }
+
+    /// Whether a liquidation under way stops this venue lending. A US stock margin account's
+    /// refuses the orders that open a position instead, so that one closing a short may borrow.
+    fn lending_stopped(&self) -> bool {
+        self.liquidation.under_way() && self.stock_margin().is_none()
     }
 
     /// How much more of `asset` the leverage limit of `config` lets this account borrow, whatever
@@ -3781,6 +3818,8 @@ impl SimulatedVenue {
     /// - If a configured [`HoldingCostModel`], [`MarginInterestModel`] or [`StockBorrowModel`]
     ///   breaks its contract: a boundary not after the instant it was asked from, or a negative
     ///   interest or borrow fee.
+    /// - If a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) has a daily cutoff and
+    ///   this venue has no session calendar of its own to place it.
     /// - If an [expiry sell-out](MockExecutionConfig::expiry_sell_out),
     ///   [expiry-day cutoff](MockExecutionConfig::expiry_day_cutoff) or
     ///   [lapse deadline](MockExecutionConfig::lapse_deadline) needing a session calendar still
@@ -6448,7 +6487,7 @@ impl SimulatedVenue {
 
         // The cap or the lender alone rules a loan out when it leaves none, or less than the least
         // that may be lent, whatever the leverage limit would leave.
-        let ruled_out = self.liquidation.under_way()
+        let ruled_out = self.lending_stopped()
             || limit_room.is_some_and(|room| room.is_zero() || room < min_borrow);
         let room = match ruled_out {
             true => Some(Decimal::ZERO),
@@ -25108,6 +25147,7 @@ mod tests {
     mod lapse;
     mod liquidation;
     mod locate;
+    mod margin_call;
     mod margin_shortability;
     mod one_sided_book;
     mod options;

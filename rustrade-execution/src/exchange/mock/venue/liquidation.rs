@@ -21,7 +21,7 @@ use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
 };
 use rustrade_integration::collection::snapshot::Snapshot;
-use smol_str::ToSmolStr;
+use smol_str::{SmolStr, ToSmolStr};
 use tracing::warn;
 
 /// Where a spot margin account stands against its [`SpotMarginLiquidation`].
@@ -47,6 +47,27 @@ impl LiquidationState {
     /// Whether a margin call has been sent and not yet restored.
     pub(super) fn margin_called(&self) -> bool {
         self.margin_called
+    }
+
+    /// Starts a liquidation, or goes on with the one under way: whether it starts here.
+    pub(super) fn start(&mut self) -> bool {
+        !std::mem::replace(&mut self.under_way, true)
+    }
+
+    /// Ends the liquidation under way, if there is one.
+    pub(super) fn end(&mut self) {
+        self.under_way = false;
+        self.warned_shortfall = false;
+    }
+
+    /// Whether to warn that a debt cannot be valued: the first time only.
+    pub(super) fn warn_unvalued(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned_unvalued, true)
+    }
+
+    /// Whether to warn that the liquidation under way left something to do: its first time only.
+    pub(super) fn warn_shortfall(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned_shortfall, true)
     }
 
     /// The state a venue restored from a snapshot starts in: a liquidation `under_way` and a
@@ -77,6 +98,15 @@ struct Leg {
     delivered_per_unit: Decimal,
 }
 
+/// A trade the venue forces on the account, priced and sized.
+pub(super) struct ForcedTrade {
+    pub(super) instrument: InstrumentNameExchange,
+    pub(super) terms: InstrumentTerms,
+    pub(super) side: Side,
+    pub(super) price: Decimal,
+    pub(super) quantity: Decimal,
+}
+
 /// How far below `Decimal::MAX` the largest quantity a search tries stays, as a factor on its
 /// cost, so that pricing it cannot overflow.
 const SEARCH_HEADROOM: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
@@ -100,14 +130,19 @@ fn search_limit(paid_per_unit: Decimal, price: Decimal) -> Decimal {
 impl SimulatedVenue {
     /// Checks a spot margin account against its configured [`SpotMarginLiquidation`] at the end of
     /// an input, sending the margin-call notices it has crossed into and liquidating the account
-    /// when it is due, onto `events`. Nothing without a configured liquidation.
+    /// when it is due, onto `events`. Nothing without a configured liquidation. A US stock margin
+    /// account is checked by [its own rules](Self::check_stock_calls).
     pub(super) fn check_margin(
         &mut self,
         time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
-        let Some(config) = self.spot_margin.as_ref().and_then(SpotMarginRegime::cross) else {
-            return;
+        let config = match &self.spot_margin {
+            Some(SpotMarginRegime::Cross(config)) => config,
+            Some(SpotMarginRegime::UsEquity(_)) => {
+                return self.check_stock_calls(time_exchange, events);
+            }
+            None => return,
         };
         let Some(liquidation) = config.liquidation() else {
             return;
@@ -119,11 +154,10 @@ impl SimulatedVenue {
             .balances()
             .any(|balance| owed(balance) > Decimal::ZERO)
         {
-            self.liquidation.under_way = false;
-            self.liquidation.warned_shortfall = false;
+            self.liquidation.end();
             if self.liquidation.margin_called {
                 self.liquidation.margin_called = false;
-                events.push(self.notice(NoticeKind::MarginRestored, None, time_exchange));
+                events.push(self.cross_notice(NoticeKind::MarginRestored, None, time_exchange));
             }
             return;
         }
@@ -131,8 +165,7 @@ impl SimulatedVenue {
         let Some(Valued { equity, debt }) =
             self.valued(config, MarginCheck::Liquidation, None, Prices::Current)
         else {
-            if !self.liquidation.warned_unvalued {
-                self.liquidation.warned_unvalued = true;
+            if self.liquidation.warn_unvalued() {
                 warn!(
                     exchange = %self.exchange,
                     %valuation,
@@ -165,7 +198,7 @@ impl SimulatedVenue {
                 true => NoticeKind::MarginCall,
                 false => NoticeKind::MarginRestored,
             };
-            events.push(self.notice(kind, Some(level), time_exchange));
+            events.push(self.cross_notice(kind, Some(level), time_exchange));
         }
     }
 
@@ -179,10 +212,9 @@ impl SimulatedVenue {
         time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
-        if !self.liquidation.under_way {
-            self.liquidation.under_way = true;
+        if self.liquidation.start() {
             self.liquidation.margin_called = false;
-            events.push(self.notice(NoticeKind::Liquidation, Some(level), time_exchange));
+            events.push(self.cross_notice(NoticeKind::Liquidation, Some(level), time_exchange));
         }
 
         self.cancel_orders(|_| true, time_exchange, &EndReason::Liquidation, events);
@@ -224,10 +256,8 @@ impl SimulatedVenue {
 
         let left = self.owed_assets();
         if left.is_empty() {
-            self.liquidation.under_way = false;
-            self.liquidation.warned_shortfall = false;
-        } else if !self.liquidation.warned_shortfall {
-            self.liquidation.warned_shortfall = true;
+            self.liquidation.end();
+        } else if self.liquidation.warn_shortfall() {
             warn!(
                 exchange = %self.exchange,
                 assets = ?left,
@@ -450,30 +480,78 @@ impl SimulatedVenue {
 
         // `Repay`, so what the trade delivers into an asset the account owes repays that loan.
         // Nothing borrows, and the account covers the debit, so this is not refused.
+        let trade = ForcedTrade {
+            instrument: leg.instrument.clone(),
+            terms: leg.terms.clone(),
+            side: leg.side,
+            price: leg.price,
+            quantity,
+        };
+        match self.force_trade(
+            trade,
+            &settlement,
+            MarginEffect::Repay,
+            time_exchange,
+            events,
+        ) {
+            true => delivered(&settlement.credit),
+            false => Decimal::ZERO,
+        }
+    }
+
+    /// What `trade` costs and delivers, as its own order's only fill, at the venue's clock.
+    pub(super) fn price_forced(&self, trade: &ForcedTrade) -> Settlement {
+        self.fill_settlement(
+            &trade.terms,
+            NetPosition::default(),
+            trade.side,
+            trade.quantity,
+            trade.price,
+            FeePricing::first(Liquidity::Taker, trade.quantity, self.time_exchange()),
+        )
+    }
+
+    /// Fills `trade`, which settles as `settlement`, with `effect` on the account's loans, as
+    /// `[balance.., trade]`. False if the account cannot pay for it, which leaves everything as it
+    /// was.
+    pub(super) fn force_trade(
+        &mut self,
+        ForcedTrade {
+            instrument,
+            terms,
+            side,
+            price,
+            quantity,
+        }: ForcedTrade,
+        settlement: &Settlement,
+        effect: MarginEffect,
+        time_exchange: Timestamp,
+        events: &mut Vec<UnindexedAccountEvent>,
+    ) -> bool {
         let Ok(mut commitment) = self.commit(
             &settlement.settled(),
             Some(&settlement.credit),
-            MarginEffect::Repay,
-            &leg.terms,
+            effect,
+            &terms,
             None,
-            // `Repay` borrows nothing, so there is no loan to link to the order.
+            // No client placed it, so there is no order to link a loan to.
             None,
             time_exchange,
         ) else {
-            return Decimal::ZERO;
+            return false;
         };
-        self.take_fee_apart(&settlement, &mut commitment, time_exchange);
-        self.consume_depth(&leg.instrument, leg.side, quantity);
+        self.take_fee_apart(settlement, &mut commitment, time_exchange);
+        self.consume_depth(&instrument, side, quantity);
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
             id: self.trade_id_sequence_fetch_add(),
             order_id,
-            instrument: leg.instrument.clone(),
+            instrument,
             strategy: StrategyId::unknown(),
             time_exchange,
-            side: leg.side,
-            price: leg.price,
+            side,
+            price,
             quantity,
             order_filled_quantity: Some(quantity),
             fees: settlement.fees.clone(),
@@ -483,9 +561,8 @@ impl SimulatedVenue {
             time_source: TimeSource::Venue,
         };
         self.account.ack_trade(trade.clone());
-
         self.push_committed(events, commitment, Some(trade));
-        delivered(&settlement.credit)
+        true
     }
 
     /// What filling `quantity` of `leg` costs and delivers, as its own order's only fill.
@@ -667,11 +744,22 @@ impl SimulatedVenue {
             .map_or(Decimal::ZERO, |valued| valued.debt)
     }
 
-    /// An account notice of `kind`, for the account as a whole, named as its kind is.
-    fn notice(
+    /// A [`notice`](Self::notice) of `kind`, named as its kind is.
+    fn cross_notice(
         &self,
         kind: NoticeKind,
         margin_level: Option<Decimal>,
+        time_exchange: Timestamp,
+    ) -> UnindexedAccountEvent {
+        self.notice(kind, margin_level, kind.to_smolstr(), time_exchange)
+    }
+
+    /// An account notice of `kind`, for the account as a whole, with `status`.
+    pub(super) fn notice(
+        &self,
+        kind: NoticeKind,
+        margin_level: Option<Decimal>,
+        status: impl Into<SmolStr>,
         time_exchange: Timestamp,
     ) -> UnindexedAccountEvent {
         self.build_account_event(AccountEventKind::Notice(AccountNotice::new(
@@ -679,7 +767,7 @@ impl SimulatedVenue {
             None,
             time_exchange,
             margin_level,
-            kind.to_smolstr(),
+            status.into(),
         )))
     }
 }

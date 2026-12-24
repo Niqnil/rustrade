@@ -5,6 +5,7 @@ use super::{
     NetPosition, SimulatedVenue, VenueRegime,
     config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules, NotQuotedInCash},
     liquidation::LiquidationState,
+    margin_call::StockCalls,
 };
 use crate::{
     balance::MarginDetails,
@@ -59,6 +60,8 @@ use thiserror::Error;
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
 ///   the prices over the borrow price window, and how far the slippage stream has drawn.
+/// - A US stock margin account's calls, when each falls due, and its positions at the last daily
+///   cutoff.
 /// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
 /// - The id of every corporate action the venue applied, so a restored venue applies none of them
 ///   again, and the strike each option a split restated took, which the restore gives the option
@@ -141,6 +144,10 @@ pub struct SimulatedVenueSnapshot {
     /// before the field ignores it, so it charges the next short for a locate the account has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     located: Vec<(AssetNameExchange, LocatedShares)>,
+    /// A US stock margin account's calls, and its positions at the last daily cutoff. Left out
+    /// when there are none, and read as none when absent, as `corporate_actions_applied` is.
+    #[serde(default, skip_serializing_if = "StockCalls::is_empty")]
+    stock_calls: StockCalls,
 }
 
 impl SimulatedVenueSnapshot {
@@ -374,6 +381,7 @@ impl SimulatedVenue {
                 .collect(),
             liquidation_under_way: self.liquidation.under_way(),
             margin_called: self.liquidation.margin_called(),
+            stock_calls: self.stock_calls.clone(),
             borrow_prices: self
                 .borrow_prices
                 .iter()
@@ -658,6 +666,7 @@ impl SimulatedVenue {
             restated_strikes,
             lapse_instructed,
             located,
+            stock_calls,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -678,6 +687,7 @@ impl SimulatedVenue {
             accrued_through.map_or(time_exchange, |reached| reached.max(time_exchange));
         venue.accrued_through = accrued_through;
         venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
+        venue.stock_calls = stock_calls;
         // A window the configuration no longer sets would never be read or trimmed.
         if config
             .spot_margin
@@ -709,6 +719,7 @@ impl SimulatedVenue {
         venue.refresh_next_loan_charge();
         venue.refresh_next_option_expiry();
         venue.refresh_next_sell_out();
+        venue.refresh_next_margin_cutoff();
         // An option the snapshot still holds past its expiry was waiting for a price to settle at,
         // so it waits again. Rebuilt rather than stored: it is exactly those positions.
         venue.expiry_pending = venue

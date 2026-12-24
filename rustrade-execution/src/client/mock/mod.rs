@@ -1025,8 +1025,9 @@ impl SessionCalendarConfig {
 /// A venue that cannot place the session for an instant (its calendar answers an error) trades as
 /// if open, and logs a warning the first time for each instrument.
 ///
-/// Margin liquidation is not held: it trades at the market the venue holds, whatever the hour, as
-/// during a halt.
+/// A cross margin account's liquidation is not held: it trades at the market the venue holds,
+/// whatever the hour, as during a halt. A US stock margin account's waits for the stock to trade:
+/// see [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig).
 #[non_exhaustive]
 #[derive(
     Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
