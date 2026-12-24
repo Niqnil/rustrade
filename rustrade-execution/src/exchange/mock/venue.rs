@@ -111,7 +111,7 @@ use queue::{Meets, Standing};
 
 pub use config::{
     AssetSource, AssetSpelledTwice, ExpiryRule, ExpiryRuleUnplaceable, InvalidOrderRules,
-    NotQuotedInCash, VenueConfigError,
+    NotQuotedInCash, StockFeesInShares, VenueConfigError,
 };
 pub use corporate_action::{
     CorporateActionOutcome, CorporateActionRefusal, CorporateActionResponse,
@@ -1333,9 +1333,8 @@ pub struct SimulatedVenue {
     /// restatement whose debt differs is followed by an [`AccountEventKind::MarginDebt`]. Seeded
     /// with the debt the account starts with.
     reported_debt: FnvHashMap<AssetNameExchange, MarginDetails>,
-    /// Where a spot margin account stands against its configured
-    /// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation): whether a liquidation is
-    /// under way, and whether a margin call is outstanding.
+    /// Whether a margin account's liquidation is under way, a cross or a US stock one's, and
+    /// whether a cross margin account's call is outstanding.
     liquidation: liquidation::LiquidationState,
     /// A US stock margin account's calls, and the positions its trades are measured from.
     stock_calls: margin_call::StockCalls,
@@ -1500,6 +1499,8 @@ impl SimulatedVenue {
     ///   [`InvalidOrderRules`].
     /// - [`VenueConfigError::NotQuotedInCash`] if it sets a US stock margin account and an
     ///   instrument is not quoted in its cash.
+    /// - [`VenueConfigError::StockFeesInShares`] if it sets a US stock margin account and
+    ///   [`SpotFeeAsset::Received`].
     pub fn try_new(
         config: &MockExecutionConfig,
         instruments: FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
@@ -1559,6 +1560,7 @@ impl SimulatedVenue {
         ))?;
         config::check_order_rules(&config.order_rules, &instruments)?;
         config::check_stocks_quoted_in_cash(config, &instruments)?;
+        config::check_stock_fees_in_cash(config)?;
         let positions = seeded_positions(&config.initial_state, &instruments)?;
         let mut account = AccountState::try_from(config.initial_state.clone())?;
         if config.spot_margin.is_some() {

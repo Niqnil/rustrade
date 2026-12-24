@@ -404,11 +404,13 @@ impl SimulatedVenue {
         let Some(config) = self.stock_margin() else {
             return Ok(());
         };
-        let spot = match terms.settles {
-            Settles::Spot => true,
-            Settles::Option { .. } if order.side == Side::Buy => false,
-            Settles::Option { .. } | Settles::Cfd => return Ok(()),
-        };
+        let spot = matches!(terms.settles, Settles::Spot);
+        // Selling an option and trading a CFD are secured by rules of their own.
+        let checked =
+            spot || (matches!(terms.settles, Settles::Option { .. }) && order.side == Side::Buy);
+        if !checked && !self.liquidation.under_way() {
+            return Ok(());
+        }
         // Before anything is valued: an order that only reduces needs no price to be let through.
         let base = &terms.underlying.base;
         let position = self.net_position(terms, order.instrument);
@@ -416,9 +418,13 @@ impl SimulatedVenue {
         let left_to_close = match spot {
             true => self.stock_left_to_close(base, order.side, left_out),
             false => {
-                -self
+                let held = self
                     .behind_resting(terms, order.instrument, order.side, position, left_out)
-                    .quantity
+                    .quantity;
+                match order.side {
+                    Side::Buy => -held,
+                    Side::Sell => held,
+                }
             }
         };
         if order.quantity <= left_to_close {

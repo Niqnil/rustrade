@@ -231,8 +231,9 @@ impl StockMarginRequirement {
 /// (zero for the close itself), on the venue's own session calendar:
 /// [`MockExecutionConfig::sessions`] or [`SimulatedVenue::with_session_calendar`], not an
 /// instrument's override. So it moves with an early close, and there is none on a weekend or a
-/// holiday the calendar lists. A venue with a cutoff and no such calendar panics when its clock
-/// first moves.
+/// holiday the calendar lists. Keep that time shorter than the sessions: a longer one puts a cutoff
+/// before its session opens, on a weekend for some. A venue with a cutoff and no such calendar
+/// panics when its clock first moves.
 ///
 /// Serialised externally tagged in snake case, such as
 /// `{"call": {"due_after": 2, "cutoff_before_close": {"secs": 600, "nanos": 0}}}`.
@@ -256,7 +257,7 @@ pub enum MarginEnforcement {
         /// How many cutoffs after the one ending the day of the call it falls due: 2 for two
         /// business days, 0 for the end of the same day. The day of a call ends at the first
         /// cutoff at or after it, so one sent after a day's cutoff belongs to the next day.
-        due_after: u32,
+        due_after: u8,
         /// When the initial requirement is checked each day, and calls fall due.
         cutoff_before_close: Duration,
     },
@@ -286,8 +287,9 @@ impl MarginEnforcement {
 /// here instead of by one leverage limit.
 ///
 /// Every instrument the venue trades must be quoted in the
-/// [valuation asset](Self::valuation_asset), which is the account's cash. Every other asset the
-/// account holds or owes is taken for a stock.
+/// [valuation asset](Self::valuation_asset), which is the account's cash, and fees must be charged
+/// in it: the venue refuses [`SpotFeeAsset::Received`](crate::fee::SpotFeeAsset::Received). Every
+/// other asset the account holds or owes is taken for a stock.
 ///
 /// # What an order may open
 /// An order that opens or increases a position is refused if it would leave the account's equity
@@ -348,7 +350,14 @@ impl MarginEnforcement {
 ///   prices, so a fall in price alone never causes one. An account may therefore hold four times
 ///   its equity during the day, but only twice overnight.
 ///
-/// While the venue cannot value a stock the account owes it checks neither, and warns once.
+/// While a stock the account holds or owes has no price yet, as after a restore, the venue checks
+/// neither, and warns once; a cutoff passed meanwhile leaves its day's trades to the next one. An
+/// asset held that no instrument of the venue prices counts for nothing.
+///
+/// A shortfall is liquidated at the first input at or after it is due, if it is still there then.
+/// A driver that does not stop at each
+/// [`next_deadline`](crate::exchange::mock::SimulatedVenue::next_deadline) therefore gives the
+/// account until its next input.
 ///
 /// ## Margin calls
 /// Under [`MarginEnforcement::Call`] each shortfall sends a
@@ -357,15 +366,19 @@ impl MarginEnforcement {
 /// whether by trading or because prices moved. The notice's status is `maintenance` or `initial`,
 /// and an account may have a call of each kind. Its margin level is the account's equity over that
 /// requirement, `None` if nothing is required. A shortfall that comes back is a new call, due
-/// later. A call due and not met is liquidated.
+/// later. A call due and not met is liquidated: the notice of that ends the call, and no
+/// `MarginRestored` follows, even if prices end the shortfall before anything trades.
 ///
 /// ## Liquidation
 /// The venue sends a [`NoticeKind::Liquidation`](crate::notice::NoticeKind::Liquidation), with the
 /// status and level as above, cancels every open order, then closes only as much as ends the
 /// shortfall: the position whose closing frees the most of the requirement first, then the next.
 /// Each trade is sized with its spread and fee counted and rounded up to the instrument's quantity
-/// step, else to a whole share. It fills as a market order would on arrival, within the price band
-/// and the depth on offer, and is reported as a
+/// step, else to a whole share. A position that cannot end the shortfall is closed whole, even
+/// where its spread and fee cost more than closing it frees. A trade fills as a market order would on arrival, within the price band
+/// and the depth on offer, however old the market is
+/// ([`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) holds orders, not these), and is reported
+/// as a
 /// [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation)'s trades are. There is no
 /// liquidation fee. Covering a short borrows the cash it lacks.
 ///

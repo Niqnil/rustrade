@@ -32,7 +32,7 @@ const LIQUIDATE_DAILY: MarginEnforcement = MarginEnforcement::Liquidate {
     cutoff_before_close: Some(TEN_MINUTES),
 };
 
-fn call(due_after: u32) -> MarginEnforcement {
+fn call(due_after: u8) -> MarginEnforcement {
     MarginEnforcement::Call {
         due_after,
         cutoff_before_close: TEN_MINUTES,
@@ -193,6 +193,56 @@ fn the_spread_and_fee_a_forced_trade_pays_are_sold_for_too() {
     );
     assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("61"))]);
     assert!(!venue.liquidation.under_way());
+}
+
+/// A fee of 1 an order, whatever its size.
+fn a_dollar_an_order() -> FeeModelConfig {
+    let component =
+        FeeComponent::new(FeeBasis::PerContract(Decimal::ZERO)).with_min_per_order(d("1"));
+    FeeModelConfig::Composite(CompositeFeeModel::new(vec![component]).unwrap())
+}
+
+#[test]
+fn a_fee_per_order_does_not_make_a_small_shortfall_close_the_whole_position() {
+    let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    config.fee_model = a_dollar_an_order();
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "399");
+    // Short by 0.84. One share frees 24.98, and costs 1.
+    let events = set_at(&mut venue, spy_name(), "99.917", time(2));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("1"))]);
+    assert!(!venue.liquidation.under_way());
+
+    // A debt of 29,802.083 against 398 shares: short by 24.62. A share frees 24.94, which the fee
+    // makes too little.
+    let events = set_at(&mut venue, spy_name(), "99.757", time(3));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("2"))]);
+}
+
+#[test]
+fn a_position_whose_closing_costs_more_than_it_frees_is_closed_whole() {
+    let mut venue = account("10000", LIQUIDATE);
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    // At a mid of 99 each share frees 24.75, and selling it costs 30.
+    let events = venue.apply_market(
+        &spy_name(),
+        MarketObservation::new(book("69", "129")),
+        time(2),
+    );
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("400"))]);
+}
+
+#[test]
+fn a_position_with_an_instrument_step_is_closed_by_that_step() {
+    let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    let mut rules = OrderRules::default();
+    rules.quantity.step = Some(d("0.5"));
+    config.order_rules.insert(spy_name(), rules);
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    // 300 short, at 24.75 a share: 12.1.
+    let events = set_at(&mut venue, spy_name(), "99", time(2));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("12.5"))]);
 }
 
 #[test]
@@ -438,7 +488,7 @@ fn a_maintenance_call_is_restored_by_a_price_that_recovers() {
 /// A maintenance call sent at `called` and due `due_after` cutoffs after that day's is liquidated
 /// at `due`, and not before.
 #[track_caller]
-fn a_call_falls_due(due_after: u32, called: &str, due: &str) {
+fn a_call_falls_due(due_after: u8, called: &str, due: &str) {
     let mut venue = account_at("10000", call(due_after), "2023-11-15T15:00:00Z");
     // Bought at twice the equity, so that no cutoff finds the initial requirement short.
     let _ = venue.advance_time(at(called) - SignedDuration::from_secs(1));
@@ -537,6 +587,29 @@ fn a_fall_in_price_alone_is_not_called_at_the_cutoff_and_a_purchase_only_for_its
     let events = venue.advance_time(at("2023-11-17T20:50:00Z"));
     assert_eq!(told(&events), says(NoticeKind::Liquidation, "initial"));
     assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("10"))]);
+}
+
+#[test]
+fn what_the_day_s_trades_added_is_closed_without_counting_the_fee_against_it() {
+    let mut config =
+        config_with("10000", finra().with_enforcement(LIQUIDATE_DAILY)).with_sessions(sessions());
+    config.fee_model = FeeModelConfig::Percentage(PercentageFeeModel {
+        rate: d("0.01"),
+        maker_rate: None,
+    });
+    let mut venue = venue_of(&config);
+    let _ = venue.advance_time(at("2023-11-15T15:00:00Z"));
+    fills(&mut venue, spy_name(), Side::Buy, "190");
+    assert_eq!(venue.advance_time(at("2023-11-15T20:50:00Z")), []);
+
+    // An equity of 7,901 against 9,000, of which the 190 shares held before require 8,550. The
+    // fee lowers the equity, but not below what already falls short: 450, at 45 a share.
+    let _ = set(&mut venue, spy_name(), "90", "2023-11-16T15:00:00Z");
+    fills(&mut venue, spy_name(), Side::Buy, "10");
+    let events = venue.advance_time(at("2023-11-16T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::Liquidation, "initial"));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("10"))]);
+    assert!(!venue.liquidation.under_way());
 }
 
 #[test]
@@ -658,6 +731,102 @@ fn a_short_that_cannot_be_valued_leaves_the_account_unchecked() {
     assert_eq!(set_at(&mut restored, qqq_name(), "90", time(2)), []);
     let events = set_at(&mut restored, spy_name(), "100", time(3));
     assert_eq!(told(&events), says(NoticeKind::Liquidation, "maintenance"));
+}
+
+#[test]
+fn a_long_with_no_price_yet_leaves_the_account_unchecked() {
+    let config = config_with("12000", finra().with_enforcement(LIQUIDATE));
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "200");
+    fills(&mut venue, qqq_name(), Side::Buy, "200");
+    let mut restored =
+        SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap();
+    // Without QQQ's 20,000 the account would seem to owe 8,000 more than it holds.
+    assert_eq!(set_at(&mut restored, spy_name(), "100", time(2)), []);
+    assert_eq!(set_at(&mut restored, qqq_name(), "100", time(3)), []);
+    // An equity of 8,000 against 9,000.
+    let events = set_at(&mut restored, qqq_name(), "80", time(4));
+    assert_eq!(told(&events), says(NoticeKind::Liquidation, "maintenance"));
+}
+
+#[test]
+fn an_asset_no_instrument_prices_counts_for_nothing_and_the_account_is_checked() {
+    let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    config.initial_state.balances.push(AssetBalance::new(
+        AssetNameExchange::new("eur"),
+        Balance::new(d("5000"), d("5000")),
+        time(0),
+    ));
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    let events = set_at(&mut venue, spy_name(), "99", time(2));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("13"))]);
+}
+
+#[test]
+fn a_cutoff_that_cannot_value_the_account_leaves_the_day_to_the_next() {
+    let config =
+        config_with("10000", finra().with_enforcement(LIQUIDATE_DAILY)).with_sessions(sessions());
+    let mut venue = account_at("10000", LIQUIDATE_DAILY, "2023-11-15T15:00:00Z");
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    let mut restored =
+        SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap();
+    assert_eq!(restored.advance_time(at("2023-11-15T20:50:00Z")), []);
+    let _ = set(&mut restored, spy_name(), "100", "2023-11-16T15:00:00Z");
+    let events = restored.advance_time(at("2023-11-16T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::Liquidation, "initial"));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("200"))]);
+}
+
+/// An account of 400 SPY at 99, being liquidated once SPY trades again.
+fn waiting_on_a_halt() -> SimulatedVenue {
+    let mut venue = account("10000", LIQUIDATE);
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    let halted =
+        MarketObservation::new(book("99", "99")).with_trading(Some(VenueTradingState::Halted));
+    let events = venue.apply_market(&spy_name(), halted, time(2));
+    assert_eq!(forced(&events), []);
+    assert!(venue.liquidation.under_way());
+    venue
+}
+
+#[test]
+fn a_restore_without_enforcement_ends_the_liquidation() {
+    let venue = waiting_on_a_halt();
+    let restore = |margin| {
+        let config = config_with("10000", margin).with_sessions(sessions());
+        SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap()
+    };
+    let kept = restore(finra().with_enforcement(LIQUIDATE));
+    assert!(kept.liquidation.under_way());
+    assert_eq!(kept.stock_calls, venue.stock_calls);
+
+    let mut dropped = restore(finra());
+    assert!(!dropped.liquidation.under_way());
+    assert!(dropped.stock_calls.is_empty());
+    assert_eq!(set_at(&mut dropped, spy_name(), "110", time(3)), []);
+    assert_eq!(set_at(&mut dropped, qqq_name(), "100", time(3)), []);
+    fills(&mut dropped, qqq_name(), Side::Buy, "1");
+}
+
+#[test]
+fn an_account_being_liquidated_writes_no_option_but_sells_one_it_holds() {
+    let mut venue = account("10000", LIQUIDATE);
+    fills(&mut venue, option_name(), Side::Buy, "1");
+    fills(&mut venue, spy_name(), Side::Buy, "380");
+    let halted =
+        MarketObservation::new(book("95", "95")).with_trading(Some(VenueTradingState::Halted));
+    let _ = venue.apply_market(&spy_name(), halted, time(2));
+    assert!(venue.liquidation.under_way());
+    refused(
+        &market(&mut venue, option_name(), Side::Sell, "2"),
+        "being liquidated",
+    );
+    fills(&mut venue, option_name(), Side::Sell, "1");
+    refused(
+        &market(&mut venue, option_name(), Side::Sell, "1"),
+        "being liquidated",
+    );
 }
 
 #[test]

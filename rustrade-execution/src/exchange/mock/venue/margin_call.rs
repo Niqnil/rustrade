@@ -110,15 +110,38 @@ impl StockCalls {
 struct Standing {
     equity: Decimal,
     required: Decimal,
-    /// By how much the account falls short, zero or less if it does not.
-    shortfall: Decimal,
+    /// Of the initial requirement, what the positions before the day's trades would be required:
+    /// the account falls short only of what those trades added to it.
+    before: Option<Decimal>,
 }
 
 impl Standing {
+    /// By how much the account falls short, zero or less if it does not, once trades have freed
+    /// `freed` of the requirement at a `cost` in equity.
+    fn shortfall_after(&self, freed: Decimal, cost: Decimal) -> Decimal {
+        let equity = self.equity - cost;
+        self.required - freed - self.before.map_or(equity, |before| equity.max(before))
+    }
+
+    fn shortfall(&self) -> Decimal {
+        self.shortfall_after(Decimal::ZERO, Decimal::ZERO)
+    }
+
+    fn is_short(&self) -> bool {
+        self.shortfall() > Decimal::ZERO
+    }
+
     /// The equity as a multiple of what is required, for a notice.
     fn level(&self) -> Option<Decimal> {
         self.equity.checked_div(self.required)
     }
+}
+
+/// What some positions are worth, and what one requirement asks for them.
+#[derive(Debug, Clone, Copy, Default)]
+struct StocksValued {
+    value: Decimal,
+    required: Decimal,
 }
 
 /// The trade that closes a position, or as much of it as a shortfall needs.
@@ -241,61 +264,64 @@ impl SimulatedVenue {
         })
     }
 
-    /// The account against `requirement`, or `None` if it owes a stock this venue cannot value.
-    ///
-    /// Of the initial requirement, the account falls short only by what its trades since the
-    /// positions `before` have added.
-    fn standing(
+    /// What `positions` are worth and `requirement` asks for them, or `None` if one has no price
+    /// yet. A holding no instrument of this venue prices counts for nothing.
+    fn stocks_valued<'a>(
         &self,
         config: &UsEquityMarginConfig,
         requirement: Requirement,
-        before: Option<&Positions>,
-    ) -> Option<Standing> {
+        positions: impl Iterator<Item = (&'a AssetNameExchange, Decimal)>,
+    ) -> Option<StocksValued> {
         let cash = config.valuation_asset();
-        let mut equity = self
+        let mut valued = StocksValued::default();
+        for (stock, net) in positions {
+            let Some(mark) = self.price_in(stock, cash, None) else {
+                if net > Decimal::ZERO && self.spot_pairs.between(stock, cash).is_empty() {
+                    continue;
+                }
+                return None;
+            };
+            valued.value += net * mark;
+            valued.required += net.abs() * per_share(config, requirement, stock, net, mark);
+        }
+        Some(valued)
+    }
+
+    /// The account against `requirement`, or `None` if a stock it holds or owes, or one of the
+    /// positions `before`, has no price yet.
+    ///
+    /// Of the initial requirement, the account falls short only by what its trades since the
+    /// positions `before` have added.
+    fn standing(&self, requirement: Requirement, before: Option<&Positions>) -> Option<Standing> {
+        let config = self.stock_margin()?;
+        let cash = config.valuation_asset();
+        let held = self.stocks_valued(config, requirement, self.stock_nets(cash))?;
+        let before = match before {
+            Some(before) => {
+                let before = before.iter().map(|(stock, net)| (stock, *net));
+                Some(self.stocks_valued(config, requirement, before)?.required)
+            }
+            None => None,
+        };
+        let cash = self
             .account
             .balances()
             .find(|balance| balance.asset == *cash)
             .map_or(Decimal::ZERO, |balance| balance.balance.net_asset());
-        let mut required = Decimal::ZERO;
-        for (stock, net) in self.stock_nets(cash) {
-            let Some(mark) = self.price_in(stock, cash, None) else {
-                if net < Decimal::ZERO {
-                    return None;
-                }
-                continue;
-            };
-            equity += net * mark;
-            required += net.abs() * per_share(config, requirement, stock, net, mark);
-        }
-        let allowed = before.map_or(equity, |before| {
-            let required_before: Decimal = before
-                .iter()
-                .filter_map(|(stock, net)| {
-                    let mark = self.price_in(stock, cash, None)?;
-                    Some(net.abs() * per_share(config, requirement, stock, *net, mark))
-                })
-                .sum();
-            equity.max(required_before)
-        });
         Some(Standing {
-            equity,
-            required,
-            shortfall: required - allowed,
+            equity: cash + held.value,
+            required: held.required,
+            before,
         })
     }
 
     /// [`standing`](Self::standing) against `requirement`, as the call outstanding measures it.
-    fn called_standing(
-        &self,
-        config: &UsEquityMarginConfig,
-        requirement: Requirement,
-    ) -> Option<Standing> {
+    fn called_standing(&self, requirement: Requirement) -> Option<Standing> {
         let before = match requirement {
             Requirement::Maintenance => None,
             Requirement::Initial => self.stock_calls.initial.as_ref().map(|call| &call.before),
         };
-        self.standing(config, requirement, before)
+        self.standing(requirement, before)
     }
 
     /// Ends the day at the cutoff `at`: finds a shortfall of the initial requirement the day's
@@ -303,7 +329,8 @@ impl SimulatedVenue {
     /// next day's trades are measured from. A shortfall due now is liquidated by the
     /// [check](Self::check_stock_calls) that ends the input.
     ///
-    /// A call already outstanding stands as it is, and covers what the day added.
+    /// A call already outstanding stands as it is, and covers what the day added. A cutoff that
+    /// cannot value the account records nothing, so that the next measures this day's trades too.
     pub(super) fn end_margin_day(
         &mut self,
         at: Timestamp,
@@ -313,14 +340,19 @@ impl SimulatedVenue {
         let Some(enforcement) = self.enforcement() else {
             return;
         };
-        let before = self.stock_calls.held.replace(self.stock_positions());
-        let (Some(before), None) = (before, &self.stock_calls.initial) else {
-            return;
+        let before = match self.stock_calls.initial {
+            Some(_) => None,
+            None => self.stock_calls.held.as_ref(),
         };
-        let standing = self
-            .stock_margin()
-            .and_then(|config| self.standing(config, Requirement::Initial, Some(&before)));
-        let Some(standing) = standing.filter(|standing| standing.shortfall > Decimal::ZERO) else {
+        let standing = match before {
+            Some(before) => match self.standing(Requirement::Initial, Some(before)) {
+                Some(standing) => Some(standing),
+                None => return,
+            },
+            None => None,
+        };
+        let before = self.stock_calls.held.replace(self.stock_positions());
+        let (Some(standing), Some(before)) = (standing.filter(Standing::is_short), before) else {
             return;
         };
         self.stock_calls.initial = Some(InitialCall {
@@ -348,20 +380,17 @@ impl SimulatedVenue {
         let Some(enforcement) = self.enforcement() else {
             return;
         };
-        let maintenance = self
-            .stock_margin()
-            .and_then(|config| self.standing(config, Requirement::Maintenance, None));
-        let Some(maintenance) = maintenance else {
+        let Some(maintenance) = self.standing(Requirement::Maintenance, None) else {
             if self.liquidation.warn_unvalued() {
                 warn!(
                     exchange = %self.exchange,
-                    "SimulatedVenue cannot value a stock its margin account owes, so does not \
-                     check the account's requirements until it can; warned once per venue"
+                    "SimulatedVenue has no price for a stock its margin account holds or owes, so \
+                     does not check the account's requirements until it does; warned once per venue"
                 );
             }
             return;
         };
-        if maintenance.shortfall > Decimal::ZERO && self.stock_calls.maintenance.is_none() {
+        if maintenance.is_short() && self.stock_calls.maintenance.is_none() {
             self.stock_calls.maintenance = Some(self.margin_due(enforcement, now));
             if matches!(enforcement, MarginEnforcement::Call { .. }) {
                 events.push(self.stock_notice(
@@ -414,11 +443,8 @@ impl SimulatedVenue {
             let Some(due) = self.stock_calls.due(requirement) else {
                 continue;
             };
-            let standing = self
-                .stock_margin()
-                .and_then(|config| self.called_standing(config, requirement));
-            let Some(standing) = standing.filter(|standing| standing.shortfall <= Decimal::ZERO)
-            else {
+            let standing = self.called_standing(requirement);
+            let Some(standing) = standing.filter(|standing| !standing.is_short()) else {
                 continue;
             };
             self.stock_calls.clear(requirement);
@@ -442,11 +468,8 @@ impl SimulatedVenue {
         now: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
-        let Some(config) = self.stock_margin().cloned() else {
-            return;
-        };
         if self.liquidation.start()
-            && let Some(standing) = self.called_standing(&config, first)
+            && let Some(standing) = self.called_standing(first)
         {
             events.push(self.stock_notice(NoticeKind::Liquidation, first, &standing, now));
         }
@@ -462,14 +485,12 @@ impl SimulatedVenue {
             {
                 continue;
             }
-            // Each turn closes a share at least, or a whole position, or gives up on a stock.
-            while let Some(standing) = self
-                .called_standing(&config, requirement)
-                .filter(|standing| standing.shortfall > Decimal::ZERO)
-                && let Some((stock, net)) = self.most_required(&config, requirement, &done)
+            // Each turn closes a step at least, or a whole position, or gives up on a stock.
+            let mut standing = self.called_standing(requirement);
+            while let Some(short) = standing.filter(Standing::is_short)
+                && let Some((stock, net)) = self.most_required(requirement, &done)
             {
-                let closing =
-                    self.closing(&config, requirement, &stock, net, standing.shortfall, now);
+                let closing = self.closing(requirement, &stock, net, &short, now);
                 let Some(Closing { trade, cut_short }) = closing else {
                     done.insert(stock);
                     continue;
@@ -477,6 +498,7 @@ impl SimulatedVenue {
                 if !self.close_stock(&stock, trade, now, events) || cut_short {
                     done.insert(stock);
                 }
+                standing = self.called_standing(requirement);
             }
         }
     }
@@ -485,10 +507,10 @@ impl SimulatedVenue {
     /// but for the stocks `done`.
     fn most_required(
         &self,
-        config: &UsEquityMarginConfig,
         requirement: Requirement,
         done: &BTreeSet<AssetNameExchange>,
     ) -> Option<(AssetNameExchange, Decimal)> {
+        let config = self.stock_margin()?;
         let cash = config.valuation_asset();
         self.stock_nets(cash)
             .filter(|(stock, _)| !done.contains(*stock))
@@ -501,23 +523,24 @@ impl SimulatedVenue {
             .map(|(_, stock, net)| (stock.clone(), net))
     }
 
-    /// The trade closing as much of the position `net` in `stock` as ends `shortfall`, or as much
-    /// as can trade now. `None` if none can: no instrument of it has a market that matches orders
+    /// The trade closing as much of the position `net` in `stock` as ends the shortfall of
+    /// `standing`, or all of it if that does not, or as much as can trade now. `None` if none can: no instrument of it has a market that matches orders
     /// and prices the trade, or nothing is on offer.
     ///
     /// Pricing the trade takes a draw from the slippage stream, so nothing is priced where the
     /// account has no free share to sell or the market has no size left.
     fn closing(
         &mut self,
-        config: &UsEquityMarginConfig,
         requirement: Requirement,
         stock: &AssetNameExchange,
         net: Decimal,
-        shortfall: Decimal,
+        standing: &Standing,
         now: Timestamp,
     ) -> Option<Closing> {
+        let config = self.stock_margin()?;
         let cash = config.valuation_asset();
         let mark = self.price_in(stock, cash, None)?;
+        let frees = per_share(config, requirement, stock, net, mark);
         let side = match net < Decimal::ZERO {
             true => Side::Buy,
             false => Side::Sell,
@@ -546,8 +569,8 @@ impl SimulatedVenue {
         if available <= Decimal::ZERO {
             return None;
         }
-        let frees = per_share(config, requirement, stock, net, mark);
-        let estimate = shortfall
+        let estimate = standing
+            .shortfall()
             .checked_div(frees)
             .map_or(position, |shares| shares.min(position));
         let reference = self.taker_price(side, estimate, &snapshot)?;
@@ -557,27 +580,25 @@ impl SimulatedVenue {
             return None;
         }
 
-        // Closing a share frees what it is required, less the equity its spread and fee cost.
-        let settled = self.fill_settlement(
-            &terms,
-            NetPosition::default(),
-            side,
-            estimate,
-            price,
-            FeePricing::first(Liquidity::Taker, estimate, now),
-        );
-        let received = delivered(&settled.credit);
-        let cost = match side {
-            Side::Buy => settled.amount - received * mark,
-            Side::Sell => settled.amount * mark - received,
+        // Closing shares frees what they are required, and costs the equity their spread and fee
+        // take, which a minimum or a fee per order keeps from being in proportion to them.
+        let ends = |quantity: Decimal| {
+            let settled = self.fill_settlement(
+                &terms,
+                NetPosition::default(),
+                side,
+                quantity,
+                price,
+                FeePricing::first(Liquidity::Taker, quantity, now),
+            );
+            let received = delivered(&settled.credit);
+            let cost = match side {
+                Side::Buy => settled.amount - received * mark,
+                Side::Sell => settled.amount * mark - received,
+            };
+            standing.shortfall_after(quantity * frees, cost) <= Decimal::ZERO
         };
-        let ends = frees - cost.checked_div(estimate)?;
-        let needed = match ends > Decimal::ZERO {
-            true => shortfall.checked_div(ends).unwrap_or(position),
-            // Closing costs more than it frees, so only closing it all can help.
-            false => position,
-        };
-        let wanted = self.round_up_shares(&instrument, needed).min(net.abs());
+        let wanted = least_ending(net.abs(), self.share_step(&instrument), ends);
         let quantity = wanted.min(available);
         (quantity > Decimal::ZERO).then(|| Closing {
             cut_short: quantity < wanted,
@@ -591,19 +612,14 @@ impl SimulatedVenue {
         })
     }
 
-    /// `quantity` rounded up to `instrument`'s quantity step, else to a whole share.
-    fn round_up_shares(&self, instrument: &InstrumentNameExchange, quantity: Decimal) -> Decimal {
-        let step = self
-            .order_rules
+    /// `instrument`'s quantity step, else a whole share.
+    fn share_step(&self, instrument: &InstrumentNameExchange) -> Decimal {
+        self.order_rules
             .get(instrument)
             .and_then(|rules| rules.quantity.step)
             .or_else(|| self.instruments.get(instrument)?.quantity_step())
             .filter(|step| *step > Decimal::ZERO)
-            .unwrap_or(Decimal::ONE);
-        quantity
-            .checked_div(step)
-            .and_then(|steps| steps.ceil().checked_mul(step))
-            .unwrap_or(quantity)
+            .unwrap_or(Decimal::ONE)
     }
 
     /// Fills `trade`, which closes `stock`, a buy borrowing the cash it lacks and repaying the
@@ -644,6 +660,24 @@ impl SimulatedVenue {
     ) -> UnindexedAccountEvent {
         self.notice(kind, standing.level(), requirement.name(), at)
     }
+}
+
+/// The least number of `step`s, up to all of `position`, whose closing `ends` a shortfall, or all of
+/// it if none does. `ends` holds for every quantity above one it holds for.
+fn least_ending(position: Decimal, step: Decimal, ends: impl Fn(Decimal) -> bool) -> Decimal {
+    let Some(steps) = position.checked_div(step) else {
+        return position;
+    };
+    // `short` steps are too few, and `enough` are enough or all there is.
+    let (mut short, mut enough) = (Decimal::ZERO, steps.ceil());
+    while enough - short > Decimal::ONE {
+        let middle = ((short + enough) / Decimal::TWO).floor();
+        match ends(middle * step) {
+            true => enough = middle,
+            false => short = middle,
+        }
+    }
+    (enough * step).min(position)
 }
 
 /// What `requirement` is for one share of `stock` at `mark`, in a position of `net`.

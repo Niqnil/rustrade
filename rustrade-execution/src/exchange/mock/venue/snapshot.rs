@@ -3,7 +3,10 @@
 use super::price_window::PriceWindow;
 use super::{
     NetPosition, SimulatedVenue, VenueRegime,
-    config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules, NotQuotedInCash},
+    config::{
+        self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules, NotQuotedInCash,
+        StockFeesInShares,
+    },
     liquidation::LiquidationState,
     margin_call::StockCalls,
 };
@@ -61,7 +64,9 @@ use thiserror::Error;
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
 ///   the prices over the borrow price window, and how far the slippage stream has drawn.
 /// - A US stock margin account's calls, when each falls due, and its positions at the last daily
-///   cutoff.
+///   cutoff. A restore whose configuration has no
+///   [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) drops them, and ends a
+///   liquidation under way.
 /// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
 /// - The id of every corporate action the venue applied, so a restored venue applies none of them
 ///   again, and the strike each option a split restated took, which the restore gives the option
@@ -316,6 +321,11 @@ pub enum VenueRestoreError {
     /// [`try_new`](SimulatedVenue::try_new) refuses.
     #[error(transparent)]
     NotQuotedInCash(#[from] NotQuotedInCash),
+
+    /// The configuration's US stock margin account would be charged fees in shares, as
+    /// [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    StockFeesInShares(#[from] StockFeesInShares),
 }
 
 impl FormatVersion for SimulatedVenueSnapshot {
@@ -519,6 +529,8 @@ impl SimulatedVenue {
     ///   [`try_new`](Self::try_new) refuses.
     /// - [`VenueRestoreError::NotQuotedInCash`] if `config` sets a US stock margin account and an
     ///   instrument is not quoted in its cash.
+    /// - [`VenueRestoreError::StockFeesInShares`] if `config` sets a US stock margin account that
+    ///   would be charged fees in shares.
     ///
     /// # Cost
     /// The slippage stream is resumed by drawing again every value the snapshot's venue drew, one
@@ -617,6 +629,7 @@ impl SimulatedVenue {
         ))?;
         config::check_order_rules(&config.order_rules, &instruments)?;
         config::check_stocks_quoted_in_cash(config, &instruments)?;
+        config::check_stock_fees_in_cash(config)?;
         if let Some((short, _)) = snapshot.positions.iter().find(|(name, position)| {
             matches!(
                 &instruments[name].kind,
@@ -686,8 +699,16 @@ impl SimulatedVenue {
         venue.time_exchange_latest =
             accrued_through.map_or(time_exchange, |reached| reached.max(time_exchange));
         venue.accrued_through = accrued_through;
-        venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
-        venue.stock_calls = stock_calls;
+        // Nothing would ever end a liquidation the configuration no longer has.
+        let unenforced = config
+            .spot_margin
+            .as_ref()
+            .and_then(SpotMarginRegime::us_equity)
+            .is_some_and(|margin| margin.enforcement().is_none());
+        if !unenforced {
+            venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
+            venue.stock_calls = stock_calls;
+        }
         // A window the configuration no longer sets would never be read or trimmed.
         if config
             .spot_margin

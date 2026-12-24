@@ -220,7 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   borrows nothing to open a position. The requirements are FINRA Rule 4210's minimums
   (`StockMarginRequirement::finra_minimum`) unless given a broker's own, by price band, side and
   stock. Every instrument must be quoted in the account's cash. A `SimStart` below its requirement
-  is refused with the new `SimStartError::BelowMaintenance`. Not modelled: concentration and options
+  is refused with the new `SimStartError::BelowMaintenance`, and so is `SpotFeeAsset::Received` at
+  build, since a US broker charges no fee in shares. Not modelled: concentration and options
   requirements.
 - **Margin calls and liquidation of a US stock margin account** (`rustrade-execution`, #911). Off
   unless set with `UsEquityMarginConfig::with_enforcement`. The venue then checks the account's
@@ -231,7 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends a `NoticeKind::MarginCall`, whose status is `maintenance` or `initial`, and liquidates what
   is left of the shortfall a set number of business days later. A liquidation cancels the open
   orders and closes only as much as ends the shortfall, the position that frees the most first, and
-  waits for a stock that is halted or whose session is closed. The cutoff needs a session calendar
+  waits for a stock that is halted or whose session is closed. Nothing is checked while a stock held
+  or owed has no price yet, as after a restore. The cutoff needs a session calendar
   on the venue: without one it panics when its clock first moves.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,

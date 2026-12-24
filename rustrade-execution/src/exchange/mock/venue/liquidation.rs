@@ -24,7 +24,8 @@ use rustrade_integration::collection::snapshot::Snapshot;
 use smol_str::{SmolStr, ToSmolStr};
 use tracing::warn;
 
-/// Where a spot margin account stands against its [`SpotMarginLiquidation`].
+/// Where a cross margin account stands against its [`SpotMarginLiquidation`], or whether a US stock
+/// margin account's liquidation is under way, whose calls are kept apart.
 #[derive(Debug, Default)]
 pub(super) struct LiquidationState {
     /// A liquidation has started and left debt owed, so the next input continues it.

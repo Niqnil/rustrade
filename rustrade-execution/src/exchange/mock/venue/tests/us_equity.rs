@@ -10,7 +10,9 @@ use super::{
     *,
 };
 use crate::{
-    exchange::mock::venue::{NotQuotedInCash, VenueConfigError, VenueRestoreError},
+    exchange::mock::venue::{
+        NotQuotedInCash, StockFeesInShares, VenueConfigError, VenueRestoreError,
+    },
     order::amend::AmendPatch,
     stock_margin::{MarginBand, MarginSchedule, StockMarginRequirement, UsEquityMarginConfig},
 };
@@ -1065,6 +1067,25 @@ fn an_instrument_quoted_in_another_asset_is_refused_when_the_venue_is_built() {
         SimulatedVenue::from_snapshot(&config, foreign, snapshot).err(),
         Some(VenueRestoreError::NotQuotedInCash(expected))
     );
+}
+
+#[test]
+fn fees_taken_in_shares_are_refused() {
+    let config = config_with("10000", finra()).with_spot_fee_asset(SpotFeeAsset::Received);
+    assert_eq!(
+        SimulatedVenue::try_new(&config, instruments()).err(),
+        Some(VenueConfigError::StockFeesInShares(StockFeesInShares))
+    );
+    let snapshot = account("10000").snapshot();
+    assert_eq!(
+        SimulatedVenue::from_snapshot(&config, instruments(), snapshot).err(),
+        Some(VenueRestoreError::StockFeesInShares(StockFeesInShares))
+    );
+    // A cross margin account may be charged so.
+    let cross = option_config("10000", FeeModelConfig::default())
+        .with_spot_margin(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap())
+        .with_spot_fee_asset(SpotFeeAsset::Received);
+    assert!(SimulatedVenue::try_new(&cross, instruments()).is_ok());
 }
 
 #[test]
