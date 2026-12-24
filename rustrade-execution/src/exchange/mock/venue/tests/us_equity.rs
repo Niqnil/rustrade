@@ -639,6 +639,27 @@ fn selling_a_covered_call_is_not_refused_for_margin() {
     // An equity of 20,000 backs exactly this.
     fills(&mut venue, qqq_name(), Side::Buy, "700");
     fills(&mut venue, option_name(), Side::Sell, "1");
+
+    // One resting takes no premium off the equity: it would be paid it.
+    let mut venue = venue_of(&config);
+    rests(&mut venue, option_name(), Side::Sell, "10", "1", "call");
+    fills(&mut venue, qqq_name(), Side::Buy, "700");
+}
+
+#[test]
+fn an_account_whose_cash_is_overdrawn_is_lent_that_too() {
+    let mut config = config_with("0", finra());
+    config.initial_state.balances = vec![
+        AssetBalance::new(
+            usd(),
+            Balance::new_margin(d("-10"), d("-10"), d("0"), d("0")),
+            time(0),
+        ),
+        funded(spy(), d("100")),
+    ];
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "1");
+    assert_eq!(venue.account.borrowed(&usd()), d("110"));
 }
 
 #[test]

@@ -1301,6 +1301,21 @@ mod tests {
             resolve(short(dec!(38999))).unwrap_err(),
             below(dec!(8999), dec!(9000), &[])
         );
+        // Interest is owed in stock too: 1.1 of it needs 9,900.
+        let owing = |quote| {
+            SimStart::new(
+                vec![
+                    usdt(quote),
+                    StartBalance::new(asset("btc"), dec!(0)).with_loan(dec!(1), dec!(0.1)),
+                ],
+                vec![short_btc(dec!(1))],
+            )
+        };
+        assert!(resolve(owing(dec!(42900))).is_ok());
+        assert_eq!(
+            resolve(owing(dec!(42899))).unwrap_err(),
+            below(dec!(9899), dec!(9900), &[])
+        );
         let long = |loan| {
             SimStart::new(
                 vec![
