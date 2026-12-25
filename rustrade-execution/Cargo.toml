@@ -117,7 +117,7 @@ reqwest = { workspace = true, optional = true } # HTTP client for Alpaca REST AP
 # `HttpAgent` replaces it, and reqwest's provider-less rustls panics on that without a process
 # default provider. `rustls-tls-aws-lc-rs` installs aws-lc-rs as that default when none is set,
 # and is the SDK's fallback TLS when `client::binance::tls` cannot build its own.
-binance-sdk = { version = "=83.0.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
+binance-sdk = { version = "=83.1.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
 # The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
 # on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.
