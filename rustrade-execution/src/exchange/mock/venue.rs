@@ -1341,6 +1341,11 @@ pub struct SimulatedVenue {
     /// The next daily cutoff of a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement)
     /// after the instant reached, if it has one.
     next_margin_cutoff: Option<Timestamp>,
+    /// Whether a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) has a daily cutoff
+    /// and this venue no session calendar yet to place it. Left for
+    /// [`with_session_calendar`](Self::with_session_calendar) to settle; the venue refuses to run
+    /// until then. Kept rather than worked out, as every input asks.
+    margin_cutoff_unplaced: bool,
     /// How many checkpoints this venue has taken, which numbers the next. Kept in its snapshot, so
     /// a restored venue never repeats an id.
     checkpoint_sequence: u64,
@@ -1616,6 +1621,12 @@ impl SimulatedVenue {
                 Some((name.clone(), SessionRule::of(sessions)))
             })
             .collect();
+        let session_rule = config.sessions.as_ref().map(SessionRule::of);
+        let margin_cutoff_unplaced = session_rule
+            .as_ref()
+            .and_then(SessionRule::calendar)
+            .is_none()
+            && margin_call::has_daily_cutoff(config);
         Self {
             exchange: config.mocked_exchange,
             fee_model: config.fee_model.clone(),
@@ -1663,12 +1674,13 @@ impl SimulatedVenue {
             liquidation: Default::default(),
             stock_calls: Default::default(),
             next_margin_cutoff: None,
+            margin_cutoff_unplaced,
             checkpoint_sequence: 0,
             long_option_expiry: config.long_option_expiry,
             short_put_collateral: config.short_put_collateral,
             amend: config.amend,
             time_in_force: config.time_in_force.clone(),
-            session_rule: config.sessions.as_ref().map(SessionRule::of),
+            session_rule,
             session_rules,
             session_cache: SessionCache::default(),
             option_expiries,
@@ -1831,6 +1843,7 @@ impl SimulatedVenue {
         });
         // A window judged under the calendar replaced no longer holds.
         self.session_cache = SessionCache::default();
+        self.margin_cutoff_unplaced = false;
         self.refresh_next_margin_cutoff();
         self.resolve_seeded_deadlines()
             .map_err(VenueConfigError::SessionCalendar)?;
@@ -2166,6 +2179,10 @@ impl SimulatedVenue {
     /// negative interest or borrow fee — see the contracts of [`HoldingCostModel`],
     /// [`MarginInterestModel`] and [`StockBorrowModel`].
     fn accrue(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
+        // Nothing to stop at on the way, as on every input of most venues.
+        if self.next_option_expiry.is_none() && self.next_margin_cutoff.is_none() {
+            return self.accrue_through(now);
+        }
         let mut events = Vec::new();
         loop {
             let reached = self.accrued_through;

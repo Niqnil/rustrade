@@ -967,6 +967,22 @@ fn a_daily_cutoff_without_a_session_calendar_panics() {
 }
 
 #[test]
+#[should_panic(expected = "no session calendar to place it")]
+fn a_daily_cutoff_without_a_session_calendar_has_no_next_deadline() {
+    let config = config_with("10000", finra().with_enforcement(LIQUIDATE_DAILY));
+    let venue = SimulatedVenue::new_market_driven(&config, instruments());
+    let _ = venue.next_deadline();
+}
+
+#[test]
+fn an_enforcement_without_a_daily_cutoff_needs_no_session_calendar() {
+    let config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments());
+    let _ = venue.advance_time(time(1));
+    assert_eq!(venue.next_margin_cutoff, None);
+}
+
+#[test]
 fn a_session_calendar_given_later_places_the_cutoff() {
     let config = config_with("10000", finra().with_enforcement(LIQUIDATE_DAILY));
     let SessionCalendarConfig::Daily(daily) = sessions().calendar else {
