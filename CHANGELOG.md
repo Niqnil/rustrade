@@ -497,6 +497,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without the cash, borrows at the expiry. Interest boundaries later in the same `advance_time` or
   `apply_market` were not charged. A driver that stops at each `next_deadline`, as `SimRunner` does,
   was not affected.
+- **Option orders a simulated venue holds and releases together are costed in turn**
+  (`rustrade-execution`, #1364). Under `StaleMarketPolicy::Wait`, the first of two held sells could
+  be cancelled for want of funds although it only closed a long, because it was costed as if the
+  second were ahead of it. Two buys held against a short went wrong the same way. An order is now
+  costed without those released after it.
 - **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
   #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
   bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
