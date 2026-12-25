@@ -10,22 +10,25 @@ use super::{
     *,
 };
 use crate::{
-    exchange::mock::venue::{NotQuotedInCash, VenueConfigError, VenueRestoreError},
+    exchange::mock::venue::{
+        NotQuotedInCash, StockFeesInShares, VenueConfigError, VenueRestoreError,
+    },
     order::amend::AmendPatch,
     stock_margin::{MarginBand, MarginSchedule, StockMarginRequirement, UsEquityMarginConfig},
 };
 use rustrade_instrument::instrument::kind::option::{OptionKind, OptionSettlement};
 
-fn qqq() -> AssetNameExchange {
+pub(super) fn qqq() -> AssetNameExchange {
     AssetNameExchange::new("qqq")
 }
 
-fn qqq_name() -> InstrumentNameExchange {
+pub(super) fn qqq_name() -> InstrumentNameExchange {
     InstrumentNameExchange::new("QQQ")
 }
 
 /// SPY, a call on it, and QQQ.
-fn instruments() -> FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>> {
+pub(super) fn instruments()
+-> FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>> {
     let mut instruments = driven_instruments(OptionKind::Call, OptionSettlement::Physical);
     let spy = spy_instrument();
     instruments.insert(
@@ -44,16 +47,16 @@ fn instruments() -> FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, As
 }
 
 /// FINRA's minimums, $2,000 to borrow, lending unasked.
-fn finra() -> UsEquityMarginConfig {
+pub(super) fn finra() -> UsEquityMarginConfig {
     UsEquityMarginConfig::new(usd(), MarginEffect::Borrow)
 }
 
-fn config_with(cash: &str, margin: UsEquityMarginConfig) -> MockExecutionConfig {
+pub(super) fn config_with(cash: &str, margin: UsEquityMarginConfig) -> MockExecutionConfig {
     option_config(cash, FeeModelConfig::default()).with_spot_margin(margin)
 }
 
 /// Sets `instrument` trading at `bid` and `ask` at `time(at)`.
-fn quote_at(
+pub(super) fn quote_at(
     venue: &mut SimulatedVenue,
     instrument: InstrumentNameExchange,
     bid: &str,
@@ -68,7 +71,7 @@ fn quote_at(
 }
 
 /// A venue under `config` with every stock at 100 and the call at 5, neither with a spread.
-fn venue_of(config: &MockExecutionConfig) -> SimulatedVenue {
+pub(super) fn venue_of(config: &MockExecutionConfig) -> SimulatedVenue {
     let mut venue = SimulatedVenue::new_market_driven(config, instruments());
     advance(&mut venue, time(1));
     quote_at(&mut venue, spy_name(), "100", "100", 1);
@@ -82,7 +85,7 @@ fn account(cash: &str) -> SimulatedVenue {
     venue_of(&config_with(cash, finra()))
 }
 
-fn market(
+pub(super) fn market(
     venue: &mut SimulatedVenue,
     instrument: InstrumentNameExchange,
     side: Side,
@@ -94,7 +97,7 @@ fn market(
 }
 
 #[track_caller]
-fn fills(
+pub(super) fn fills(
     venue: &mut SimulatedVenue,
     instrument: InstrumentNameExchange,
     side: Side,
@@ -109,7 +112,7 @@ fn fills(
 }
 
 #[track_caller]
-fn rests(
+pub(super) fn rests(
     venue: &mut SimulatedVenue,
     instrument: InstrumentNameExchange,
     side: Side,
@@ -128,7 +131,7 @@ fn rests(
 /// Asserts `outcome` refused its order for the account's margin, in its cash, with `why` in the
 /// reason, and moved nothing.
 #[track_caller]
-fn refused(outcome: &OpenOutcome, why: &str) {
+pub(super) fn refused(outcome: &OpenOutcome, why: &str) {
     match &outcome.response.state {
         OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
             ApiError::BalanceInsufficient(Some(asset), reason),
@@ -1064,6 +1067,25 @@ fn an_instrument_quoted_in_another_asset_is_refused_when_the_venue_is_built() {
         SimulatedVenue::from_snapshot(&config, foreign, snapshot).err(),
         Some(VenueRestoreError::NotQuotedInCash(expected))
     );
+}
+
+#[test]
+fn fees_taken_in_shares_are_refused() {
+    let config = config_with("10000", finra()).with_spot_fee_asset(SpotFeeAsset::Received);
+    assert_eq!(
+        SimulatedVenue::try_new(&config, instruments()).err(),
+        Some(VenueConfigError::StockFeesInShares(StockFeesInShares))
+    );
+    let snapshot = account("10000").snapshot();
+    assert_eq!(
+        SimulatedVenue::from_snapshot(&config, instruments(), snapshot).err(),
+        Some(VenueRestoreError::StockFeesInShares(StockFeesInShares))
+    );
+    // A cross margin account may be charged so.
+    let cross = option_config("10000", FeeModelConfig::default())
+        .with_spot_margin(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap())
+        .with_spot_fee_asset(SpotFeeAsset::Received);
+    assert!(SimulatedVenue::try_new(&cross, instruments()).is_ok());
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::margin::{MarginEffect, default_auto_repay_at_cancel};
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, asset::name::AssetNameExchange};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 use thiserror::Error;
 
 /// The requirement on a stock priced at [`from_price`](Self::from_price) or more, up to the next
@@ -193,6 +193,22 @@ impl StockMarginRequirement {
         }
     }
 
+    /// Regulation T's initial requirement, 12 CFR 220.12: 50% of a long, and of a short 50% beyond
+    /// the proceeds of the sale.
+    pub fn regulation_t() -> Self {
+        let half = || {
+            MarginSchedule(vec![MarginBand {
+                from_price: Decimal::ZERO,
+                rate: Decimal::new(5, 1),
+                per_share: Decimal::ZERO,
+            }])
+        };
+        Self {
+            long: half(),
+            short: half(),
+        }
+    }
+
     /// The equity a position of `shares` must be backed by at `price`, held for
     /// [`Side::Buy`] and owed for [`Side::Sell`]. `shares` is a size, never negative.
     ///
@@ -207,6 +223,61 @@ impl StockMarginRequirement {
     }
 }
 
+/// What the simulated venue does when a US stock margin account falls short of what it must keep,
+/// set by [`UsEquityMarginConfig::with_enforcement`]. See that type's `# When the account falls
+/// short`.
+///
+/// A **cutoff** falls each trading day, the time given here before that day's session closes
+/// (zero for the close itself), on the venue's own session calendar:
+/// [`MockExecutionConfig::sessions`] or [`SimulatedVenue::with_session_calendar`], not an
+/// instrument's override. So it moves with an early close, and there is none on a weekend or a
+/// holiday the calendar lists. Keep that time shorter than the sessions: a longer one puts a cutoff
+/// before its session opens, on a weekend for some. A venue with a cutoff and no such calendar
+/// panics when its clock first moves.
+///
+/// Serialised externally tagged in snake case, such as
+/// `{"call": {"due_after": 2, "cutoff_before_close": {"secs": 600, "nanos": 0}}}`.
+///
+/// [`MockExecutionConfig::sessions`]: crate::client::mock::MockExecutionConfig::sessions
+/// [`SimulatedVenue::with_session_calendar`]:
+///     crate::exchange::mock::SimulatedVenue::with_session_calendar
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum MarginEnforcement {
+    /// Liquidate at once, without a margin call, as Interactive Brokers does.
+    Liquidate {
+        /// When the initial requirement is checked each day, or `None` to check maintenance alone.
+        /// Set it far enough inside the session for the liquidation to trade before the close.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutoff_before_close: Option<Duration>,
+    },
+    /// Send a margin call, and liquidate what is left of the shortfall once the call is due.
+    Call {
+        /// How many cutoffs after the one ending the day of the call it falls due: 2 for two
+        /// business days, 0 for the end of the same day. The day of a call ends at the first
+        /// cutoff at or after it, so one sent after a day's cutoff belongs to the next day.
+        due_after: u8,
+        /// When the initial requirement is checked each day, and calls fall due.
+        cutoff_before_close: Duration,
+    },
+}
+
+impl MarginEnforcement {
+    /// How long before each session's close the daily cutoff falls, or `None` without one.
+    pub fn cutoff_before_close(&self) -> Option<Duration> {
+        match self {
+            Self::Liquidate {
+                cutoff_before_close,
+            } => *cutoff_before_close,
+            Self::Call {
+                cutoff_before_close,
+                ..
+            } => Some(*cutoff_before_close),
+        }
+    }
+}
+
 /// A US stock margin account on the simulated venue: what it must keep as equity against its
 /// positions, and so what an order may open.
 ///
@@ -215,9 +286,11 @@ impl StockMarginRequirement {
 /// when`, and repays as it describes under `# What it repays`, but limits an order by the rules
 /// here instead of by one leverage limit.
 ///
-/// Every instrument the venue trades must be quoted in the
-/// [valuation asset](Self::valuation_asset), which is the account's cash. Every other asset the
-/// account holds or owes is taken for a stock.
+/// Every instrument the venue trades must be quoted in the [valuation
+/// asset](Self::valuation_asset), which is the account's cash. The venue refuses
+/// [`SpotFeeAsset::Received`](crate::fee::SpotFeeAsset::Received), which takes a buy's fee out of
+/// the shares, as no US broker does. Every other asset the account holds or owes is taken for a
+/// stock.
 ///
 /// # What an order may open
 /// An order that opens or increases a position is refused if it would leave the account's equity
@@ -265,10 +338,65 @@ impl StockMarginRequirement {
 /// account's equity is below [`minimum_equity`](Self::minimum_equity): $2,000 by default, as
 /// FINRA Rule 4210(b) sets. Below it the account can still buy with the cash it has.
 ///
+/// # When the account falls short
+/// By default nothing happens to an account whose equity falls below its requirement, but that it
+/// can open nothing more. With [`with_enforcement`](Self::with_enforcement) the venue checks two
+/// requirements, on the positions held, resting orders apart:
+/// - **Maintenance**, after each market tick and each move of its clock: the account falls short
+///   while its equity is below what [`maintenance_of`](Self::maintenance_of) requires.
+/// - **Initial**, at each day's cutoff: the account falls short if its equity is below what
+///   [`initial`](Self::initial) requires (or maintenance, for a stock where that is more), and the
+///   day's trades raised that requirement. The shortfall is the lesser of what the equity lacks and
+///   what those trades added, measured from the positions at the cutoff before at the current
+///   prices, so a fall in price alone never causes one. An account may therefore hold four times
+///   its equity during the day, but only twice overnight.
+///
+/// While a stock the account holds or owes has no price yet, as after a restore, the venue checks
+/// neither, and warns once; a cutoff passed meanwhile leaves its day's trades to the next one. An
+/// asset held that no instrument of the venue prices counts for nothing. So does a stock sold since
+/// the cutoff before and without a price now, in what the day's trades are measured from: the
+/// initial shortfall can then be more than those trades added, a fall in price included, though
+/// never more than what the equity lacks.
+///
+/// A shortfall is liquidated at the first input at or after it is due, if it is still there then.
+/// A driver that does not stop at each
+/// [`next_deadline`](crate::exchange::mock::SimulatedVenue::next_deadline) therefore gives the
+/// account until its next input.
+///
+/// ## Margin calls
+/// Under [`MarginEnforcement::Call`] each shortfall sends a
+/// [`NoticeKind::MarginCall`](crate::notice::NoticeKind::MarginCall), and a
+/// [`NoticeKind::MarginRestored`](crate::notice::NoticeKind::MarginRestored) once it is gone,
+/// whether by trading or because prices moved. The notice's status is `maintenance` or `initial`,
+/// and an account may have a call of each kind. Its margin level is the account's equity over that
+/// requirement, `None` if nothing is required. A shortfall that comes back is a new call, due
+/// later. A call due and not met is liquidated: the notice of that ends the call, and no
+/// `MarginRestored` follows, even if prices end the shortfall before anything trades.
+///
+/// ## Liquidation
+/// The venue sends a [`NoticeKind::Liquidation`](crate::notice::NoticeKind::Liquidation), with the
+/// status and level as above, cancels every open order, then closes only as much as ends the
+/// shortfall: the position whose closing frees the most of the requirement first, then the next.
+/// Each trade is sized with its spread and fee counted and rounded up to the instrument's quantity
+/// step, else to a whole share; a fee charged only from some order size can make it larger than it
+/// need be, and one paid in a [`fee_asset`](crate::client::mock::MockExecutionConfig::fee_asset) is
+/// not counted, so that a further trade may follow. A position that cannot end the shortfall is
+/// closed whole, even where its spread and fee cost more than closing it frees. A trade fills as a
+/// market order would on arrival, within the price band and the depth on offer, however old the
+/// market is ([`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) holds orders, not these), and
+/// is reported as a [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation)'s trades are.
+/// There is no liquidation fee. Covering a short borrows the cash it lacks.
+///
+/// A stock that is halted, or whose session is closed under a
+/// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy) other than `Off`, is not
+/// traded. The liquidation then goes on to the next stock, and continues at each later input until
+/// the shortfall is gone, cancelling what has been placed since, without another notice. Until
+/// then the venue refuses every order that opens a position, and warns once.
+///
 /// # What it does not model
-/// - **What happens after an order is accepted.** An account whose equity falls below its
-///   requirement can open nothing more, but it is not called or liquidated, and nothing checks
-///   Regulation T's 50% at the end of the day.
+/// - **A call brought forward.** A broker may liquidate before a call is due when equity is far
+///   below the requirement, or gone. Here the call runs its course.
+/// - **Shares securing a short call** are not sold in a liquidation while they secure it.
 /// - **What a resting order's fill costs beyond its limit.** Its fee is not counted while it rests,
 ///   nor what it loses against the mid, so the fill of one accepted at the limit of what the
 ///   account supports can leave the account below its requirement.
@@ -282,8 +410,9 @@ impl StockMarginRequirement {
 ///   stock a requirement of its own with [`with_stock_maintenance`](Self::with_stock_maintenance).
 ///
 /// Serialised, amounts are decimal strings. `minimum_equity`, `maintenance` and
-/// `auto_repay_at_cancel` take their defaults when left out, and `stock_maintenance` is a map from
-/// stock to requirement, left out when empty. Deserialising refuses what the builders refuse, and a
+/// `auto_repay_at_cancel` take their defaults when left out, as does `initial`; `enforcement` is
+/// left out when off, and `stock_maintenance` is a map from stock to requirement, left out when
+/// empty. Deserialising refuses what the builders refuse, and a
 /// key it does not know, since a misspelled requirement would otherwise lend at the default one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(try_from = "UsEquityMarginRepr", into = "UsEquityMarginRepr")]
@@ -303,6 +432,10 @@ struct UsEquityMarginRepr {
     maintenance: StockMarginRequirement,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stock_maintenance: BTreeMap<AssetNameExchange, StockMarginRequirement>,
+    #[serde(default = "StockMarginRequirement::regulation_t")]
+    initial: StockMarginRequirement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enforcement: Option<MarginEnforcement>,
 }
 
 /// FINRA Rule 4210(b)'s minimum equity for a margin account, in dollars.
@@ -348,6 +481,8 @@ impl UsEquityMarginConfig {
             minimum_equity: default_minimum_equity(),
             maintenance: StockMarginRequirement::finra_minimum(),
             stock_maintenance: BTreeMap::new(),
+            initial: StockMarginRequirement::regulation_t(),
+            enforcement: None,
         })
     }
 
@@ -403,6 +538,26 @@ impl UsEquityMarginConfig {
         Self::try_from(self.0)
     }
 
+    /// This configuration, requiring `initial` of what the day's trades opened at each daily
+    /// cutoff, in place of [`StockMarginRequirement::regulation_t`]. Read only with an
+    /// [enforcement](Self::with_enforcement) that has a cutoff.
+    ///
+    /// A stock whose maintenance requirement is more is required that instead, so a rate of zero
+    /// leaves maintenance alone.
+    #[must_use]
+    pub fn with_initial(mut self, initial: StockMarginRequirement) -> Self {
+        self.0.initial = initial;
+        self
+    }
+
+    /// This configuration, acting as `enforcement` says when the account falls short of what it
+    /// must keep. See `# When the account falls short`. Off by default.
+    #[must_use]
+    pub fn with_enforcement(mut self, enforcement: MarginEnforcement) -> Self {
+        self.0.enforcement = Some(enforcement);
+        self
+    }
+
     /// The account's cash, which equity and requirements are valued in.
     pub fn valuation_asset(&self) -> &AssetNameExchange {
         &self.0.valuation_asset
@@ -431,6 +586,18 @@ impl UsEquityMarginConfig {
             .stock_maintenance
             .get(stock)
             .unwrap_or(&self.0.maintenance)
+    }
+
+    /// The initial requirement, checked at each daily cutoff. See
+    /// [`with_initial`](Self::with_initial).
+    pub fn initial(&self) -> &StockMarginRequirement {
+        &self.0.initial
+    }
+
+    /// What the venue does when the account falls short, or `None` if nothing. See
+    /// [`with_enforcement`](Self::with_enforcement).
+    pub fn enforcement(&self) -> Option<MarginEnforcement> {
+        self.0.enforcement
     }
 
     /// Every asset this configuration names.
@@ -591,6 +758,64 @@ mod tests {
             config,
             "what is left out takes its default"
         );
+    }
+
+    #[test]
+    fn regulation_t_is_half_of_either_side() {
+        let regulation_t = StockMarginRequirement::regulation_t();
+        for side in [Side::Buy, Side::Sell] {
+            assert_eq!(regulation_t.required(side, dec!(3), dec!(100)), dec!(150));
+        }
+    }
+
+    #[test]
+    fn an_enforcement_is_off_by_default_and_round_trips() {
+        let config = UsEquityMarginConfig::new(asset("usd"), MarginEffect::Borrow);
+        assert_eq!(config.enforcement(), None);
+        assert_eq!(config.initial(), &StockMarginRequirement::regulation_t());
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("enforcement")
+        );
+
+        let ten_minutes = Duration::from_secs(600);
+        for (enforcement, cutoff, json) in [
+            (
+                MarginEnforcement::Liquidate {
+                    cutoff_before_close: None,
+                },
+                None,
+                r#"{"liquidate":{}}"#,
+            ),
+            (
+                MarginEnforcement::Liquidate {
+                    cutoff_before_close: Some(ten_minutes),
+                },
+                Some(ten_minutes),
+                r#"{"liquidate":{"cutoff_before_close":{"secs":600,"nanos":0}}}"#,
+            ),
+            (
+                MarginEnforcement::Call {
+                    due_after: 2,
+                    cutoff_before_close: ten_minutes,
+                },
+                Some(ten_minutes),
+                r#"{"call":{"due_after":2,"cutoff_before_close":{"secs":600,"nanos":0}}}"#,
+            ),
+        ] {
+            assert_eq!(enforcement.cutoff_before_close(), cutoff);
+            assert_eq!(serde_json::to_string(&enforcement).unwrap(), json);
+            let config = config
+                .clone()
+                .with_enforcement(enforcement)
+                .with_initial(flat(dec!(0.6), dec!(0.7)));
+            let json = serde_json::to_string(&config).unwrap();
+            let read = serde_json::from_str::<UsEquityMarginConfig>(&json).unwrap();
+            assert_eq!(read, config);
+            assert_eq!(read.enforcement(), Some(enforcement));
+            assert_eq!(read.initial(), &flat(dec!(0.6), dec!(0.7)));
+        }
     }
 
     #[test]

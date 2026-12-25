@@ -483,6 +483,7 @@ impl SimulatedVenue {
         }
 
         Ok(SplitPlan {
+            ratio,
             cancel,
             adjust,
             holding,
@@ -612,6 +613,7 @@ impl SimulatedVenue {
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let SplitPlan {
+            ratio,
             cancel,
             adjust,
             holding,
@@ -627,6 +629,7 @@ impl SimulatedVenue {
         // Shares located before the split are not the shares lent after it.
         if let Some(traded) = self.instruments.get(instrument) {
             self.located.remove(&traded.underlying.base);
+            self.stock_calls.split(&traded.underlying.base, ratio);
         }
 
         if let Some(SplitHolding {
@@ -838,6 +841,7 @@ impl SimulatedVenue {
 /// [`SimulatedVenue::commit_split`].
 #[derive(Debug)]
 struct SplitPlan {
+    ratio: Decimal,
     /// The orders cancelled, in that order: by client order id.
     cancel: Vec<ClientOrderId>,
     /// The buy limit orders adjusted, best first.

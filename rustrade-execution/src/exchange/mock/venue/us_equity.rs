@@ -404,11 +404,13 @@ impl SimulatedVenue {
         let Some(config) = self.stock_margin() else {
             return Ok(());
         };
-        let spot = match terms.settles {
-            Settles::Spot => true,
-            Settles::Option { .. } if order.side == Side::Buy => false,
-            Settles::Option { .. } | Settles::Cfd => return Ok(()),
-        };
+        let spot = matches!(terms.settles, Settles::Spot);
+        // Selling an option and trading a CFD are secured by rules of their own.
+        let checked =
+            spot || (matches!(terms.settles, Settles::Option { .. }) && order.side == Side::Buy);
+        if !checked && !self.liquidation.under_way() {
+            return Ok(());
+        }
         // Before anything is valued: an order that only reduces needs no price to be let through.
         let base = &terms.underlying.base;
         let position = self.net_position(terms, order.instrument);
@@ -416,13 +418,24 @@ impl SimulatedVenue {
         let left_to_close = match spot {
             true => self.stock_left_to_close(base, order.side, left_out),
             false => {
-                -self
-                    .behind_resting(terms, order.instrument, order.side, position, left_out)
-                    .quantity
+                let held = match order.side {
+                    Side::Buy => -position.quantity,
+                    Side::Sell => position.quantity,
+                };
+                held - self.resting_quantity(order.instrument, order.side, left_out)
             }
         };
         if order.quantity <= left_to_close {
             return Ok(());
+        }
+        if self.liquidation.under_way() {
+            return Err(ApiError::BalanceInsufficient(
+                Some(config.valuation_asset().clone()),
+                format!(
+                    "cannot open {}: the account is being liquidated",
+                    order.instrument
+                ),
+            ));
         }
         // Its fee is in quote and undiscounted, as a hold's is, whatever asset the fill pays it in.
         let settlement = self.settlement(
@@ -540,7 +553,8 @@ impl SimulatedVenue {
             mark: Some(mark),
             ..Stock::default()
         });
-        let quantity = match account.equity < config.minimum_equity() {
+        let closes_only = self.liquidation.under_way() || account.equity < config.minimum_equity();
+        let quantity = match closes_only {
             // It borrows nothing to open a position, but what closes one is lent.
             true => position.left_to_close(side),
             // Without `stock`, so what every other stock leaves for it.
