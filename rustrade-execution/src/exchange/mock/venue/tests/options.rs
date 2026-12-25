@@ -2789,6 +2789,68 @@ fn of_two_held_sales_that_trade_at_their_release_the_second_opens_the_short() {
     assert_eq!(totals(&venue, usd()), (d("11500"), d("1500")));
 }
 
+/// The first of two held sales is cancelled at its release, so the second closes the long and lets
+/// go of the strike it held as the one that opens a short.
+#[test]
+fn a_held_sale_behind_one_cancelled_at_its_release_closes_the_long() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10200", "0")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "1");
+    advance(&mut venue, time(13));
+    let mut post_only = limit(option_name(), Side::Sell, "6", "1", "post-only");
+    post_only.state.time_in_force = TimeInForce::GoodUntilCancelled { post_only: true };
+    assert!(venue.open_order(post_only).response.state.is_accepted());
+    hold(&mut venue, Side::Sell, "8", "1", "second");
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("100")));
+
+    feed(&mut venue, "100", "7", time(14));
+
+    let resting: Vec<_> = venue
+        .account
+        .orders_open()
+        .map(|order| order.key.cid.clone())
+        .collect();
+    assert_eq!(resting, [ClientOrderId::new("second")]);
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("10100")));
+}
+
+/// A sale that trades past one resting to close the long changes nothing the resting one holds,
+/// whether both were held for the observation or arrived on a fresh market.
+#[test]
+fn a_sale_trading_past_one_that_rests_leaves_its_hold_as_on_a_fresh_market() {
+    for held in [true, false] {
+        let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+            funds("20200", "0")(config);
+            waits(config);
+        });
+        feed(&mut venue, "100", "1", time(2));
+        buy(&mut venue, "1");
+        advance(&mut venue, time(13));
+        if !held {
+            feed(&mut venue, "100", "7", time(14));
+        }
+        for (price, cid) in [("8", "rests"), ("6", "trades")] {
+            let placed = venue.open_order(limit(option_name(), Side::Sell, price, "1", cid));
+            assert!(placed.response.state.is_accepted(), "held: {held}, {cid}");
+        }
+        if held {
+            feed(&mut venue, "100", "7", time(14));
+        }
+
+        assert_eq!(venue.account.orders_open().count(), 1, "held: {held}");
+        assert_eq!(option_position(&venue), None, "held: {held}");
+        assert_eq!(
+            totals(&venue, usd()),
+            (d("20800"), d("20800")),
+            "held: {held}"
+        );
+    }
+}
+
 /// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the
 /// option's orders as it expires, before it releases what is held. So nothing fills ahead of it.
 #[test]

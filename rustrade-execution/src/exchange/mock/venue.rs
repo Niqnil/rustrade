@@ -543,6 +543,8 @@ pub enum VenueRegime {
 ///   already resting on the same side filled first. One order may close a long and open a short,
 ///   and the short part holds collateral as above. A resting order is costed afresh at its fill,
 ///   against the position as it then stands, and cancelled if the account can no longer cover it.
+///   Until then it holds what it did, even if a later order trades past it: a sale resting to
+///   close a long holds nothing, though a second sale has since closed that long.
 /// - **Refused shorts:** a short cash-settled call, which nothing in a cash account secures, and
 ///   any short sale on a [`RequestPriced`](VenueRegime::RequestPriced) venue, which could never
 ///   price the underlying to assign it. Both with [`ApiError::OrderRejected`]. A short seeded
@@ -5276,9 +5278,10 @@ impl SimulatedVenue {
     ///
     /// `order` may still be on the book, under its own client order id: the remainder is priced
     /// against the position as it would stand once what else rests on its side filled, and that sum
-    /// leaves the order's own id out, so it never counts itself. It leaves out `behind` too: the
-    /// orders the same release decides after this one, which are still held and so not ahead of it.
-    /// Empty where nothing else is being released.
+    /// leaves the order's own id out, so it never counts itself. It leaves out `behind` too, the
+    /// orders the same release decides after this one, as an order on a fresh market is costed
+    /// without those that arrive after it. Empty where nothing else is being released. One of them
+    /// that then trades while this one rests changes nothing this one holds, as on arrival.
     #[allow(clippy::too_many_arguments)] // Each is one fact of the decision; a struct would only rename them.
     fn reenter(
         &mut self,
