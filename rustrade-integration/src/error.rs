@@ -318,10 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_request_is_the_source_and_its_causes_follow() {
-        let refused = {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_socket, refused) = crate::test_refusing::refusing_addr();
         let refusal = std::net::TcpStream::connect(refused).unwrap_err();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = client.get(format!("http://{refused}/"));

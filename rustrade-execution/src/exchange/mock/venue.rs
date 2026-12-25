@@ -546,6 +546,8 @@ pub enum VenueRegime {
 ///   already resting on the same side filled first. One order may close a long and open a short,
 ///   and the short part holds collateral as above. A resting order is costed afresh at its fill,
 ///   against the position as it then stands, and cancelled if the account can no longer cover it.
+///   Until then it holds what it did, even if a later order trades past it: a sale resting to
+///   close a long holds nothing, though a second sale has since closed that long.
 /// - **Refused shorts:** a short cash-settled call, which nothing in a cash account secures, and
 ///   any short sale on a [`RequestPriced`](VenueRegime::RequestPriced) venue, which could never
 ///   price the underlying to assign it. Both with [`ApiError::OrderRejected`]. A short seeded
@@ -1341,6 +1343,11 @@ pub struct SimulatedVenue {
     /// The next daily cutoff of a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement)
     /// after the instant reached, if it has one.
     next_margin_cutoff: Option<Timestamp>,
+    /// Whether a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) has a daily cutoff
+    /// and this venue no session calendar yet to place it. Left for
+    /// [`with_session_calendar`](Self::with_session_calendar) to settle; the venue refuses to run
+    /// until then. Kept rather than worked out, as every input asks.
+    margin_cutoff_unplaced: bool,
     /// How many checkpoints this venue has taken, which numbers the next. Kept in its snapshot, so
     /// a restored venue never repeats an id.
     checkpoint_sequence: u64,
@@ -1616,6 +1623,12 @@ impl SimulatedVenue {
                 Some((name.clone(), SessionRule::of(sessions)))
             })
             .collect();
+        let session_rule = config.sessions.as_ref().map(SessionRule::of);
+        let margin_cutoff_unplaced = session_rule
+            .as_ref()
+            .and_then(SessionRule::calendar)
+            .is_none()
+            && margin_call::has_daily_cutoff(config);
         Self {
             exchange: config.mocked_exchange,
             fee_model: config.fee_model.clone(),
@@ -1663,12 +1676,13 @@ impl SimulatedVenue {
             liquidation: Default::default(),
             stock_calls: Default::default(),
             next_margin_cutoff: None,
+            margin_cutoff_unplaced,
             checkpoint_sequence: 0,
             long_option_expiry: config.long_option_expiry,
             short_put_collateral: config.short_put_collateral,
             amend: config.amend,
             time_in_force: config.time_in_force.clone(),
-            session_rule: config.sessions.as_ref().map(SessionRule::of),
+            session_rule,
             session_rules,
             session_cache: SessionCache::default(),
             option_expiries,
@@ -1831,6 +1845,7 @@ impl SimulatedVenue {
         });
         // A window judged under the calendar replaced no longer holds.
         self.session_cache = SessionCache::default();
+        self.margin_cutoff_unplaced = false;
         self.refresh_next_margin_cutoff();
         self.resolve_seeded_deadlines()
             .map_err(VenueConfigError::SessionCalendar)?;
@@ -2166,6 +2181,10 @@ impl SimulatedVenue {
     /// negative interest or borrow fee — see the contracts of [`HoldingCostModel`],
     /// [`MarginInterestModel`] and [`StockBorrowModel`].
     fn accrue(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
+        // Nothing to stop at on the way, as on every input of most venues.
+        if self.next_option_expiry.is_none() && self.next_margin_cutoff.is_none() {
+            return self.accrue_through(now);
+        }
         let mut events = Vec::new();
         loop {
             let reached = self.accrued_through;
@@ -5204,32 +5223,39 @@ impl SimulatedVenue {
             return self.cancel_unfilled(order, released, time_exchange, reason);
         }
 
-        let (committed, trade, remainder) =
-            match self.reenter(&order, reservation, limit, release, terms, time_exchange) {
-                Reentry::Refused { reservation, cause } => {
-                    let released = reservation
-                        .map(|reservation| self.release_reservation(reservation, time_exchange));
-                    return match cause {
-                        // A taker stopped by the execution range expires, as on arrival.
-                        Refusal::OutsideExecutionRange(_) => {
-                            self.expire_unfilled(order, released, time_exchange)
-                        }
-                        Refusal::PostOnly => {
-                            let reason = EndReason::PostOnlyWouldTake;
-                            self.cancel_unfilled(order, released, time_exchange, reason)
-                        }
-                        Refusal::Unaffordable(_) => {
-                            let reason = EndReason::InsufficientFunds;
-                            self.cancel_unfilled(order, released, time_exchange, reason)
-                        }
-                    };
-                }
-                Reentry::Entered(Part {
-                    committed,
-                    trade,
-                    remainder,
-                }) => (committed, trade, remainder),
-            };
+        let (committed, trade, remainder) = match self.reenter(
+            &order,
+            reservation,
+            behind,
+            limit,
+            release,
+            terms,
+            time_exchange,
+        ) {
+            Reentry::Refused { reservation, cause } => {
+                let released = reservation
+                    .map(|reservation| self.release_reservation(reservation, time_exchange));
+                return match cause {
+                    // A taker stopped by the execution range expires, as on arrival.
+                    Refusal::OutsideExecutionRange(_) => {
+                        self.expire_unfilled(order, released, time_exchange)
+                    }
+                    Refusal::PostOnly => {
+                        let reason = EndReason::PostOnlyWouldTake;
+                        self.cancel_unfilled(order, released, time_exchange, reason)
+                    }
+                    Refusal::Unaffordable(_) => {
+                        let reason = EndReason::InsufficientFunds;
+                        self.cancel_unfilled(order, released, time_exchange, reason)
+                    }
+                };
+            }
+            Reentry::Entered(Part {
+                committed,
+                trade,
+                remainder,
+            }) => (committed, trade, remainder),
+        };
 
         let terminal = match remainder {
             // What is left joins the book, carrying what has already traded, holding the loan
@@ -5310,12 +5336,17 @@ impl SimulatedVenue {
     /// otherwise the commit reports it, after its trade if it has one.
     ///
     /// `order` may still be on the book, under its own client order id: the remainder is priced
-    /// against the position with what else rests on its side behind it, and that sum leaves the
-    /// order's own id out, so it never counts itself.
+    /// against the position as it would stand once what else rests on its side filled, and that sum
+    /// leaves the order's own id out, so it never counts itself. It leaves out `behind` too, the
+    /// orders the same release decides after this one, as an order on a fresh market is costed
+    /// without those that arrive after it. Empty where nothing else is being released. One of them
+    /// that then trades while this one rests changes nothing this one holds, as on arrival.
+    #[allow(clippy::too_many_arguments)] // Each is one fact of the decision; a struct would only rename them.
     fn reenter(
         &mut self,
         order: &OpenOrder,
         reservation: Option<Reservation>,
+        behind: &[ClientOrderId],
         limit: Decimal,
         release: Release<'_>,
         terms: &InstrumentTerms,
@@ -5393,7 +5424,7 @@ impl SimulatedVenue {
             };
             let position =
                 self.behind_resting(terms, &order.key.instrument, side, position, |other| {
-                    *other == order.key.cid
+                    *other == order.key.cid || behind.contains(other)
                 });
             self.settlement(
                 terms,
@@ -7357,6 +7388,7 @@ impl SimulatedVenue {
         let (committed, trade, remainder) = match self.reenter(
             &candidate,
             reservation,
+            &[],
             limit,
             Release::Market(&market),
             &terms,
@@ -9855,7 +9887,7 @@ impl SimulatedVenue {
     /// opposes `side` moves: resting orders that only add to it change nothing an order closes.
     ///
     /// `excluding` says which orders are left out of the sum: the order being costed, when it is
-    /// still on the book, so it does not count itself.
+    /// still on the book, so it does not count itself, and those a release decides after it.
     fn behind_resting(
         &self,
         terms: &InstrumentTerms,

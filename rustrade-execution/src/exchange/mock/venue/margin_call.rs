@@ -9,8 +9,9 @@ use super::{
 };
 use crate::{
     UnindexedAccountEvent,
+    client::mock::MockExecutionConfig,
     fee::Liquidity,
-    margin::MarginEffect,
+    margin::{MarginEffect, SpotMarginRegime},
     notice::NoticeKind,
     order::state::EndReason,
     stock_margin::{MarginEnforcement, UsEquityMarginConfig},
@@ -151,6 +152,16 @@ struct Closing {
     cut_short: bool,
 }
 
+/// Whether `config` sets a US stock margin account with a daily cutoff.
+pub(super) fn has_daily_cutoff(config: &MockExecutionConfig) -> bool {
+    config
+        .spot_margin
+        .as_ref()
+        .and_then(SpotMarginRegime::us_equity)
+        .and_then(UsEquityMarginConfig::enforcement)
+        .is_some_and(|enforcement| enforcement.cutoff_before_close().is_some())
+}
+
 impl SimulatedVenue {
     fn enforcement(&self) -> Option<MarginEnforcement> {
         self.stock_margin()?.enforcement()
@@ -164,11 +175,8 @@ impl SimulatedVenue {
     /// Panics if the enforcement has a daily cutoff and the venue has no session calendar to place
     /// it: see [`next_deadline`](Self::next_deadline)'s `# Panics`.
     pub(super) fn assert_margin_cutoff_placed(&self) {
-        let has_cutoff = self
-            .enforcement()
-            .is_some_and(|enforcement| enforcement.cutoff_before_close().is_some());
         assert!(
-            !has_cutoff || self.margin_calendar().is_some(),
+            !self.margin_cutoff_unplaced,
             "SimulatedVenue's MarginEnforcement has a daily cutoff, but the venue has no session \
              calendar to place it. Configure one in MockExecutionConfig::sessions or \
              SimulatedVenue::with_session_calendar"

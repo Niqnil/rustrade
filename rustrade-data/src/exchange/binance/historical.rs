@@ -859,7 +859,7 @@ mod tests {
     /// A refused connection's error says why, not only that sending the request failed.
     #[tokio::test]
     async fn a_refused_connection_keeps_its_cause_in_the_message() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let client = BinanceHistoricalClient::spot().with_base_url(url);
 
         let error = client

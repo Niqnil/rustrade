@@ -393,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_connection_keeps_its_cause_through_the_conversion() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let error = reqwest::Client::new().get(url).send().await.unwrap_err();
 
         let error = DataError::from(SocketError::from(error));
