@@ -3641,7 +3641,7 @@ impl SimulatedVenue {
     }
 
     /// Retires each order of `cids`, in that order, as [`retire_expired`](Self::retire_expired)
-    /// does, then restates what the orders left on the options among their instruments hold.
+    /// does, then restates what the orders left on each of their instruments hold.
     fn retire_all_expired(
         &mut self,
         cids: Vec<ClientOrderId>,
@@ -3649,19 +3649,19 @@ impl SimulatedVenue {
         reason: &EndReason,
     ) -> Vec<UnindexedAccountEvent> {
         let mut events = Vec::with_capacity(cids.len() * 2);
-        let mut options: Vec<InstrumentNameExchange> = Vec::new();
+        let mut instruments: Vec<InstrumentNameExchange> = Vec::new();
         for cid in cids {
             // Each caller collects them from the book with nothing in between, so this finds each.
             if let Some(resting) = self.account.remove_order(&cid) {
                 let instrument = &resting.order.key.instrument;
-                if self.is_option(instrument) && !options.contains(instrument) {
-                    options.push(instrument.clone());
+                if !instruments.contains(instrument) {
+                    instruments.push(instrument.clone());
                 }
                 events.extend(self.retire_expired(resting, time_exchange, reason.clone()));
             }
         }
-        for option in options {
-            self.restate_option_holds(&option, time_exchange, &mut events);
+        for instrument in instruments {
+            self.restate_option_holds(&instrument, time_exchange, &mut events);
         }
         events
     }
@@ -10025,19 +10025,18 @@ impl SimulatedVenue {
                     limit,
                     FeePricing::maker(order.state.filled_quantity, order.quantity, time_exchange),
                 );
-                let amount = needs.requirement();
-                let stale =
-                    amount != held.amount || (needs.asset != held.asset && !amount.is_zero());
-                stale.then(|| StaleHold {
+                let needs = Collateral {
+                    amount: needs.requirement(),
+                    asset: needs.asset,
+                };
+                let held = Collateral {
+                    asset: held.asset.clone(),
+                    amount: held.amount,
+                };
+                (needs != held).then(|| StaleHold {
                     cid: order.key.cid.clone(),
-                    held: Collateral {
-                        asset: held.asset.clone(),
-                        amount: held.amount,
-                    },
-                    needs: Collateral {
-                        asset: needs.asset,
-                        amount,
-                    },
+                    held,
+                    needs,
                 })
             })
             .collect()
@@ -10084,10 +10083,12 @@ impl SimulatedVenue {
     /// whether the account covered it. If not, the order is cancelled.
     fn restate_hold(
         &mut self,
-        StaleHold { cid, held, needs }: StaleHold,
+        hold: StaleHold,
         time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> bool {
+        let grows = hold.grows();
+        let StaleHold { cid, held, needs } = hold;
         let released = (!held.amount.is_zero()).then(|| {
             self.account
                 .release(&held.asset, held.amount, time_exchange)
@@ -10095,10 +10096,11 @@ impl SimulatedVenue {
         let reserved = match needs.amount.is_zero() {
             true => Ok(None),
             // A hold that shrinks is never refused, even where a charge has left `free` below zero.
-            false if needs.asset == held.asset && needs.amount <= held.amount => Ok(Some(
-                self.account
-                    .restore_hold(&needs.asset, needs.amount, time_exchange),
-            )),
+            false if !grows => Ok(Some(self.account.restore_hold(
+                &needs.asset,
+                needs.amount,
+                time_exchange,
+            ))),
             false => self
                 .account
                 .reserve(&needs.asset, needs.amount, time_exchange)
@@ -10137,8 +10139,13 @@ impl SimulatedVenue {
     /// Checks that the account can still cover the orders resting on `side` of an option once a
     /// taker's `fill` of `quantity` has moved the position from `position`: an order that was to
     /// close what the taker closes opens a position instead, and must hold for it. The orders
-    /// resting were accepted first, so it is the taker that is refused. Always `Ok` for any other
-    /// instrument.
+    /// resting were accepted first, so it is the taker that is refused.
+    ///
+    /// Always `Ok` but for a put, whose every balance is in quote. No fill on a call can leave a
+    /// resting order uncovered. A call sale holds one unit of base for each it would deliver,
+    /// whatever its price, so what a taker takes from a resting sale is what the taker had to find
+    /// free ([`check_option_order`](Self::check_option_order)) or already holds. A buy of a call
+    /// holds its whole premium, since the base it releases pays for none of it.
     ///
     /// `remainder` is what the rest of the taker costs to rest, if any does, and `hold` what it held
     /// while it waited, if it did, which it gives back.
@@ -10155,51 +10162,42 @@ impl SimulatedVenue {
         hold: Option<&Reservation>,
         time_exchange: Timestamp,
     ) -> Result<(), BalanceInsufficient> {
+        let put = matches!(
+            terms.settles,
+            Settles::Option {
+                kind: OptionKind::Put,
+                ..
+            }
+        );
         // Only a fill that closes something takes it from an order resting to close it.
-        if !matches!(terms.settles, Settles::Option { .. }) || !position.opposes(side) {
+        if !put || !position.opposes(side) {
             return Ok(());
         }
         let position = position.after(side, quantity, position.entry);
-        let mut displaced = self
+        let growth: Decimal = self
             .stale_holds(terms, instrument, side, position, time_exchange)
-            .into_iter()
-            .filter(StaleHold::grows)
-            .peekable();
-        // Every order that comes to open a position on one side pays with one asset.
-        let Some(asset) = displaced.peek().map(|hold| hold.needs.asset.clone()) else {
-            return Ok(());
-        };
-        let growth: Decimal = displaced
-            .map(|hold| match hold.held.asset == asset {
-                true => hold.needs.amount - hold.held.amount,
-                false => hold.needs.amount,
-            })
+            .iter()
+            .filter(|hold| hold.grows())
+            .map(|hold| hold.needs.amount - hold.held.amount)
             .sum();
+        // With none displaced, the ledger alone decides whether the taker is paid for.
+        if growth.is_zero() {
+            return Ok(());
+        }
 
-        let mut free = self.account.free(&asset);
-        if let Some(hold) = hold.filter(|hold| hold.asset == asset) {
-            free += hold.amount;
-        }
-        if let Some(released) = &fill.collateral.released
-            && released.asset == asset
-        {
-            free += released.amount;
-        }
-        match &fill.credit {
-            Credit::PaidBack(credit) if fill.asset == asset => free += *credit,
-            Credit::Delivery(delivery) if delivery.asset == asset => free += delivery.amount,
-            Credit::PaidBack(_) | Credit::Delivery(_) => {}
-        }
-        let mut required = growth;
-        if fill.asset == asset {
-            required += fill.amount;
-        }
-        if let Some(remainder) = remainder.filter(|remainder| remainder.asset == asset) {
-            required += remainder.requirement();
-        }
+        let Credit::PaidBack(premium) = &fill.credit else {
+            unreachable!("a put's fill pays its premium back into the quote it pays with")
+        };
+        let released = fill.collateral.released.as_ref();
+        let free = self.account.free(&fill.asset)
+            + hold.map_or(Decimal::ZERO, |hold| hold.amount)
+            + released.map_or(Decimal::ZERO, |released| released.amount)
+            + premium;
+        let required =
+            growth + fill.amount + remainder.map_or(Decimal::ZERO, Settlement::requirement);
         match free < required {
             true => Err(BalanceInsufficient {
-                asset,
+                asset: fill.asset.clone(),
                 free,
                 required,
                 borrowable: None,
@@ -12668,7 +12666,8 @@ struct StaleHold {
 }
 
 impl StaleHold {
-    /// Whether the order needs balance it does not hold.
+    /// Whether the order needs balance it does not hold. Its two sides differ, or it would not be
+    /// stale.
     fn grows(&self) -> bool {
         !self.needs.amount.is_zero()
             && (self.needs.asset != self.held.asset || self.needs.amount > self.held.amount)
