@@ -1,6 +1,7 @@
 //! Option chain snapshots with Greeks.
 //!
-//! Implements `GET /v1beta1/options/snapshots` for fetching option snapshots with Greeks.
+//! Implements `GET /v1beta1/options/snapshots` (named contracts) and
+//! `GET /v1beta1/options/snapshots/{underlying_symbol}` (a whole chain).
 
 use super::super::pagination::PaginationGuard;
 use super::{AlpacaOptionsClient, AlpacaOptionsError};
@@ -14,7 +15,10 @@ use tracing::debug;
 /// Maximum symbols per snapshot request (Alpaca API limit).
 const MAX_SYMBOLS_PER_REQUEST: usize = 100;
 
-/// Maximum pages a single batch fetch will follow before failing with a terminal
+/// Snapshots per page of a chain (the most Alpaca allows; its default is 100).
+const CHAIN_PAGE_SIZE: &str = "1000";
+
+/// Maximum pages a chain fetch or a single batch fetch will follow before failing with a terminal
 /// `PaginationLimitExceeded` (a runaway backstop, not a business limit).
 const MAX_PAGES: usize = 100;
 
@@ -217,27 +221,29 @@ impl AlpacaOptionsClient {
         symbols: &[String],
         feed: AlpacaOptionFeed,
     ) -> Result<Vec<AlpacaOptionSnapshot>, AlpacaOptionsError> {
+        let url = format!("{}/v1beta1/options/snapshots", self.rest.data_base());
+        let symbols = symbols.join(",");
+        self.fetch_snapshot_pages(&url, &[("symbols", &symbols), ("feed", feed.as_str())])
+            .await
+    }
+
+    /// Fetch every page of a snapshots endpoint, sending `params` with each request.
+    async fn fetch_snapshot_pages(
+        &self,
+        url: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Vec<AlpacaOptionSnapshot>, AlpacaOptionsError> {
         let mut all_snapshots = Vec::new();
         let mut page_token: Option<String> = None;
         let mut guard = PaginationGuard::new(MAX_PAGES);
 
-        let symbols_param = symbols.join(",");
-
         loop {
             guard.observe(page_token.as_deref())?;
 
-            let mut params: Vec<(&str, &str)> =
-                vec![("symbols", &symbols_param), ("feed", feed.as_str())];
-
-            // `token_string` is hoisted to outlive `params` (which borrows it).
-            let token_string;
-            if let Some(ref token) = page_token {
-                token_string = token.clone();
-                params.push(("page_token", &token_string));
+            let mut request = self.rest.get(url).query(params);
+            if let Some(token) = &page_token {
+                request = request.query(&[("page_token", token)]);
             }
-
-            let url = format!("{}/v1beta1/options/snapshots", self.rest.data_base());
-            let request = self.rest.get(&url).query(&params);
 
             let response: SnapshotsResponse = self.rest.request_with_retry(request).await?;
 
@@ -267,10 +273,13 @@ impl AlpacaOptionsClient {
         Ok(all_snapshots)
     }
 
-    /// Fetch snapshots for all options of an underlying symbol.
+    /// Fetch snapshots for the whole option chain of an underlying symbol, every expiration
+    /// included.
     ///
-    /// This is a convenience method that first fetches all contracts for the
-    /// underlying, then fetches snapshots for those contracts.
+    /// Reads Alpaca's option chain endpoint, 1,000 snapshots a page. A large chain takes many
+    /// requests (SPY's has over 12,000 contracts), which count against Alpaca's rate limit. For
+    /// part of a chain, use [`fetch_contracts`](Self::fetch_contracts) with an expiration range,
+    /// then [`fetch_snapshots`](Self::fetch_snapshots).
     ///
     /// # Arguments
     ///
@@ -279,31 +288,29 @@ impl AlpacaOptionsClient {
     ///
     /// # Returns
     ///
-    /// Vector of option snapshots for all active contracts of the underlying.
+    /// Vector of the option snapshots Alpaca returns for the underlying, in no particular order.
+    /// It can hold fewer contracts than [`fetch_contracts`](Self::fetch_contracts) lists for the
+    /// same expirations.
+    ///
+    /// # Errors
+    ///
+    /// Returns error on network failure, API error, or invalid response. Alpaca answers an
+    /// underlying it does not know with an API error, not an empty chain. Pagination is bounded as
+    /// [`fetch_snapshots`](Self::fetch_snapshots) bounds a batch: over 100 pages is
+    /// [`AlpacaOptionsError::PaginationLimitExceeded`], and a repeated `page_token` is
+    /// [`AlpacaOptionsError::CyclicPagination`].
     pub async fn fetch_chain_snapshots(
         &self,
         underlying: &str,
         feed: AlpacaOptionFeed,
     ) -> Result<Vec<AlpacaOptionSnapshot>, AlpacaOptionsError> {
-        use super::AlpacaOptionContractQuery;
-
-        // First, fetch all contracts for this underlying
-        let query = AlpacaOptionContractQuery::new(vec![underlying.to_string()]);
-        let contracts = self.fetch_contracts(&query).await?;
-
-        if contracts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        debug!(
-            underlying,
-            contracts = contracts.len(),
-            "fetching snapshots for chain"
+        let url = format!(
+            "{}/v1beta1/options/snapshots/{}",
+            self.rest.data_base(),
+            urlencoding::encode(underlying)
         );
-
-        // Extract symbols and fetch snapshots
-        let symbols: Vec<String> = contracts.iter().map(|c| c.symbol.clone()).collect();
-        self.fetch_snapshots(&symbols, feed).await
+        self.fetch_snapshot_pages(&url, &[("feed", feed.as_str()), ("limit", CHAIN_PAGE_SIZE)])
+            .await
     }
 }
 
