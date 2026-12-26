@@ -7,9 +7,9 @@
 //!
 //! # Testing Status
 //!
-//! **Tested locally, CI planned (free tier — paper trading allowed):**
-//! - Crypto streaming: trades and quotes (24/7)
-//! - IEX equity streaming: trades and quotes (market hours only)
+//! **Tested in CI against Alpaca's live streams (free tier):**
+//! - Crypto streaming: trades and quotes, on every pull request that changes code
+//! - IEX equity streaming: trades and quotes, weekly, during market hours
 //!
 //! **NOT tested (requires Algo Trader Plus subscription):**
 //! - SIP equity streaming — implemented but unverified against real endpoints
