@@ -568,6 +568,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to return only the releases since the succession, which looked complete. Retry with the
   predecessor's CIK added, or with the range starting on the notice's filing date.
 
+- **`AlpacaOptionsClient::fetch_chain_snapshots` returns the whole option chain** (`rustrade-data`,
+  #1373). It returned only the contracts that expire before the upcoming weekend, and nothing when
+  there were none, because it listed the contracts with no expiration range and Alpaca then applies
+  that one. It now reads Alpaca's option chain endpoint. Expect far more snapshots (over 12,000 for
+  SPY, in 13 requests), and an API error instead of an empty result for an underlying Alpaca does
+  not know. `fetch_contracts` still has Alpaca's default range, now documented.
 - **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
   Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
   messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
