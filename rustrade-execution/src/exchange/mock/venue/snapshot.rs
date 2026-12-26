@@ -160,7 +160,7 @@ pub struct SimulatedVenueSnapshot {
     stock_calls: StockCalls,
     /// Which margin rules the account followed. Left out for a cash account. Absent too from a
     /// margin account's snapshot written before the field existed, which does not say. A release
-    /// from before the field ignores it, so it restores such a snapshot into either kind.
+    /// from before the field ignores it, so it restores a snapshot that has it into either kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     margin_kind: Option<SpotMarginKind>,
 }
@@ -260,10 +260,10 @@ pub enum VenueRestoreError {
     /// The snapshot was of a margin account of another kind than the configuration sets, whose
     /// liquidation and margin calls mean nothing under the configured rules.
     ///
-    /// A snapshot written by 0.26.0 or earlier does not record its kind. One of a US stock margin
-    /// account with a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) is known by the
-    /// calls and positions that account records from when its clock first moves; any other is
-    /// restored unchecked.
+    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds the calls or
+    /// positions a US stock margin account with a
+    /// [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) records, usually from when its
+    /// clock first moves, is taken to be of that kind; any other is restored unchecked.
     #[error(
         "venue snapshot is of a {snapshot} account, but the configuration sets a {config} account"
     )]
