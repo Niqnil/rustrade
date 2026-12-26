@@ -17,7 +17,7 @@ use crate::{
         account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
         orders::LocatedShares,
     },
-    margin::SpotMarginRegime,
+    margin::{SpotMarginKind, SpotMarginRegime},
     short_option::Collateral,
     slippage::Slippage,
     stored::FormatVersion,
@@ -56,6 +56,8 @@ use thiserror::Error;
 /// # What it holds
 /// - The account: every balance with its loan and unpaid interest, every open and held order with
 ///   what is held against it and its place in the queue, the orders that ended, and the trades.
+/// - Which kind of margin account it is, if it is one. A restore into another kind is refused, but
+///   for some snapshots of an earlier release: see [`VenueRestoreError::MarginKindMismatch`].
 /// - The net position of each cash-settled instrument, with its entry price.
 /// - The order, trade and cash-flow id sequences, so no id the venue mints after a restore repeats
 ///   one minted before it.
@@ -156,6 +158,11 @@ pub struct SimulatedVenueSnapshot {
     /// when there are none, and read as none when absent, as `corporate_actions_applied` is.
     #[serde(default, skip_serializing_if = "StockCalls::is_empty")]
     stock_calls: StockCalls,
+    /// Which margin rules the account followed. Left out for a cash account. Absent too from a
+    /// margin account's snapshot written before the field existed, which does not say. A release
+    /// from before the field ignores it, so it restores a snapshot that has it into either kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    margin_kind: Option<SpotMarginKind>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -249,6 +256,21 @@ pub enum VenueRestoreError {
         if *snapshot_margin { "sets no spot_margin" } else { "sets spot_margin" }
     )]
     MarginMismatch { snapshot_margin: bool },
+
+    /// The snapshot was of a margin account of another kind than the configuration sets, whose
+    /// liquidation and margin calls mean nothing under the configured rules.
+    ///
+    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds the calls or
+    /// positions a US stock margin account with a
+    /// [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) records, usually from when its
+    /// clock first moves, is taken to be of that kind; any other is restored unchecked.
+    #[error(
+        "venue snapshot is of a {snapshot} account, but the configuration sets a {config} account"
+    )]
+    MarginKindMismatch {
+        snapshot: SpotMarginKind,
+        config: SpotMarginKind,
+    },
 
     /// The snapshot lists one order id twice.
     #[error(transparent)]
@@ -395,6 +417,7 @@ impl SimulatedVenue {
             liquidation_under_way: self.liquidation.under_way(),
             margin_called: self.liquidation.margin_called(),
             stock_calls: self.stock_calls.clone(),
+            margin_kind: self.spot_margin.as_ref().map(SpotMarginRegime::kind),
             borrow_prices: self
                 .borrow_prices
                 .iter()
@@ -512,6 +535,8 @@ impl SimulatedVenue {
     ///   list.
     /// - [`VenueRestoreError::MarginMismatch`] if the snapshot is of a margin account and `config`
     ///   sets no `spot_margin`, or the other way round.
+    /// - [`VenueRestoreError::MarginKindMismatch`] if `config` sets another kind of margin account
+    ///   than the snapshot is of, where the snapshot shows its kind.
     /// - [`VenueRestoreError::DuplicateOrder`] if the snapshot lists one order id twice among its
     ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
@@ -658,6 +683,17 @@ impl SimulatedVenue {
                 snapshot_margin: snapshot.account.margin(),
             });
         }
+        if let Some(config) = config.spot_margin.as_ref().map(SpotMarginRegime::kind) {
+            // Only a US stock margin account records calls, or positions to measure trades from.
+            let recorded = snapshot
+                .margin_kind
+                .or((!snapshot.stock_calls.is_empty()).then_some(SpotMarginKind::UsEquity));
+            if let Some(snapshot) = recorded
+                && snapshot != config
+            {
+                return Err(VenueRestoreError::MarginKindMismatch { snapshot, config });
+            }
+        }
 
         let SimulatedVenueSnapshot {
             version: _,
@@ -683,6 +719,7 @@ impl SimulatedVenue {
             lapse_instructed,
             located,
             stock_calls,
+            margin_kind: _,
         } = snapshot;
 
         let mut venue = Self::assemble(
