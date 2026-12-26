@@ -2598,26 +2598,37 @@ fn an_option_orders_amend_is_refused_and_changes_nothing() {
     );
 }
 
-/// What a resting sell closes is measured behind the other resting sells, leaving out the one
-/// named: an order costed while it is still on the book does not count against itself.
+/// What a resting sell closes is measured behind the sells that arrived before it, leaving out
+/// itself and those that arrived after it.
 #[test]
-fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
+fn a_resting_sell_is_measured_behind_those_that_arrived_before_it() {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |_| {});
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "2");
-    let rested = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "ask"));
-    assert!(rested.response.state.is_accepted());
+    // The later one is the better priced, so its place on the book is not what counts.
+    for (price, cid) in [("5", "first"), ("4", "second")] {
+        let rested = venue.open_order(limit(option_name(), Side::Sell, price, "1", cid));
+        assert!(rested.response.state.is_accepted());
+    }
     let terms = venue.instrument_terms(&option_name()).unwrap();
     let position = venue.net_position(&terms, &option_name());
     assert_eq!(position.quantity, d("2"));
+    let behind = |before: Option<&str>| {
+        let before = before.map(|cid| {
+            let orders = venue.account.orders();
+            &orders
+                .resting_order(&ClientOrderId::new(cid))
+                .unwrap()
+                .order
+        });
+        venue
+            .behind_resting(&terms, &option_name(), Side::Sell, position, before)
+            .quantity
+    };
 
-    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |_| false);
-    let behind_others = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |cid| {
-        *cid == ClientOrderId::new("ask")
-    });
-
-    assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
-    assert_eq!(behind_others.quantity, d("2"), "and left out");
+    assert_eq!(behind(Some("first")), d("2"), "nothing arrived before it");
+    assert_eq!(behind(Some("second")), d("1"), "the first counts");
+    assert_eq!(behind(None), Decimal::ZERO, "both count");
 }
 
 /// What is left of a part-filled sale is costed without counting itself: it closes the rest of the
@@ -2818,35 +2829,680 @@ fn a_held_sale_behind_one_cancelled_at_its_release_closes_the_long() {
     assert_eq!(totals(&venue, usd()), (d("10100"), d("10100")));
 }
 
-/// A sale that trades past one resting to close the long changes nothing the resting one holds,
-/// whether both were held for the observation or arrived on a fresh market.
+/// A venue with `usd` and no shares, long 1 put struck at 100 bought at 1, so 100 less in cash.
+fn long_a_put(
+    usd_balance: &str,
+    configure: impl FnOnce(&mut MockExecutionConfig),
+) -> SimulatedVenue {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds(usd_balance, "0")(config);
+        configure(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "1");
+    venue
+}
+
+fn place(venue: &mut SimulatedVenue, side: Side, price: &str, cid: &str) -> OpenOutcome {
+    venue.open_order(limit(option_name(), side, price, "1", cid))
+}
+
+fn rest(venue: &mut SimulatedVenue, side: Side, price: &str, cid: &str) {
+    let placed = place(venue, side, price, cid);
+    assert!(placed.response.state.is_accepted(), "{cid}");
+    assert!(trades(&placed.events).is_empty(), "{cid} rests");
+}
+
+fn cancel(venue: &mut SimulatedVenue, cid: &str) -> Vec<UnindexedAccountEvent> {
+    let outcome = venue.cancel_order(OrderRequestCancel {
+        key: limit(option_name(), Side::Sell, "1", "1", cid).key,
+        state: RequestCancel { id: None },
+    });
+    assert!(outcome.response.state.is_ok(), "{cid}");
+    outcome.events
+}
+
+/// The free balance each restatement in `events` reports, in order.
+fn frees(events: &[UnindexedAccountEvent]) -> Vec<Decimal> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            AccountEventKind::BalanceSnapshot(Snapshot(balance)) => Some(balance.balance.free),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The reasons the orders `events` reports cancelled ended for.
+fn cancelled(events: &[UnindexedAccountEvent]) -> Vec<(&str, Option<&EndReason>)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            AccountEventKind::OrderSnapshot(Snapshot(order)) => match &order.order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(ended)) => {
+                    Some((order.order.key.cid.0.as_str(), ended.reason.as_ref()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A sale that trades past one resting to close the long leaves that one to open a short, so it
+/// holds the strike from then on, whether the sale arrived to a fresh market or was held for one.
 #[test]
-fn a_sale_trading_past_one_that_rests_leaves_its_hold_as_on_a_fresh_market() {
+fn a_sale_trading_past_one_that_rests_leaves_it_holding_the_strike() {
     for held in [true, false] {
-        let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
-            funds("20200", "0")(config);
-            waits(config);
-        });
-        feed(&mut venue, "100", "1", time(2));
-        buy(&mut venue, "1");
+        let mut venue = long_a_put("20200", waits);
         advance(&mut venue, time(13));
         if !held {
             feed(&mut venue, "100", "7", time(14));
         }
+        let mut events = Vec::new();
         for (price, cid) in [("8", "rests"), ("6", "trades")] {
-            let placed = venue.open_order(limit(option_name(), Side::Sell, price, "1", cid));
+            let placed = place(&mut venue, Side::Sell, price, cid);
             assert!(placed.response.state.is_accepted(), "held: {held}, {cid}");
+            events = placed.events;
         }
         if held {
             feed(&mut venue, "100", "7", time(14));
+        } else {
+            assert_eq!(
+                frees(&events),
+                [d("20800"), d("10800")],
+                "the sale, then the hold"
+            );
         }
 
         assert_eq!(venue.account.orders_open().count(), 1, "held: {held}");
         assert_eq!(option_position(&venue), None, "held: {held}");
         assert_eq!(
             totals(&venue, usd()),
-            (d("20800"), d("20800")),
+            (d("20800"), d("10800")),
             "held: {held}"
+        );
+    }
+}
+
+/// The order that arrived first keeps its place: a sale that would leave it uncovered is refused,
+/// and moves nothing. The strike must be free before the sale is paid, or, where premiums count,
+/// the resting sale's strike less its 800 is covered by what is free and the 700 the sale is paid.
+#[test]
+fn a_sale_that_would_leave_one_resting_uncovered_is_refused() {
+    use ShortPutCollateral::{Strike, StrikeLessPremium};
+    for (collateral, cash, left) in [
+        (Strike, "10100", Some(("10700", "700"))),
+        (Strike, "10099.99", None),
+        (StrikeLessPremium, "8600", Some(("9200", "0"))),
+        (StrikeLessPremium, "8599.99", None),
+    ] {
+        let mut venue = long_a_put(cash, |config| config.short_put_collateral = collateral);
+        rest(&mut venue, Side::Sell, "8", "rests");
+        feed(&mut venue, "100", "7", time(3));
+        let before = totals(&venue, usd());
+
+        let outcome = place(&mut venue, Side::Sell, "6", "trades");
+
+        assert_eq!(
+            outcome.response.state.is_accepted(),
+            left.is_some(),
+            "{cash}"
+        );
+        assert_eq!(venue.account.orders_open().count(), 1, "{cash}");
+        if let Some((total, free)) = left {
+            assert_eq!(totals(&venue, usd()), (d(total), d(free)), "{cash}");
+        } else {
+            assert!(
+                matches!(
+                    &outcome.response.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(
+                        UnindexedOrderError::Rejected(ApiError::BalanceInsufficient(..))
+                    ))
+                ),
+                "{:?}",
+                outcome.response.state
+            );
+            assert!(outcome.events.is_empty());
+            assert_eq!(totals(&venue, usd()), before);
+            assert_eq!(option_position(&venue), Some(d("1")));
+        }
+    }
+}
+
+/// Once the resting sale is cancelled, the same sale closes the long and needs no strike.
+#[test]
+fn a_sale_refused_for_one_resting_trades_once_that_one_is_cancelled() {
+    let mut venue = long_a_put("1000", |_| {});
+    rest(&mut venue, Side::Sell, "8", "rests");
+    feed(&mut venue, "100", "7", time(3));
+    let market = option_request(Side::Sell, "1", None);
+    assert!(
+        !venue
+            .open_order(market.clone())
+            .response
+            .state
+            .is_accepted()
+    );
+
+    let _ = cancel(&mut venue, "rests");
+
+    assert!(venue.open_order(market).response.state.is_accepted());
+    assert_eq!(totals(&venue, usd()), (d("1600"), d("1600")));
+}
+
+/// A sale already accepted, and held, cannot be refused, so its release cancels it: a market order
+/// and a limit order alike. What it held and the 700 it is paid count towards the strike the
+/// resting one then needs, so it trades until a charge takes more than those cover.
+#[test]
+fn a_held_sale_that_would_leave_one_resting_uncovered_is_cancelled_at_its_release() {
+    for kind in [OrderKind::Market, OrderKind::Limit] {
+        for (charged, trades) in [("-700", true), ("-700.01", false)] {
+            let case = format!("{kind:?}, {charged}");
+            // The held sale is costed behind the resting one, so it holds the strike until the
+            // account is charged what it held it with.
+            let mut venue = long_a_put("10100", waits);
+            rest(&mut venue, Side::Sell, "8", "rests");
+            advance(&mut venue, time(13));
+            let mut request = limit(option_name(), Side::Sell, "6", "1", "held");
+            request.state.kind = kind;
+            assert!(venue.open_order(request).response.state.is_accepted());
+            assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO), "{case}");
+            let _ = venue.account.charge(&usd(), d(charged), time(13));
+
+            let _ =
+                venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(14));
+            let events = venue.apply_market(
+                &option_name(),
+                MarketObservation::new(traded("7")),
+                time(14),
+            );
+
+            assert_eq!(venue.account.orders_open().count(), 1, "{case}");
+            if trades {
+                assert!(cancelled(&events).is_empty(), "{case}");
+                assert_eq!(option_position(&venue), None, "{case}");
+                assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO), "{case}");
+            } else {
+                assert_eq!(
+                    cancelled(&events),
+                    [("held", Some(&EndReason::InsufficientFunds))],
+                    "{case}"
+                );
+                assert_eq!(option_position(&venue), Some(d("1")), "{case}");
+                assert_eq!(
+                    totals(&venue, usd()),
+                    (d("9299.99"), d("9299.99")),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A resting sale that already holds for part of its quantity needs only the difference: 8400 held
+/// for the one it opens, 18400 for two, and the 700 the later sale is paid helps.
+#[test]
+fn a_sale_is_refused_only_for_what_the_resting_one_does_not_hold_yet() {
+    for (cash, left) in [("17800", Some("0")), ("17799.99", None)] {
+        let mut venue = long_a_put(cash, |config| {
+            config.short_put_collateral = ShortPutCollateral::StrikeLessPremium;
+        });
+        let rests = venue.open_order(limit(option_name(), Side::Sell, "8", "2", "rests"));
+        assert!(rests.response.state.is_accepted());
+        let (total, free) = totals(&venue, usd());
+        assert_eq!(total - free, d("8400"));
+        feed(&mut venue, "100", "7", time(3));
+
+        let outcome = place(&mut venue, Side::Sell, "6", "trades");
+
+        assert_eq!(
+            outcome.response.state.is_accepted(),
+            left.is_some(),
+            "{cash}"
+        );
+        if let Some(free) = left {
+            assert_eq!(totals(&venue, usd()), (d("18400"), d(free)));
+        }
+    }
+}
+
+/// A sale that trades in part and rests the remainder must leave cover for both that remainder,
+/// 9400, and the resting one it displaces, 9200, out of what is free and the 700 it is paid.
+#[test]
+fn a_sale_filled_in_part_is_refused_unless_its_remainder_and_the_resting_one_are_covered() {
+    for (cash, accepted) in [("18000", true), ("17999.99", false)] {
+        let mut venue = long_a_put(cash, |config| {
+            config.short_put_collateral = ShortPutCollateral::StrikeLessPremium;
+        });
+        rest(&mut venue, Side::Sell, "8", "rests");
+        let _ = venue.apply_market(
+            &option_name(),
+            MarketObservation::new(book("7", "7.1"))
+                .with_depth(MarketDepth::new(Some(d("1")), Some(d("1")))),
+            time(3),
+        );
+
+        let outcome = venue.open_order(limit(option_name(), Side::Sell, "6", "2", "trades"));
+
+        assert_eq!(outcome.response.state.is_accepted(), accepted, "{cash}");
+        if accepted {
+            assert_eq!(option_position(&venue), None);
+            assert_eq!(venue.account.orders_open().count(), 2);
+            assert_eq!(totals(&venue, usd()), (d("18600"), Decimal::ZERO));
+        } else {
+            assert_eq!(option_position(&venue), Some(d("1")));
+            assert_eq!(venue.account.orders_open().count(), 1);
+        }
+    }
+}
+
+/// The better priced of two resting sales fills first, though it arrived second and held the
+/// strike. What it held passes to the one still resting, which now opens the short.
+#[test]
+fn a_resting_sale_filled_past_another_leaves_it_holding_the_strike() {
+    let mut venue = long_a_put("10100", |_| {});
+    rest(&mut venue, Side::Sell, "8", "first");
+    rest(&mut venue, Side::Sell, "6", "second");
+    assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO));
+
+    feed(&mut venue, "100", "7", time(3));
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, usd()), (d("10600"), d("600")));
+
+    feed(&mut venue, "100", "9", time(4));
+    assert_eq!(option_position(&venue), Some(d("-1")));
+    assert_eq!(totals(&venue, usd()), (d("11400"), d("1400")));
+}
+
+/// Cancelled or expired, a sale that was to close the long leaves the one behind it to, which gives
+/// the strike back.
+#[test]
+fn a_sale_left_to_close_the_long_gives_back_the_strike() {
+    for expires in [false, true] {
+        let mut venue = long_a_put("10100", |_| {});
+        let mut first = limit(option_name(), Side::Sell, "8", "1", "first");
+        first.state.time_in_force = TimeInForce::GoodTillDate { expiry: time(5) };
+        assert!(venue.open_order(first).response.state.is_accepted());
+        rest(&mut venue, Side::Sell, "6", "second");
+        assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO));
+
+        let events = match expires {
+            true => venue.advance_time(time(5)),
+            false => cancel(&mut venue, "first"),
+        };
+
+        assert_eq!(
+            frees(&events).last(),
+            Some(&d("10000")),
+            "expires: {expires}"
+        );
+        assert_eq!(venue.account.orders_open().count(), 1);
+        assert_eq!(totals(&venue, usd()), (d("10000"), d("10000")));
+    }
+}
+
+/// A covered call sale holds shares, not cash, and is refused for want of them.
+#[test]
+fn a_call_sale_trading_past_one_that_rests_leaves_it_holding_the_shares() {
+    for (shares, accepted) in [("100", true), ("99", false)] {
+        let mut venue = driven_venue(
+            OptionKind::Call,
+            OptionSettlement::Physical,
+            funds("1000", shares),
+        );
+        feed(&mut venue, "100", "1", time(2));
+        buy(&mut venue, "1");
+        rest(&mut venue, Side::Sell, "8", "rests");
+        feed(&mut venue, "100", "7", time(3));
+
+        let outcome = place(&mut venue, Side::Sell, "6", "trades");
+
+        assert_eq!(outcome.response.state.is_accepted(), accepted, "{shares}");
+        if accepted {
+            assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+            assert_eq!(totals(&venue, usd()), (d("1600"), d("1600")));
+        } else {
+            assert_eq!(totals(&venue, spy()), (d("99"), d("99")));
+            assert_eq!(option_position(&venue), Some(d("1")));
+        }
+    }
+}
+
+/// A buy resting to buy a short back pays its own premium once a later buy has bought it back, and
+/// the strike that buy releases helps pay for it.
+#[test]
+fn a_buy_trading_past_one_that_rests_leaves_it_holding_its_premium() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |_| {});
+    feed(&mut venue, "100", "7", time(2));
+    sell(&mut venue, "1");
+    assert_eq!(totals(&venue, usd()), (d("10700"), d("700")));
+    rest(&mut venue, Side::Buy, "5", "rests");
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("10700"), d("700")),
+        "the strike pays"
+    );
+
+    let outcome = place(&mut venue, Side::Buy, "8", "trades");
+
+    assert!(outcome.response.state.is_accepted());
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, usd()), (d("10000"), d("9500")));
+}
+
+/// The strike a buy releases pays its own premium first, 6000, and must leave the 5000 the buy
+/// resting behind it then needs.
+#[test]
+fn a_buy_that_would_leave_one_resting_uncovered_is_refused() {
+    for (cash, accepted) in [("5000", true), ("4999.99", false)] {
+        let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+            funds(cash, "0")(config);
+            config.short_put_collateral = ShortPutCollateral::StrikeLessPremium;
+        });
+        feed(&mut venue, "40", "60", time(2));
+        sell(&mut venue, "1");
+        rest(&mut venue, Side::Buy, "50", "rests");
+        let before = totals(&venue, usd());
+
+        let outcome = place(&mut venue, Side::Buy, "60", "trades");
+
+        assert_eq!(outcome.response.state.is_accepted(), accepted, "{cash}");
+        if accepted {
+            assert_eq!(option_position(&venue), None);
+            assert_eq!(totals(&venue, usd()), (d("5000"), Decimal::ZERO));
+        } else {
+            assert_eq!(option_position(&venue), Some(d("-1")));
+            assert_eq!(totals(&venue, usd()), before);
+        }
+    }
+}
+
+/// A buy that turns a short into a long leaves the buy it passed needing its premium, and a resting
+/// sale needing one strike where it held two. The strike is given back first, so it pays.
+#[test]
+fn what_a_hold_gives_back_pays_for_one_that_grows() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("30500", "0")(config);
+    });
+    feed(&mut venue, "100", "7", time(2));
+    sell(&mut venue, "1");
+    for (side, price, quantity, cid) in [
+        (Side::Sell, "9", "2", "sale"),
+        (Side::Buy, "5", "1", "passed"),
+        (Side::Buy, "6", "2", "fills"),
+    ] {
+        let placed = venue.open_order(limit(option_name(), side, price, quantity, cid));
+        assert!(placed.response.state.is_accepted(), "{cid}");
+    }
+    assert_eq!(totals(&venue, usd()), (d("31200"), Decimal::ZERO));
+    // All that the short's strike gives back once it is bought, so the fill leaves nothing free.
+    let _ = venue.account.charge(&usd(), d("-10000"), time(2));
+
+    let events = venue.apply_market(
+        &option_name(),
+        MarketObservation::new(traded("5.5")),
+        time(3),
+    );
+
+    assert!(cancelled(&events).is_empty());
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(venue.account.orders_open().count(), 2);
+    assert_eq!(totals(&venue, usd()), (d("20000"), d("9500")));
+}
+
+/// A buy that opens a long leaves a sale resting to open a short closing that long instead.
+#[test]
+fn a_buy_frees_what_a_resting_sale_held_for_the_short_it_no_longer_opens() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10100", "0")(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    rest(&mut venue, Side::Sell, "8", "rests");
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("100")));
+
+    buy(&mut venue, "1");
+
+    assert_eq!(totals(&venue, usd()), (d("10000"), d("10000")));
+}
+
+/// A resting fill was accepted long before, so where a charge has left the account unable to cover
+/// the order it passed, that order is cancelled at once, and one behind it is costed again.
+#[test]
+fn a_resting_sale_the_account_can_no_longer_cover_is_cancelled_when_passed() {
+    let mut venue = long_a_put("20100", |_| {});
+    for (price, cid) in [("8", "first"), ("6", "second"), ("9", "third")] {
+        rest(&mut venue, Side::Sell, price, cid);
+    }
+    assert_eq!(totals(&venue, usd()), (d("20000"), Decimal::ZERO));
+    let _ = venue.account.charge(&usd(), d("-1000"), time(2));
+
+    let events = venue.apply_market(&option_name(), MarketObservation::new(traded("7")), time(3));
+
+    assert_eq!(
+        cancelled(&events),
+        [("first", Some(&EndReason::InsufficientFunds))]
+    );
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(
+        venue.account.orders_open().count(),
+        1,
+        "the third still rests"
+    );
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("19600"), d("9600")),
+        "and holds its strike"
+    );
+}
+
+/// A sale cancelled for want of cover leaves the one behind it to close the long, so that one gives
+/// its strike back.
+#[test]
+fn a_sale_behind_one_the_account_can_no_longer_cover_closes_the_long_instead() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("20200", "0")(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "2");
+    for (price, quantity, cid) in [
+        ("8", "2", "first"),
+        ("6", "1", "second"),
+        ("9", "1", "third"),
+    ] {
+        let placed = venue.open_order(limit(option_name(), Side::Sell, price, quantity, cid));
+        assert!(placed.response.state.is_accepted(), "{cid}");
+    }
+    assert_eq!(totals(&venue, usd()), (d("20000"), Decimal::ZERO));
+    let _ = venue.account.charge(&usd(), d("-1000"), time(2));
+
+    let events = venue.apply_market(&option_name(), MarketObservation::new(traded("7")), time(3));
+
+    assert_eq!(
+        cancelled(&events),
+        [("first", Some(&EndReason::InsufficientFunds))]
+    );
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(venue.account.orders_open().count(), 1);
+    assert_eq!(totals(&venue, usd()), (d("19600"), d("19600")));
+}
+
+/// What a hold gives back is returned even to an account a charge has left below zero.
+#[test]
+fn a_hold_shrinks_with_free_below_zero() {
+    let mut venue = long_a_put("20100", |_| {});
+    let mut second = limit(option_name(), Side::Sell, "6", "2", "second");
+    rest(&mut venue, Side::Sell, "8", "first");
+    second.state.time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    assert!(venue.open_order(second).response.state.is_accepted());
+    assert_eq!(totals(&venue, usd()), (d("20000"), Decimal::ZERO));
+    let _ = venue.account.charge(&usd(), d("-15000"), time(2));
+
+    let events = cancel(&mut venue, "first");
+
+    assert!(cancelled(&events).is_empty());
+    assert_eq!(
+        frees(&events),
+        [d("-15000"), d("-5000")],
+        "the cancel, then the hold restated once"
+    );
+    assert_eq!(venue.account.orders_open().count(), 1);
+    assert_eq!(totals(&venue, usd()), (d("5000"), d("-5000")));
+}
+
+/// A held call sale that was to open a short holds its shares. If a buy released before it has it
+/// close a long instead, it gives them back, and the client is told so, though the sale neither
+/// pays nor receives shares.
+#[test]
+fn a_held_call_sale_that_comes_to_close_a_long_reports_the_shares_it_gives_back() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Buy, "2", "1", "opens");
+    hold(&mut venue, Side::Sell, "1", "1", "closes");
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+
+    let events = venue.apply_market(
+        &option_name(),
+        MarketObservation::new(traded("1")),
+        time(14),
+    );
+
+    assert_eq!(trades(&events).len(), 2);
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+    assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
+}
+
+/// So does a resting one, where the same bar first fills a resting buy.
+#[test]
+fn a_resting_call_sale_filled_after_a_buy_in_one_bar_reports_the_shares_it_gives_back() {
+    let mut venue = driven_venue(
+        OptionKind::Call,
+        OptionSettlement::Physical,
+        funds("1000", "100"),
+    );
+    feed(&mut venue, "100", "2", time(2));
+    rest(&mut venue, Side::Buy, "1", "opens");
+    rest(&mut venue, Side::Sell, "3", "closes");
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+
+    let bar = MarketBar::new(d("2"), d("4"), d("0.5"), d("2"));
+    let events = venue.apply_market(
+        &option_name(),
+        MarketObservation::new(traded("2")).with_bar(Some(bar)),
+        time(3),
+    );
+
+    assert_eq!(trades(&events).len(), 2);
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+    assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
+}
+
+/// A venue holding market orders for the next bar, long `contracts` of the option bought at 1.
+fn long_awaiting_bars(
+    kind: OptionKind,
+    (usd_balance, spy_balance): (&str, &str),
+    contracts: &str,
+) -> SimulatedVenue {
+    let mut venue = driven_venue(kind, OptionSettlement::Physical, |config| {
+        funds(usd_balance, spy_balance)(config);
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let _ = venue.apply_market(&option_name(), bar_at("1"), time(2));
+    let bought = venue.open_order(limit(option_name(), Side::Buy, "1", contracts, "long"));
+    assert_eq!(trades(&bought.events).len(), 1);
+    venue
+}
+
+/// Places a market sale of the option, which waits for the next bar.
+fn hold_market_sale(venue: &mut SimulatedVenue, quantity: &str) {
+    let mut request = limit(option_name(), Side::Sell, "1", quantity, "held");
+    request.state.kind = OrderKind::Market;
+    request.state.price = None;
+    request.state.time_in_force = TimeInForce::ImmediateOrCancel;
+    let held = venue.open_order(request);
+    assert!(
+        held.response.state.is_accepted(),
+        "{:?}",
+        held.response.state
+    );
+    assert!(venue.account.orders().holds(&option_name()));
+}
+
+/// A bar that opens and closes at `price`.
+pub(super) fn bar_at(price: &str) -> MarketObservation {
+    let bar = MarketBar::new(d(price), d(price), d(price), d(price));
+    MarketObservation::new(traded(price)).with_bar(Some(bar))
+}
+
+/// An immediate sale held for a bar in which nothing trades is ended, which leaves the sale behind
+/// it to close the long.
+#[test]
+fn a_sale_behind_a_held_one_a_bar_ends_gives_back_the_strike() {
+    let mut venue = long_awaiting_bars(OptionKind::Put, ("10100", "0"), "1");
+    hold_market_sale(&mut venue, "1");
+    rest(&mut venue, Side::Sell, "8", "rests");
+    assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO));
+
+    let events = venue.apply_market(&option_name(), bar_at("7").with_fresh(false), time(3));
+
+    assert!(trades(&events).is_empty());
+    assert_eq!(venue.account.orders_open().count(), 1);
+    assert_eq!(totals(&venue, usd()), (d("10000"), d("10000")));
+}
+
+/// A held call sale is not costed again while it waits. One that only closed a long holds no shares,
+/// so if they are gone once it would take the long from a sale resting before it, it is the held
+/// one that is cancelled.
+#[test]
+fn a_held_call_sale_that_would_leave_one_resting_uncovered_is_cancelled_at_its_release() {
+    let mut venue = long_awaiting_bars(OptionKind::Call, ("1000", "100"), "2");
+    rest(&mut venue, Side::Sell, "8", "rests");
+    hold_market_sale(&mut venue, "1");
+    let passes = place(&mut venue, Side::Sell, "1", "passes");
+    assert_eq!(trades(&passes.events).len(), 1);
+    assert_eq!(option_position(&venue), Some(d("1")));
+    let shares = venue.open_order(limit(spy_name(), Side::Sell, "100", "100", "shares"));
+    assert_eq!(trades(&shares.events).len(), 1);
+
+    let events = venue.apply_market(&option_name(), bar_at("7"), time(3));
+
+    assert_eq!(
+        cancelled(&events),
+        [("held", Some(&EndReason::InsufficientFunds))]
+    );
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(venue.account.orders_open().count(), 1);
+}
+
+/// The shares a held call sale holds count towards what it leaves the resting one to need, along
+/// with the shares of the short it opens itself: 100 each, of the 200 it holds.
+#[test]
+fn a_held_call_sale_trades_if_the_shares_it_holds_cover_it_and_the_one_it_passes() {
+    for (charged, trades) in [("0", true), ("-0.01", false)] {
+        let mut venue = long_awaiting_bars(OptionKind::Call, ("1000", "200"), "1");
+        rest(&mut venue, Side::Sell, "8", "rests");
+        hold_market_sale(&mut venue, "2");
+        assert_eq!(totals(&venue, spy()), (d("200"), Decimal::ZERO));
+        let _ = venue.account.charge(&spy(), d(charged), time(2));
+
+        let events = venue.apply_market(&option_name(), bar_at("7"), time(3));
+
+        assert_eq!(cancelled(&events).is_empty(), trades, "{charged}");
+        assert_eq!(venue.account.orders_open().count(), 1, "{charged}");
+        assert_eq!(
+            option_position(&venue),
+            Some(if trades { d("-1") } else { d("1") }),
+            "{charged}"
         );
     }
 }
