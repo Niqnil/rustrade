@@ -571,7 +571,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Alpaca option snapshots hold their quote, trade and implied volatility** (`rustrade-data`,
   #1376). `AlpacaOptionSnapshot`'s `latest_quote`, `latest_trade` and `implied_volatility`, and
   `greeks().implied_volatility`, were always `None`: the fields were read under names Alpaca does
-  not send. A snapshot serialises as before.
+  not send. A serialised snapshot now also keeps its Greeks, under a new `greeks` key, where they
+  were dropped. One stored without the key still loads.
 - **`AlpacaOptionsClient::fetch_chain_snapshots` returns the whole option chain** (`rustrade-data`,
   #1373). It returned only the contracts that expire before the upcoming weekend, and nothing when
   there were none, because it listed the contracts with no expiration range and Alpaca then applies

@@ -89,7 +89,7 @@ pub struct AlpacaOptionTrade {
 }
 
 /// Greeks data from Alpaca API.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 struct AlpacaGreeks {
     #[serde(default)]
     delta: Option<f64>,
@@ -136,7 +136,7 @@ pub struct AlpacaOptionSnapshot {
     #[serde(default, alias = "latestTrade")]
     pub latest_trade: Option<AlpacaOptionTrade>,
     /// Option Greeks.
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     greeks: Option<AlpacaGreeks>,
     /// Implied volatility.
     #[serde(default, alias = "impliedVolatility")]
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(greeks.implied_volatility, Some(0.287));
     }
 
-    /// The names a snapshot serialises to are not Alpaca's, and a stored one still loads.
+    /// The names a snapshot serialises to are not Alpaca's, and a stored one loads whole.
     #[test]
     fn snapshot_deserialize_as_it_serialises() {
         let json = r#"{
@@ -430,12 +430,24 @@ mod tests {
                 "p": 2.84,
                 "s": 100
             },
+            "greeks": {
+                "delta": 0.6234,
+                "gamma": 0.0412,
+                "theta": -0.0285,
+                "vega": 0.3156,
+                "rho": 0.1829
+            },
             "impliedVolatility": 0.287
         }"#;
         let snapshot: AlpacaOptionSnapshot = serde_json::from_str(json).unwrap();
 
         let stored = serde_json::to_value(&snapshot).unwrap();
-        for field in ["latest_quote", "latest_trade", "implied_volatility"] {
+        for field in [
+            "latest_quote",
+            "latest_trade",
+            "greeks",
+            "implied_volatility",
+        ] {
             assert!(!stored[field].is_null(), "{field} in {stored}");
         }
         assert_eq!(
