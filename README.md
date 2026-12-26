@@ -101,9 +101,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustrade = "0.25"
-rustrade-data = { version = "0.25", features = ["hyperliquid"] }
-rustrade-execution = { version = "0.25", features = ["binance"] }
+rustrade = "0.26"
+rustrade-data = { version = "0.26", features = ["hyperliquid"] }
+rustrade-execution = { version = "0.26", features = ["binance"] }
 ```
 
 See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade/examples) for complete working code.

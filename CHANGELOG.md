@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-26
+
 ### Added
 
 - **The IBKR live tests run on CI against the paper account** (CI, #1299). A new `IBKR Paper`
