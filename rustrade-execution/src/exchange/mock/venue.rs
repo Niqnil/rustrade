@@ -25546,6 +25546,7 @@ mod tests {
     mod margin_call;
     mod margin_shortability;
     mod one_sided_book;
+    mod option_ledger;
     mod options;
     mod order_rules;
     mod post_only_crossing;
