@@ -152,6 +152,7 @@ fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
                 close,
                 volume: Some(Decimal::from(5)),
                 trade_count: Some(100),
+                spread: None,
             };
 
             MarketStreamEvent::Item(MarketEvent {

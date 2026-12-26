@@ -27,13 +27,14 @@
 //! # Architecture
 //!
 //! - Connection: TCP socket to TWS/Gateway
-//! - Orders: Subscription-based events (OrderStatus, ExecutionData, CommissionReport)
-//! - Account: Subscription-based position and balance updates
+//! - Orders: Subscription-based events (OrderStatus, ExecutionData, CommissionAndFeesReport)
+//! - Account: Balances and positions, read on request
 //!
 //! # Balances and carrying costs
 //!
-//! Balances are read from IB's account summary, one per currency in IB's ledger (`$LEDGER:ALL`),
-//! named by the currency's code. Every account the login manages is summed per currency.
+//! Balances are read from IB's values for each account the login manages, one per currency in IB's
+//! ledger, named by the currency's code, and summed per currency over the accounts. A login that
+//! manages several accounts, such as an advisor's, has not been tested.
 //! [`ExecutionClient::account_stream`] delivers no balances.
 //!
 //! - `total` is the currency's `TotalCashBalance` (else `CashBalance`): its cash, negative while
@@ -71,8 +72,8 @@
 //!
 //! # Fill fees
 //!
-//! A fill's [`Trade::fees`](crate::trade::Trade::fees) is the `commission` of the
-//! `CommissionReport` IB sends for its execution, in that report's currency, unchanged. That
+//! A fill's [`Trade::fees`](crate::trade::Trade::fees) is the `commission_and_fees` of the
+//! `CommissionAndFeesReport` IB sends for its execution, in that report's currency, unchanged. That
 //! figure includes the regulatory fees IB passes through and any tax IB charges on the commission
 //! itself, such as GST. Taxes IB bills separately from commissions, such as stamp duty or a
 //! financial transaction tax, are not known to be included, so on markets that levy them `fees`
@@ -93,9 +94,20 @@
 //! # Limitations
 //!
 //! - **Order types**: Market, Limit, Stop, StopLimit, TrailingStop, TrailingStopLimit,
-//!   and Bracket (entry + take-profit + stop-loss) supported. No Algo orders. The client
-//!   refuses any other kind, a trailing stop with an activation price, and a `BasisPoints`
-//!   trailing offset unsent with [`OrderError::UnsupportedOrderType`]
+//!   and Bracket (entry + take-profit + stop-loss) supported. The client refuses any other kind,
+//!   a trailing stop with an activation price, and a `BasisPoints` trailing offset unsent with
+//!   [`OrderError::UnsupportedOrderType`]
+//! - **IB algos**: an order can be worked by IB's Adaptive algo, set with
+//!   [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options) and
+//!   [`IbkrOrderOptions`](crate::order::venue_options::IbkrOrderOptions). The client keeps the
+//!   algo with its record of the order and sends it again with every amend, since IB refuses a
+//!   modify that leaves it out (error 440); an order adopted from IB's listing keeps the algo IB
+//!   lists, one this client does not model included. The client refuses an algo on a combo
+//!   unsent, and leaves the order's type and time in force to IB, which has worked Adaptive
+//!   stop-limit and good-till-cancelled orders beyond the limit and market day orders it
+//!   documents; IB refuses one on an order routed to a named exchange and on products it does not
+//!   cover, and holds one sent outside regular trading hours until the session opens. Brackets
+//!   take no algo
 //! - **TimeInForce**: No `post_only` (IB has no maker-only orders), and `AtClose` only on a
 //!   market or limit order (sent as market- or limit-on-close); a bracket takes none of
 //!   `AtClose`, `ImmediateOrCancel` or `FillOrKill` (its exits share the time in force). The client
@@ -113,10 +125,17 @@
 //!
 //! `ibapi` reconnects its socket to TWS/Gateway by itself, with the same client ID.
 //! In-flight requests fail with `ConnectionReset` at the drop, and new sends are refused
-//! until the reconnect completes. Order sends classify that as a transient
-//! [`OrderError::Connectivity`], and the account reads as a transient
+//! with `Reconnecting` until the reconnect completes. An open refused that way was not sent,
+//! so it fails with [`OrderError::NotPlaced`]; an open cut off by the drop may have reached
+//! TWS, so it fails with a transient [`OrderError::Connectivity`], whose outcome is unknown, as
+//! does a cancel or amend either way. The account reads fail with a transient
 //! [`ConnectivityError`] (see [Account read errors](#account-read-errors)). If the reconnect
-//! fails, `ibapi` shuts the client down.
+//! fails, `ibapi` shuts the client down. A send failing then, or after the client was shut down
+//! (`ConnectionFailed`, `Shutdown`), may still have reached TWS, since a closed socket fails a
+//! pending write with `Shutdown`: it fails with [`OrderError::Connectivity`] carrying
+//! [`ConnectivityError::Closed`], whose outcome is unknown and which is not transient. So does
+//! an amend whose answer is cut off so. A send refused unwritten after the shutdown reports the
+//! same, because ibapi answers both with the same error.
 //!
 //! [`ExecutionClient::account_stream`] stays open across a successful reconnect. It
 //! detects the gap and, once delivery is restored, recovers the fills TWS sent while
@@ -170,11 +189,11 @@
 //! A read that fails returns nothing of what it read: part of a listing is not mistaken for all
 //! of it.
 //!
-//! `account_snapshot` sends its request for the login's accounts only while the client is
-//! connected, so it fails at once while the connection is down. When the connection drops between
-//! that check and the request, `ibapi` holds the request while it reconnects, for at most the
-//! 30 seconds it gives that request: the snapshot then fails with [`ConnectivityError::Timeout`]
-//! if the reconnect has not ended by then.
+//! `account_snapshot` and `fetch_balances` send their request for the login's accounts only while
+//! the client is connected, so they fail at once while the connection is down. When the connection
+//! drops between that check and the request, `ibapi` holds the request while it reconnects, for at
+//! most the 30 seconds it gives that request: the read then fails with
+//! [`ConnectivityError::Timeout`] if the reconnect has not ended by then.
 //!
 //! # Caller Responsibilities
 //!
@@ -212,6 +231,9 @@ mod connect;
 pub mod contract;
 mod ended_orders;
 pub mod execution;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod fake_gateway_tests;
 pub mod order;
 mod order_reads;
 mod recovery;
@@ -228,7 +250,7 @@ use crate::{
     },
     error::{
         ApiError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
-        UnindexedClientError,
+        UnindexedClientError, UnindexedOrderError,
     },
     order::{
         Order, OrderEvent, OrderKey, OrderKind, TimeInForce, UnindexedOrderSnapshot,
@@ -262,13 +284,11 @@ use execution::{
 };
 use futures::stream::BoxStream;
 use ibapi::{
-    accounts::{
-        AccountSummaryResult,
-        types::{AccountGroup, AccountId},
-    },
+    accounts::{AccountId, AccountMultiValue, AccountUpdateMulti, LedgerOnly},
     client::blocking::Client,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use order::IbAlgoFields;
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
     OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
@@ -283,6 +303,7 @@ use rustrade_instrument::{
     ibkr::{ContractRegistry, ContractRegistryError},
     instrument::{kind::InstrumentKindDiscriminant, name::InstrumentNameExchange},
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use serde::{Deserialize, Serialize};
 pub use shortability::DEFAULT_SHORTABILITY_TIMEOUT;
 use smol_str::format_smolstr;
@@ -312,7 +333,7 @@ pub struct IbkrConfig {
     pub client_id: i32,
     /// Account ID (e.g., "DU123456" for paper).
     ///
-    /// Currently unused — balance/position queries use "All" group.
+    /// Currently unused: balances and positions are read for every account the login manages.
     /// Reserved for future multi-account routing (advisor accounts).
     pub account: String,
     /// Contracts to resolve and register on connect. [`IbkrClient::connect_sync`] fails if any
@@ -361,6 +382,10 @@ pub struct IbkrConfig {
         with = "crate::client::duration_millis"
     )]
     pub shortability_timeout: std::time::Duration,
+    /// How the connection to TWS/Gateway is made ([`with_network`](Self::with_network)). Not
+    /// serialised: a deserialised config sets no network option.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 /// `#[serde(default = "…")]` takes a function, not a constant.
@@ -386,6 +411,7 @@ impl IbkrConfig {
             contracts: Vec::new(),
             other_clients_fills: false,
             shortability_timeout: DEFAULT_SHORTABILITY_TIMEOUT,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -411,6 +437,42 @@ impl IbkrConfig {
             shortability_timeout,
             ..self
         }
+    }
+
+    /// This config with the network options of the connection to TWS/Gateway set.
+    ///
+    /// - **Local address**: the connection is made from it, for a Gateway that accepts API clients
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. It applies to every connection the client makes, a reconnect after a drop
+    ///   included. The host's addresses are tried one after another, not raced.
+    /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
+    ///   limit; it is divided between the host's addresses of the local address's family. It does
+    ///   not bound the IB API handshake that follows, or resolving the host. Set a connect
+    ///   timeout: without one, each connect, a reconnect's too, waits as long as the operating
+    ///   system allows, and a reconnect stuck connecting holds up `ibapi`'s
+    ///   [`disconnect`](ibapi::client::blocking::Client::disconnect).
+    ///
+    /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
+    /// `ibapi` opens the connection itself, as it always has.
+    ///
+    /// The options are not serialised: a deserialised config sets none, so call this after
+    /// deserialising.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
+    /// apply: [`Tls`](rustrade_integration::protocol::network::NetworkOption::Tls).
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&connect::NETWORK_OPTIONS, "IBKR TWS/Gateway connection")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of the connection to TWS/Gateway ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 }
 
@@ -497,10 +559,6 @@ fn security_types_of(kind: InstrumentKindDiscriminant) -> &'static [&'static str
     }
 }
 
-/// Account group for "All" accounts (used by reqAccountSummary).
-static ACCOUNT_GROUP_ALL: std::sync::LazyLock<AccountGroup> =
-    std::sync::LazyLock::new(|| AccountGroup("All".to_string()));
-
 /// How long `account_snapshot` waits for IB's next report of an account's positions before
 /// giving up on that account's listing.
 ///
@@ -560,10 +618,13 @@ const PLACEMENT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_
 ///
 /// *"Shares for this order are not immediately available for short sale. The order will be
 /// held while we attempt to locate the shares."* IBKR keeps the order working and transmits it
-/// once shares are found, or ends it when its time in force runs out. ibapi 5.0.0 classifies 404
-/// as `NoticeCategory::Error` (it is outside every range), so it arrives as `Err(Error::Notice)`
-/// and ends the placement subscription, like the second form of 399 above. Reporting it as a
-/// rejection would tell the caller a live order is dead while it can still fill.
+/// once shares are found, or ends it when its time in force runs out. Since ibapi 6.2, 404 is a
+/// `NoticeCategory::Warning`, which ibapi drops from the placement subscription: the order's
+/// `Submitted` status that follows it decides the placement. ibapi 5.x classified it as an
+/// error, which ended the subscription as `Err(Error::Notice)`, like the second form of 399
+/// above. The code stays in this list so that a 404 still arriving as an error, on a placement
+/// or an amend, reads as the hold it is: reporting it as a rejection would tell the caller a
+/// live order is dead while it can still fill.
 const INFORMATIONAL_ORDER_CODES: &[i32] = &[399, 404];
 
 /// Outcome of awaiting the initial status on an order-placement subscription.
@@ -613,22 +674,33 @@ enum PlacementOutcome {
 /// Whether `e` is a transport loss `ibapi` recovers from by reconnecting by itself, so that the
 /// same request may succeed once it has: a [`ConnectivityError`].
 ///
-/// Narrower than [`is_transport_loss`]: `ibapi` returns `ConnectionFailed` only once it has given
-/// up reconnecting, and `Shutdown` once the client is shut down, so retrying cannot help.
+/// `Reconnecting` is a request refused while `ibapi` reconnects, and `TwsLinkLost` an open-orders
+/// listing refused while TWS's own link to IB is down; neither was written, and both clear without
+/// the caller doing anything. Narrower than [`is_transport_loss`]: `ibapi` returns
+/// `ConnectionFailed` only once it has given up reconnecting, and `Shutdown` once the client is
+/// shut down, so retrying cannot help.
 fn is_transient_transport_loss(e: &ibapi::Error) -> bool {
-    matches!(e, ibapi::Error::ConnectionReset | ibapi::Error::Io(_))
+    matches!(
+        e,
+        ibapi::Error::ConnectionReset
+            | ibapi::Error::Reconnecting
+            | ibapi::Error::TwsLinkLost
+            | ibapi::Error::Io(_)
+    )
 }
 
 /// Whether `e` means the TWS transport was lost, as opposed to TWS or ibapi
 /// answering the request.
 ///
-/// Since ibapi 4.2 the sync transport fails in-flight requests with one of these
-/// the moment the socket drops, and refuses new sends until the reconnect has
-/// completed. None of them says what TWS did with an order already written.
+/// `ibapi` fails in-flight requests with `ConnectionReset` the moment the socket drops, and
+/// refuses new sends with `Reconnecting` until the reconnect has completed (`TwsLinkLost` while
+/// TWS's own link to IB is down). None of them says what TWS did with an order already written.
 fn is_transport_loss(e: &ibapi::Error) -> bool {
     matches!(
         e,
         ibapi::Error::ConnectionReset
+            | ibapi::Error::Reconnecting
+            | ibapi::Error::TwsLinkLost
             | ibapi::Error::ConnectionFailed
             | ibapi::Error::Shutdown
             | ibapi::Error::Io(_)
@@ -644,6 +716,8 @@ fn is_transport_loss(e: &ibapi::Error) -> bool {
 ///   its own, such as the one for the login's accounts.
 /// - [`UnindexedClientError::Internal`] for any other error, among them a client that has given
 ///   up reconnecting (`ConnectionFailed`) or has shut down (`Shutdown`): retrying cannot help.
+///   Not [`ConnectivityError::Closed`], which a send reports for these: it says the request's
+///   outcome is unknown, which means nothing for a read.
 fn read_error(what: &str, e: ibapi::Error) -> UnindexedClientError {
     match e {
         e if is_transient_transport_loss(&e) => {
@@ -817,6 +891,10 @@ fn read_listing_items<T>(
             Some(Ok(SubscriptionItem::Notice(notice))) => {
                 debug!(%notice, what, "Notice during an IBKR listing read");
             }
+            // The listing lost items, so it is incomplete.
+            Some(Ok(SubscriptionItem::Gap(gap))) => {
+                return Err(ListingError::Ibapi(ibapi::Error::Gap(gap)));
+            }
             Some(Err(e)) => return Err(ListingError::Ibapi(e)),
             None if recovery::returned_early(waited.elapsed(), stall_timeout) => {
                 if !connected() {
@@ -839,7 +917,7 @@ fn resolve_contract_blocking(
     contract: &ibapi::contracts::Contract,
 ) -> Result<ibapi::contracts::Contract, ResolveContractError> {
     let subscription = client
-        .contract_details_stream(contract)
+        .contract_details(contract)
         .subscribe()
         .map_err(contract_details_error)?;
     let mut matches = Vec::new();
@@ -936,11 +1014,11 @@ impl ListingLock {
     fn completed_orders(
         &self,
         client: &Client,
-        mut on_item: impl FnMut(ibapi::orders::Orders),
+        mut on_item: impl FnMut(ibapi::orders::CompletedOrder),
     ) -> Result<(), UnindexedClientError> {
         let _serial = self.0.lock();
         let subscription = client
-            .completed_orders(false)
+            .completed_orders(ibapi::orders::ApiOnly::No)
             .map_err(|e| read_error("completed_orders", e))?;
         read_listing(
             "completed_orders",
@@ -955,44 +1033,138 @@ impl ListingLock {
     }
 }
 
-/// Read one account-summary listing into balances.
+/// The accounts the login manages, as IB lists them now.
 ///
-/// Errors and stalls are surfaced rather than a partial balance set returned (see
-/// [`read_listing`]). The subscription stays live after the listing, so its end is the `End` item,
-/// and a subscription that stops before it fails the read.
-fn read_account_summary(
+/// `ibapi` holds this request while the client is down, until the reconnect ends or the request's
+/// 30 s deadline passes. So none is sent then, and this fails at once.
+///
+/// # Errors
+/// As [`read_error`], and [`UnindexedClientError::Internal`] if IB lists no account.
+fn login_accounts(client: &Client) -> Result<Vec<AccountId>, UnindexedClientError> {
+    const WHAT: &str = "managed accounts";
+    if !client.is_connected() {
+        // `ibapi` refuses a request that has an ID at once, saying whether it is reconnecting or
+        // has given up. If it takes this one, the client is connected again.
+        let accepted = client
+            .account_updates_multi(LedgerOnly::Yes)
+            .subscribe()
+            .map_err(|e| read_error(WHAT, e))?;
+        drop(accepted);
+    }
+    let accounts = client.managed_accounts().map_err(|e| read_error(WHAT, e))?;
+    if accounts.is_empty() {
+        // `ibapi` also answers with no accounts when the session ends mid-request.
+        return Err(UnindexedClientError::Internal(
+            "no managed accounts: IB listed none, or the session ended".to_string(),
+        ));
+    }
+    Ok(accounts.into_iter().map(AccountId).collect())
+}
+
+/// Read the balances of `accounts`, each stamped with the time the first request was sent.
+///
+/// `request` asks IB for one listing of an account's values, given a name for it in errors, and
+/// returns what reads its next item.
+///
+/// # Errors
+/// As [`read_account_values`] and [`require_cash_row`]: never the balances of only some accounts.
+fn read_balances<Next>(
+    accounts: &[AccountId],
+    stall_timeout: std::time::Duration,
+    connected: impl Fn() -> bool,
+    request: impl Fn(&str, &AccountId, LedgerOnly) -> Result<Next, UnindexedClientError>,
+) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError>
+where
+    Next: FnMut(
+        std::time::Duration,
+    ) -> Option<
+        Result<ibapi::subscriptions::SubscriptionItem<AccountUpdateMulti>, ibapi::Error>,
+    >,
+{
+    // The values describe the accounts no earlier than this.
+    let sent = Timestamp::now();
+    let mut aggregator = BalanceAggregator::new();
+    for account in accounts {
+        // Two listings, since the one with `AvailableFunds` leaves some ledger rows ambiguous: see
+        // `BalanceAggregator`. Both are requested before either is read, so that they describe the
+        // account at nearly the same time.
+        let ledger_name = format!("ledger of {account}");
+        let values_name = format!("account values of {account}");
+        let ledger = request(&ledger_name, account, LedgerOnly::Yes)?;
+        let values = request(&values_name, account, LedgerOnly::No)?;
+
+        read_account_values(&ledger_name, stall_timeout, &connected, ledger, |row| {
+            aggregator.process_ledger(row);
+        })?;
+        require_cash_row(&aggregator, account)?;
+        read_account_values(&values_name, stall_timeout, &connected, values, |row| {
+            aggregator.process_account(row);
+        })?;
+        if !aggregator.has_available_funds(&account.0) {
+            warn!(
+                %account,
+                "IB listed no AvailableFunds for the account; its free balances are not capped"
+            );
+        }
+    }
+    Ok(aggregator.to_balances(sent))
+}
+
+/// Hand each row of one account-values listing to `on_row`, up to IB's end of the listing.
+///
+/// Errors and stalls are surfaced rather than a partial listing accepted (see [`read_listing`]).
+/// The subscription stays live after the listing, so its end is the `End` item, and a subscription
+/// that stops before it fails the read.
+fn read_account_values(
+    what: &str,
     stall_timeout: std::time::Duration,
     connected: impl Fn() -> bool,
     next: impl FnMut(
         std::time::Duration,
     ) -> Option<
-        Result<ibapi::subscriptions::SubscriptionItem<AccountSummaryResult>, ibapi::Error>,
+        Result<ibapi::subscriptions::SubscriptionItem<AccountUpdateMulti>, ibapi::Error>,
     >,
-) -> Result<BalanceAggregator, UnindexedClientError> {
-    let mut aggregator = BalanceAggregator::new();
+    mut on_row: impl FnMut(&AccountMultiValue),
+) -> Result<(), UnindexedClientError> {
     let mut ended = false;
     read_listing(
-        "account_summary",
+        what,
         stall_timeout,
         connected,
         next,
-        |summary| match summary {
-            AccountSummaryResult::Summary(s) => {
-                aggregator.process(&s);
+        |update| match update {
+            AccountUpdateMulti::AccountMultiValue(row) => {
+                on_row(&row);
                 ControlFlow::Continue(())
             }
-            AccountSummaryResult::End => {
+            AccountUpdateMulti::End => {
                 ended = true;
                 ControlFlow::Break(())
             }
         },
     )?;
     if !ended {
-        return Err(UnindexedClientError::Internal(
-            "account_summary: the subscription ended before the end of the listing".to_string(),
-        ));
+        return Err(UnindexedClientError::Internal(format!(
+            "{what}: the subscription ended before the end of the listing"
+        )));
     }
-    Ok(aggregator)
+    Ok(())
+}
+
+/// Fail unless `account`'s ledger gave a cash balance.
+///
+/// IB's ledger always has one, if only in its `BASE` row, so without one the account's balances
+/// were not read. Leaving them out would say that the account holds nothing.
+fn require_cash_row(
+    aggregator: &BalanceAggregator,
+    account: &AccountId,
+) -> Result<(), UnindexedClientError> {
+    if aggregator.has_cash_row(&account.0) {
+        return Ok(());
+    }
+    Err(UnindexedClientError::Internal(format!(
+        "ledger of {account}: IB listed no cash balance for any currency"
+    )))
 }
 
 /// Fail with [`ApiError::InstrumentInvalid`] on the first of `instruments` that IB's reports
@@ -1036,7 +1208,9 @@ fn read_account_positions(
     use ibapi::accounts::{Position, PositionUpdateMulti};
 
     let subscription = client
-        .positions_multi(Some(&account), None)
+        .positions_multi()
+        .account(account.clone())
+        .subscribe()
         .map_err(|e| read_error(&format!("positions of {account}"), e))?;
 
     for update in subscription.timeout_iter_data(POSITION_STALL_TIMEOUT) {
@@ -1053,7 +1227,7 @@ fn read_account_positions(
             },
             // The subscription stays live after the listing, streaming changes; this read wants
             // the listing alone. Dropping the subscription cancels it.
-            PositionUpdateMulti::PositionEnd => return Ok(true),
+            PositionUpdateMulti::End => return Ok(true),
         };
         let Some(instrument) = contracts.get_name_by_con_id(position.contract.contract_id) else {
             continue;
@@ -1161,7 +1335,7 @@ enum NoticeLog {
 }
 
 impl NoticeLog {
-    fn of(notice: &ibapi::Notice) -> Self {
+    fn of(notice: &ibapi::notices::Notice) -> Self {
         use order_reads::Answer202;
         // A 202 names its order by its request id; any other notice has nothing for an order.
         let Some(ib_id) = notice.request_id else {
@@ -1176,7 +1350,7 @@ impl NoticeLog {
 }
 
 /// Log a notice IB sent on the order-update subscription that the reader does not use.
-fn log_order_notice(notice: &ibapi::Notice) {
+fn log_order_notice(notice: &ibapi::notices::Notice) {
     match NoticeLog::of(notice) {
         NoticeLog::LateReason(reason) => warn!(
             ib_order_id = ?notice.request_id,
@@ -1272,6 +1446,13 @@ impl OrderUpdateReader {
                     log_order_notice(&notice);
                     continue;
                 }
+                // `ibapi` reports its socket reconnect as a gap here too. Updates TWS sent while
+                // the socket was down are lost; the recovery watcher, which reads the same gap on
+                // the notice stream, recovers their fills.
+                Read::Item(Ok(SubscriptionItem::Gap(gap))) => {
+                    info!(%gap, "IBKR order update stream gap; fill recovery takes it");
+                    continue;
+                }
                 Read::Item(Err(ibapi::Error::Shutdown)) => {
                     warn!("IBKR client shut down; terminating the account stream");
                     sink.terminate(StreamTerminationReason::Error(
@@ -1307,11 +1488,12 @@ impl OrderUpdateReader {
                     let ib_id = status.order_id;
                     let terms_restated = self.restated.remove(&ib_id);
                     // Single-lock methods for the terminal statuses, to avoid read+write. Each ends
-                    // the order, freeing its client id. Only `Cancelled`/`Inactive` remove its entry:
-                    // a `Filled` order's is retained so late-arriving ExecutionData/CommissionReport
-                    // events still resolve it (reaped later by `OrderIdMap::clear_stale`).
-                    // An order still marked placing ended as it was placed: read as the placement
-                    // reads it, so that both report its end alike, whichever reads it first.
+                    // the order, freeing its client id. Only `Cancelled`/`Inactive` remove its
+                    // entry: a `Filled` order's is retained so late-arriving
+                    // ExecutionData/CommissionAndFeesReport events still resolve it (reaped later
+                    // by `OrderIdMap::clear_stale`). An order still marked placing ended as it was
+                    // placed: read as the placement reads it, so that both report its end alike,
+                    // whichever reads it first.
                     let later = |(client_id, ctx)| (client_id, ctx, StatusSeen::Later);
                     let lookup_result = match status.status {
                         OrderStatusKind::Cancelled | OrderStatusKind::Inactive => self
@@ -1385,7 +1567,7 @@ impl OrderUpdateReader {
                     if data.order.client_id != self.scope.api_client_id =>
                 {
                     trace!(
-                        ib_order_id = data.order_id,
+                        ib_order_id = data.order.order_id,
                         api_client_id = data.order.client_id,
                         "OpenOrder for another API client's order, dropping"
                     );
@@ -1438,7 +1620,7 @@ impl OrderUpdateReader {
                     self.exec_buffer.add_execution(exec, resolved);
                     None
                 }
-                OrderUpdate::CommissionReport(report) => {
+                OrderUpdate::CommissionAndFeesReport(report) => {
                     if let Some(trade) = self.exec_buffer.complete_with_commission(&report)
                         && !sink.send_execution(trade)
                     {
@@ -1492,7 +1674,7 @@ impl OrderUpdateReader {
     /// after them states none. A time in force this client does not map reads back
     /// as `Unreported` and is restated so (see [`OrderContext::with_terms_of`]).
     fn restate(&mut self, data: &ibapi::orders::OrderData) {
-        let ib_id = data.order_id;
+        let ib_id = data.order.order_id;
         // A status after an earlier `OpenOrder` of this order, if IB sent none, reports nothing it
         // did not restate.
         self.restated.remove(&ib_id);
@@ -1543,12 +1725,14 @@ impl OrderUpdateReader {
             // Ended, and its entry reaped, since it was looked up.
             return;
         };
-        if !before.same_terms(&stated) {
+        // The algo is compared here, not in `same_terms`, which also decides whether a listed
+        // order's terms await an amend.
+        if !before.same_terms(&stated) || before.algo != stated.algo {
             debug!(
                 ib_order_id = ib_id,
                 %cid,
-                from = ?(before.price, before.quantity, before.kind, before.time_in_force),
-                to = ?(stated.price, stated.quantity, stated.kind, stated.time_in_force),
+                from = ?(before.price, before.quantity, before.kind, before.time_in_force, &before.algo),
+                to = ?(stated.price, stated.quantity, stated.kind, stated.time_in_force, &stated.algo),
                 "IBKR restated an order's terms"
             );
         }
@@ -1568,39 +1752,51 @@ fn panic_message(panic_info: &(dyn std::any::Any + Send)) -> String {
 /// Classify the error from a send (`place_order` / `cancel_order`) that failed
 /// before TWS acknowledged anything, carrying `message` as the reason.
 ///
-/// A dropped or reconnecting transport (`ConnectionReset`, `Io`) is a transient
-/// [`OrderError::Connectivity`], which may be retried once the connection is back.
-/// ibapi raises `ConnectionReset` before writing anything, so that request did not
-/// reach TWS; `Io` comes from the write itself, which may have sent part of it. An
-/// open refused with `ConnectionReset` is reported by [`open_send_error`] instead.
-/// `Shutdown` and `ConnectionFailed` mean ibapi has given up reconnecting, so they
-/// are non-transient, like any other refusal ([`ApiError::OrderRejected`]).
-///
-/// # Known limitation
-///
-/// ibapi refuses a send with `ConnectionReset` whenever the session is not
-/// connected, including after it has shut down for good, so a send refused on a
-/// dead client still reads as transient here. The client's streams ending is
-/// the signal that it will not come back.
+/// By whether ibapi wrote the request ([`ibapi::Error::is_unsent`]):
+/// - **Refused unwritten while ibapi restores the connection** (`Reconnecting`, `TwsLinkLost`):
+///   a transient [`OrderError::Connectivity`], which may be retried once the connection is back.
+///   An open refused so is reported by [`open_send_error`] instead, as not placed.
+/// - **Refused unwritten for any other reason** (`Validation`, `InvalidArgument`,
+///   `OrderIdInRequestRange`, ...): a refusal, [`ApiError::OrderRejected`]. The same request fails
+///   the same way.
+/// - **Possibly written**, so its outcome is unknown, an [`OrderError::Connectivity`]:
+///   - `Shutdown` or `ConnectionFailed`: [`ConnectivityError::Closed`], not transient. ibapi
+///     has shut down or given up reconnecting, so the same client cannot retry it; a closed socket
+///     fails a pending write with `Shutdown`.
+///   - `Timeout`: [`ConnectivityError::Timeout`].
+///   - Anything else, such as a `ConnectionReset` or `Io` that cut the write off:
+///     [`ConnectivityError::Socket`].
 fn send_error<AssetKey, InstrumentKey>(
     e: &ibapi::Error,
     message: String,
 ) -> OrderError<AssetKey, InstrumentKey> {
-    if is_transient_transport_loss(e) {
-        OrderError::Connectivity(ConnectivityError::Socket(message))
-    } else {
-        OrderError::Rejected(ApiError::OrderRejected(message))
-    }
+    let connectivity = match e {
+        // ibapi 6.2 refuses only the open-order reads with `TwsLinkLost`; it is matched here so
+        // that a send refused with it would read as one refused while reconnecting, which is what
+        // it would mean.
+        ibapi::Error::Reconnecting | ibapi::Error::TwsLinkLost => {
+            ConnectivityError::Socket(message)
+        }
+        e if e.is_unsent() => return OrderError::Rejected(ApiError::OrderRejected(message)),
+        ibapi::Error::Shutdown | ibapi::Error::ConnectionFailed => {
+            ConnectivityError::Closed(message)
+        }
+        ibapi::Error::Timeout => ConnectivityError::Timeout,
+        _ => ConnectivityError::Socket(message),
+    };
+    OrderError::Connectivity(connectivity)
 }
 
 /// Classify the error from a `place_order` that failed before TWS acknowledged
-/// anything, as [`send_error`] does, except that a `ConnectionReset` says the order
-/// was not placed: ibapi refuses the send with it before writing anything.
+/// anything, as [`send_error`] does, except that a send ibapi refused unwritten while it restores
+/// the connection (`Reconnecting`, `TwsLinkLost`) says the order was not placed:
+/// [`NotPlacedReason::NotSent`], transient. A `ConnectionReset` or `Shutdown` stays an
+/// [`OrderError::Connectivity`], whose outcome is unknown: the write may have reached TWS.
 fn open_send_error<AssetKey, InstrumentKey>(
     e: &ibapi::Error,
     message: String,
 ) -> OrderError<AssetKey, InstrumentKey> {
-    if matches!(e, ibapi::Error::ConnectionReset) {
+    if matches!(e, ibapi::Error::Reconnecting | ibapi::Error::TwsLinkLost) {
         OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(message)))
     } else {
         send_error(e, message)
@@ -1667,7 +1863,7 @@ fn place_and_await(
             Ok(Placed::Unresolved)
         }
         // Subscription exhausted/timed out without a terminal status.
-        // Do NOT remove the mapping — ExecutionData/CommissionReport may
+        // Do NOT remove the mapping — ExecutionData/CommissionAndFeesReport may
         // still arrive via account_stream; clear_stale_order_ids() handles
         // stale mappings.
         PlacementOutcome::NoStatus => Ok(Placed::Unresolved),
@@ -1728,17 +1924,16 @@ where
         if let PlaceOrder::OrderStatus(status) = event {
             use ibapi::orders::OrderStatusKind;
             match status.status {
+                // `Filled` counts as accepted: a marketable order can fill before any working
+                // status is delivered on the placement subscription — ibapi sends
+                // `OrderStatus(Filled)` directly in that case. The order is live, not rejected; its
+                // authoritative terminal/fill state arrives via the account stream. Report it
+                // accepted so the order-id mapping is retained and the stream's
+                // executions/commissions are captured (treating it as a rejection would remove the
+                // mapping and drop those events).
                 OrderStatusKind::Submitted
                 | OrderStatusKind::PreSubmitted
                 | OrderStatusKind::PendingSubmit
-                // A marketable order can fill before any working status is
-                // delivered on the placement subscription — ibapi sends
-                // `OrderStatus(Filled)` directly in that case. The order is
-                // live, not rejected; its authoritative terminal/fill state
-                // arrives via the account stream. Report it accepted so the
-                // order-id mapping is retained and the stream's
-                // executions/commissions are captured (treating it as a
-                // rejection would remove the mapping and drop those events).
                 | OrderStatusKind::Filled => {
                     return PlacementOutcome::Accepted {
                         filled: status.filled,
@@ -1794,7 +1989,7 @@ where
                 }
             }
         }
-        // Non-status events (OpenOrder, ExecutionData, CommissionReport): keep
+        // Non-status events (OpenOrder, ExecutionData, CommissionAndFeesReport): keep
         // waiting for the OrderStatus.
     }
 
@@ -1912,7 +2107,7 @@ impl IbkrClient {
         let url = format!("{}:{}", config.host, config.port);
         info!(url = %url, client_id = config.client_id, "Connecting to IB");
 
-        let client = Client::connect(&url, config.client_id).map_err(connect::connect_error)?;
+        let client = connect::open(&config).map_err(connect::connect_error)?;
 
         let next_id = client.next_order_id();
         let session_zone = execution::session_zone(&client);
@@ -2098,7 +2293,7 @@ impl IbkrClient {
     /// # Why This Is Needed
     ///
     /// IB does not guarantee event ordering between `OrderStatus("Filled")` and
-    /// `ExecutionData`/`CommissionReport`. For fast-filling orders (especially
+    /// `ExecutionData`/`CommissionAndFeesReport`. For fast-filling orders (especially
     /// market orders), execution data may arrive AFTER the filled status — or
     /// the filled status may not arrive at all. So a `Filled` status frees the
     /// order's client order id but keeps its IB order ID's entry, and an order
@@ -2145,6 +2340,48 @@ impl IbkrClient {
         self.client.disconnect();
     }
 
+    /// [`login_accounts`], off the async runtime.
+    async fn login_accounts(&self) -> Result<Vec<AccountId>, UnindexedClientError> {
+        let client = self.client.clone();
+        tokio::task::spawn_blocking(move || login_accounts(&client))
+            .await
+            .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+    }
+
+    /// The balances of `accounts` in `assets`, or in every currency when that is empty:
+    /// [`read_balances`], off the async runtime.
+    ///
+    /// Account updates rather than the account summary: IB allows a connection two summary
+    /// requests, and does not act on the cancel `ibapi` sends for one, so a third read on a
+    /// connection would fail (error 322). It does act on the cancel of these, which `ibapi` sends
+    /// when the subscription drops.
+    async fn balances_of(
+        &self,
+        accounts: Vec<AccountId>,
+        assets: &[AssetNameExchange],
+    ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
+        let client = self.client.clone();
+        let mut balances = tokio::task::spawn_blocking(move || {
+            read_balances(
+                &accounts,
+                LISTING_STALL_TIMEOUT,
+                || client.is_connected(),
+                |what, account, ledger_only| {
+                    let subscription = client
+                        .account_updates_multi(ledger_only)
+                        .account(account.clone())
+                        .subscribe()
+                        .map_err(|e| read_error(what, e))?;
+                    Ok(move |timeout| subscription.next_timeout(timeout))
+                },
+            )
+        })
+        .await
+        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+        balances.retain(|balance| is_requested(assets, &balance.asset));
+        Ok(balances)
+    }
+
     /// Place a bracket order (entry + take-profit + stop-loss) with OCA linking.
     ///
     /// A bracket order consists of three linked orders:
@@ -2163,6 +2400,10 @@ impl IbkrClient {
     /// If any leg is rejected by IB (e.g., insufficient margin, invalid price),
     /// or cannot be sent, this method cancels every leg already sent and
     /// returns the legs as `Inactive`, except for legs of unknown fate (below).
+    /// A leg whose send failed is cancelled too, unless `ibapi` refused it before
+    /// writing anything: a send the connection's drop cut off may have reached
+    /// TWS. A bracket whose parent `ibapi` refused unwritten while it reconnects
+    /// fails with [`OrderError::NotPlaced`], as a single open does.
     ///
     /// The same all-legs cancellation applies if any leg fails to report a
     /// status within the placement timeout, or the transport drops while
@@ -2183,18 +2424,17 @@ impl IbkrClient {
     ///
     /// # Legs of Unknown Fate
     ///
-    /// Cancelling does not settle a leg whose fate is unknown: a leg that
-    /// reported no status, or whose rollback cancel could not be sent (ibapi
-    /// refuses sends while its transport is down), may still be live or held
-    /// at TWS. Such a leg comes back `Open` with zero fill and keeps its
-    /// order-id mapping, as a no-status single order does, so the account
-    /// stream can report how it ends. The other legs come back `Inactive` with
-    /// the error. A leg IB rejected is settled even if its cancel was refused.
-    /// So a failed bracket can return a mix of `Open` and `Inactive` legs, and
-    /// every leg can be `Open` when none reported a status: an all-`Open`
-    /// result is then indistinguishable from success, and the failure shows
-    /// only in the log and on the account stream. Treat an `Open` leg as
-    /// working until the account stream or
+    /// Cancelling does not settle a leg whose fate is unknown: a leg that reported no status, or
+    /// whose rollback cancel could not be sent (ibapi refuses sends while its transport is down),
+    /// may still be live or held at TWS. That includes a leg whose own send the drop cut off: its
+    /// cancel is usually refused too, as the transport is still down, so it comes back `Open`
+    /// though TWS may never have received it. Such a leg comes back `Open` with zero fill and keeps
+    /// its order-id mapping, as a no-status single order does, so the account stream can report how
+    /// it ends. The other legs come back `Inactive` with the error. A leg IB rejected is settled
+    /// even if its cancel was refused. So a failed bracket can return a mix of `Open` and
+    /// `Inactive` legs, and every leg can be `Open` when none reported a status: an all-`Open`
+    /// result is then indistinguishable from success, and the failure shows only in the log and on
+    /// the account stream. Treat an `Open` leg as working until the account stream or
     /// [`ExecutionClient::fetch_open_orders`] says otherwise.
     ///
     /// # Cancellation Safety
@@ -2351,6 +2591,7 @@ impl IbkrClient {
             quantity: request.quantity,
             kind: OrderKind::Limit,
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
         let tp_ctx = OrderContext {
             instrument: instrument.clone(),
@@ -2359,6 +2600,7 @@ impl IbkrClient {
             quantity: request.quantity,
             kind: OrderKind::Limit,
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
         let sl_ctx = OrderContext {
             instrument: instrument.clone(),
@@ -2369,6 +2611,7 @@ impl IbkrClient {
                 trigger_price: request.stop_loss_price,
             },
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
 
         // All three or none, before anything is sent: a leg under an id a live order holds would
@@ -2401,7 +2644,7 @@ impl IbkrClient {
                 let failed: Vec<(i32, ibapi::Error)> = ids
                     .iter()
                     .filter_map(|&id| {
-                        let e = client.cancel_order(id, "").err()?;
+                        let e = client.cancel_order(id).err()?;
                         error!(order_id = id, error = %e, "bracket rollback cancel failed; leg may be live");
                         Some((id, e))
                     })
@@ -2417,12 +2660,12 @@ impl IbkrClient {
                 (failed.into_iter().map(|(id, _)| id).collect(), suffix)
             };
 
-            // A later leg's send failed after the legs in `sent` were written:
-            // roll them back. A leg whose cancel was refused may be held at TWS,
-            // so it is unresolved. The failing leg itself is treated as never
-            // having reached TWS, as in `send_error`.
-            let leg_send_failure = |e: &ibapi::Error, message: String, sent: &[i32]| {
-                let (cancel_failed, rollback) = rollback(sent);
+            // A leg's send failed after the legs in `sent` were written: roll them back,
+            // with the failing leg too unless ibapi refused it before writing it (see
+            // `legs_to_roll_back`). A leg whose cancel was refused may be held at TWS, so
+            // it is unresolved.
+            let leg_send_failure = |e: &ibapi::Error, message: String, sent: &[i32], failing: i32| {
+                let (cancel_failed, rollback) = rollback(&legs_to_roll_back(e, sent, failing));
                 BracketFailure {
                     error: leg_send_error(e, message, &rollback),
                     unresolved: cancel_failed,
@@ -2433,10 +2676,9 @@ impl IbkrClient {
             let parent_sub = match client.place_order(parent_ib_id, &contract, &ib_orders[0]) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Err(BracketFailure {
-                        error: send_error(&e, format!("parent order failed: {e}")),
-                        unresolved: Vec::new(),
-                    });
+                    return Err(parent_send_failure(&e, |e, message| {
+                        leg_send_failure(e, message, &[], parent_ib_id)
+                    }));
                 }
             };
 
@@ -2448,6 +2690,7 @@ impl IbkrClient {
                         &e,
                         format!("take_profit order failed: {e}"),
                         &[parent_ib_id],
+                        tp_ib_id,
                     ));
                 }
             };
@@ -2460,6 +2703,7 @@ impl IbkrClient {
                         &e,
                         format!("stop_loss order failed: {e}"),
                         &[parent_ib_id, tp_ib_id],
+                        sl_ib_id,
                     ));
                 }
             };
@@ -2647,6 +2891,27 @@ struct BracketFailure {
     unresolved: Vec<i32>,
 }
 
+/// The failure of a bracket whose parent's send failed with `e`, before any other leg was sent.
+///
+/// If `ibapi` refused the parent before writing it ([`ibapi::Error::is_unsent`]), nothing reached
+/// TWS: the bracket was not placed, as a single open refused so is not ([`open_send_error`]).
+/// Otherwise the parent may have reached TWS, so `rolled_back` cancels it and classifies the
+/// failure, given `e` and the message.
+fn parent_send_failure(
+    e: &ibapi::Error,
+    rolled_back: impl FnOnce(&ibapi::Error, String) -> BracketFailure,
+) -> BracketFailure {
+    let message = format!("parent order failed: {e}");
+    if e.is_unsent() {
+        BracketFailure {
+            error: open_send_error(e, message),
+            unresolved: Vec::new(),
+        }
+    } else {
+        rolled_back(e, message)
+    }
+}
+
 /// The legs of a bracket that failed after all three were sent whose fate at
 /// TWS is unknown: those without a placement status (`None`), and those that
 /// were accepted but whose rollback cancel could not be sent.
@@ -2669,9 +2934,22 @@ fn unresolved_legs<T, E>(
         .collect()
 }
 
-/// Classify a later bracket leg's send failure, after the legs sent before it
-/// were rolled back. `rollback` is the suffix naming the cancels that could
-/// not be sent, empty when every cancel went out.
+/// The bracket legs to cancel after the send of leg `failing` failed with `e`: the legs in `sent`,
+/// written before it, and `failing` itself unless ibapi refused it before writing anything
+/// ([`ibapi::Error::is_unsent`]). Any other failure, such as a `ConnectionReset` that cut the
+/// write off, may have reached TWS; a stop-loss leg sent with `transmit` may even have
+/// released the whole bracket.
+fn legs_to_roll_back(e: &ibapi::Error, sent: &[i32], failing: i32) -> Vec<i32> {
+    let mut legs = sent.to_vec();
+    if !e.is_unsent() {
+        legs.push(failing);
+    }
+    legs
+}
+
+/// Classify a bracket leg's send failure, after the legs sent before it, and the failing leg unless
+/// `ibapi` refused it unwritten, were rolled back. `rollback` is the suffix naming the cancels that
+/// could not be sent, empty when every cancel went out.
 ///
 /// Retrying is only safe when every rollback cancel went out, so only then does
 /// the failure keep [`send_error`]'s classification. Otherwise a leg may still
@@ -3044,7 +3322,8 @@ impl ExecutionClient for IbkrClient {
     /// nothing for 5 seconds before it, that account's read gives up and the next
     /// one starts, so a login with N accounts can wait up to N × 5 seconds. The
     /// positions received are returned rather than blocking indefinitely, without
-    /// the flat reports that need every account's listing to be complete.
+    /// the flat reports that need every account's listing to be complete. The balances are read at
+    /// the same time, as [`fetch_balances`](ExecutionClient::fetch_balances) reads them.
     ///
     /// Each read uses IB's positions-multi request for that account, whose replies
     /// carry a request ID, so concurrent calls on clones of this client never read
@@ -3055,43 +3334,19 @@ impl ExecutionClient for IbkrClient {
         instruments: &[InstrumentNameExchange],
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
         check_instruments(&self.contracts, instruments)?;
-        // H-2 fix: Run balances and positions concurrently (independent IB requests)
-        let client = self.client.clone();
-        let contracts = self.contracts.clone();
         let instruments_filter = instruments_filter(instruments);
 
-        let balances_future = self.fetch_balances(assets);
+        let client = self.client.clone();
+        let contracts = self.contracts.clone();
         let positions_filter = instruments_filter.clone();
-        let positions_future = tokio::task::spawn_blocking(move || {
+        let read_positions = move |accounts: Vec<AccountId>| {
             let instruments_filter = positions_filter;
-            // While the client is down, `ibapi` would hold a request for the login's accounts
-            // until the reconnect ends or the request's 30 s deadline passes. So none is sent, and
-            // the snapshot fails at once rather than after a wait. The balances read, refused at
-            // once when it runs after the drop, is checked first and then says why: transient
-            // while `ibapi` reconnects, `Internal` once it has given up. Had it finished just
-            // before the drop, this error is the snapshot's.
-            if !client.is_connected() {
-                return Err(ConnectivityError::Socket(
-                    "managed accounts: not connected to TWS/Gateway".to_string(),
-                )
-                .into());
-            }
-            let accounts = client
-                .managed_accounts()
-                .map_err(|e| read_error("managed accounts", e))?;
-            if accounts.is_empty() {
-                // `ibapi` also answers with no accounts when the session ends mid-request.
-                return Err(UnindexedClientError::Internal(
-                    "no managed accounts: IB listed none, or the session ended".to_string(),
-                ));
-            }
-
             let mut positions = PositionAggregator::default();
             let mut listed_all = true;
             for account in accounts {
                 listed_all &= read_account_positions(
                     &client,
-                    AccountId(account),
+                    account,
                     &contracts,
                     instruments_filter.as_ref(),
                     &mut positions,
@@ -3106,7 +3361,20 @@ impl ExecutionClient for IbkrClient {
             // listed no position for is flat.
             let requested: Vec<_> = instruments_filter.iter().flatten().cloned().collect();
             Ok::<_, UnindexedClientError>((positions, requested))
-        });
+        };
+
+        // One listing of the login's accounts serves both reads, which then run at the same time.
+        let accounts_future = async {
+            let accounts = self.login_accounts().await?;
+            let (balances, positions) = tokio::join!(
+                self.balances_of(accounts.clone(), assets),
+                tokio::task::spawn_blocking(move || read_positions(accounts)),
+            );
+            let balances = balances?;
+            let (positions, requested) = positions
+                .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+            Ok::<_, UnindexedClientError>((balances, positions, requested))
+        };
 
         let client = self.client.clone();
         let contracts = self.contracts.clone();
@@ -3129,11 +3397,8 @@ impl ExecutionClient for IbkrClient {
         // ibapi routes responses by request_id via thread-safe channels (RwLock<HashMap>),
         // so concurrent requests on the same client are safe. The open-order listing is a shared
         // request, serialized by `ListingLock`.
-        let (balances_result, positions_result, orders_result) =
-            tokio::join!(balances_future, positions_future, orders_future);
-        let balances = balances_result?;
-        let (positions, requested) = positions_result
-            .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+        let (accounts_result, orders_result) = tokio::join!(accounts_future, orders_future);
+        let (balances, positions, requested) = accounts_result?;
         let listed = match orders_result
             .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
         {
@@ -3362,7 +3627,7 @@ impl ExecutionClient for IbkrClient {
         let (notices, order_sub) = tokio::task::spawn_blocking(move || {
             // Notices first, so a reconnect that lands while the order stream is being set up is
             // not missed.
-            let notices = client.notice_stream()?;
+            let notices = client.notice_stream();
             client.order_update_stream().map(|sub| (notices, sub))
         })
         .await
@@ -3489,8 +3754,7 @@ impl ExecutionClient for IbkrClient {
 
         let client = self.client.clone();
 
-        let result =
-            tokio::task::spawn_blocking(move || client.cancel_order(ib_order_id, "")).await;
+        let result = tokio::task::spawn_blocking(move || client.cancel_order(ib_order_id)).await;
 
         match result {
             Ok(Ok(_sub)) => {
@@ -3528,6 +3792,14 @@ impl ExecutionClient for IbkrClient {
     }
 
     /// Submit an order to IB.
+    ///
+    /// # Venue options
+    /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options) may carry
+    /// [`IbkrOrderOptions`](crate::order::venue_options::IbkrOrderOptions), such as an
+    /// [IB algo](crate::order::venue_options::IbAlgo) to work the order; an algo on a combo is
+    /// refused unsent with [`OrderError::UnsupportedVenueOptions`]. IB answers an algo it refuses for the order with an error that rejects it, such as
+    /// 442 for an order routed to a named exchange. An algo order sent outside regular trading
+    /// hours is held until the session opens: this client never lets an order work outside them.
     ///
     /// # Client order ids
     ///
@@ -3591,7 +3863,15 @@ impl ExecutionClient for IbkrClient {
                 state: OrderState::inactive(OrderError::UnsupportedMarginEffect(effect)),
             };
         }
-
+        let refused = |error: UnindexedOrderError| Order {
+            key: key.clone(),
+            side: request.state.side,
+            price: request.state.price,
+            quantity: request.state.quantity,
+            kind: request.state.kind,
+            time_in_force: request.state.time_in_force,
+            state: OrderState::inactive(error),
+        };
         let contract = match self.contracts.get_contract(request.key.instrument) {
             Some(c) => c,
             None => {
@@ -3610,6 +3890,11 @@ impl ExecutionClient for IbkrClient {
             }
         };
 
+        let algo = match order::algo_for(request.state.venue_options.as_ref(), &contract) {
+            Ok(algo) => algo,
+            Err(error) => return refused(error),
+        };
+
         let ib_order = match order::build_named_ib_order(
             &request.key.cid,
             request.state.side,
@@ -3617,6 +3902,7 @@ impl ExecutionClient for IbkrClient {
             &request.state.kind,
             request.state.price,
             &request.state.time_in_force,
+            &algo,
         ) {
             Ok(o) => o,
             Err(error) => {
@@ -3642,6 +3928,7 @@ impl ExecutionClient for IbkrClient {
             quantity: request.state.quantity,
             kind: request.state.kind,
             time_in_force: request.state.time_in_force,
+            algo,
         };
         // Before anything is sent: TWS does not check the uniqueness of the order reference that
         // carries the client order id, so this is the only place a second live order under it can
@@ -3917,6 +4204,7 @@ impl ExecutionClient for IbkrClient {
             &amended.kind,
             amended.price,
             &time_in_force,
+            &held.algo,
         ) {
             Ok(order) => order,
             Err(error) => return refused(key, error),
@@ -3973,44 +4261,31 @@ impl ExecutionClient for IbkrClient {
     ///
     /// # Limitations
     ///
-    /// IB's account summary carries no time, so each balance's `time_exchange` is this host's
-    /// time when the request was sent, as the [`ExecutionClient::fetch_balances`] contract
-    /// describes.
+    /// IB's account values carry no time, so each balance's `time_exchange` is this host's time
+    /// when the first request for them was sent, as the [`ExecutionClient::fetch_balances`]
+    /// contract describes. IB updates an account's values when they change, and otherwise about
+    /// every 3 minutes. It does not document how old the values that answer a request can be, so
+    /// one read just after a fill may not include it.
+    ///
+    /// `free` is capped by a value from a second request, made at nearly the same time as the
+    /// first. A change between the two can leave the cap off by that change until the next read.
+    ///
+    /// The accounts are read one after another, so the read takes longer the more accounts the
+    /// login manages. A listing that IB stops sending for 10 seconds fails the whole read.
     ///
     /// # Errors
     ///
     /// As each [account read](crate::client::ibkr#account-read-errors). Also
-    /// [`UnindexedClientError::Internal`] if IB's account summary ends, with the connection up,
-    /// before the end of its listing.
+    /// [`UnindexedClientError::Internal`] if IB lists no accounts for the login, if a listing of an
+    /// account's values stops, with the connection up, before its end, or if IB lists no cash
+    /// balance for one of the accounts: the balances of the others are not returned without it. A
+    /// new client is not known to help with the last: check what the account's ledger shows in TWS.
     async fn fetch_balances(
         &self,
         assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
-        let client = self.client.clone();
-        let assets = assets.to_vec();
-
-        tokio::task::spawn_blocking(move || {
-            // The balances' time: the summary describes the account no earlier than this.
-            let sent = Timestamp::now();
-            // IB's reqAccountSummary expects a group name ("All" for all linked accounts),
-            // not an account ID. Using account ID causes error 321 "Unified group name is invalid".
-            let sub = client
-                .account_summary(&ACCOUNT_GROUP_ALL, account::BALANCE_SUMMARY_TAGS)
-                .map_err(|e| read_error("account_summary", e))?;
-
-            let mut balances = read_account_summary(
-                LISTING_STALL_TIMEOUT,
-                || client.is_connected(),
-                |timeout| sub.next_timeout(timeout),
-            )?
-            .to_balances(sent);
-
-            balances.retain(|balance| is_requested(&assets, &balance.asset));
-
-            Ok(balances)
-        })
-        .await
-        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+        let accounts = self.login_accounts().await?;
+        self.balances_of(accounts, assets).await
     }
 
     /// Fetch the open orders this API client placed.
@@ -4217,7 +4492,7 @@ fn trades_from_executions(
                     ),
                 }
             }
-            Executions::CommissionReport(report) => {
+            Executions::CommissionAndFeesReport(report) => {
                 if let Some(trade) = awaiting_commission.complete_with_commission(&report) {
                     trades.push(trade);
                 }
@@ -4288,8 +4563,8 @@ fn open_orders_from_listing(
     let mut statuses = fnv::FnvHashMap::default();
     for item in listing {
         match item {
-            Orders::OrderData(data) if data.order.client_id == api_client_id => {
-                listed.insert(data.order_id, data);
+            Orders::OpenOrder(data) if data.order.client_id == api_client_id => {
+                listed.insert(data.order.order_id, data);
             }
             Orders::OrderStatus(status) if status.client_id == api_client_id => {
                 statuses.insert(status.order_id, status);
@@ -4302,7 +4577,7 @@ fn open_orders_from_listing(
         .filter_map(|data| {
             open_order_from_listing(
                 &data,
-                statuses.get(&data.order_id),
+                statuses.get(&data.order.order_id),
                 contracts,
                 order_ids,
                 session_zone,
@@ -4371,7 +4646,7 @@ fn open_order_from_listing(
     session_zone: Option<&TimeZone>,
     now: Timestamp,
 ) -> Option<ListedOpenOrder> {
-    let ib_id = data.order_id;
+    let ib_id = data.order.order_id;
     let instrument = contracts.get_name_by_con_id(data.contract.contract_id)?;
 
     // IB can still list an order that has just ended.
@@ -4445,6 +4720,7 @@ fn open_order_from_listing(
                 quantity: parse_decimal_or_warn(data.order.total_quantity, "total_quantity"),
                 kind: shape.kind,
                 time_in_force: shape.time_in_force,
+                algo: IbAlgoFields::of_ib_order(&data.order),
             };
             match order_ref {
                 Some(cid) if adopt_listed_order(order_ids, &cid, ib_id, &ctx) => (cid, ctx, true),
@@ -4550,9 +4826,9 @@ fn listed_cids(
     listing
         .into_iter()
         .filter_map(|item| match item {
-            ibapi::orders::Orders::OrderData(data) if data.order.client_id == api_client_id => {
+            ibapi::orders::Orders::OpenOrder(data) if data.order.client_id == api_client_id => {
                 if data.order.order_ref.is_empty() {
-                    order_ids.get_client_id(data.order_id)
+                    order_ids.get_client_id(data.order.order_id)
                 } else {
                     Some(ClientOrderId::new(data.order.order_ref.as_str()))
                 }
@@ -5349,6 +5625,7 @@ mod order_status_tests {
             quantity: Decimal::from(10),
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         }
     }
 
@@ -5392,13 +5669,15 @@ mod order_status_tests {
         ));
     }
 
-    /// ibapi 4.2 fails an in-flight placement with a transport error the moment
+    /// ibapi fails an in-flight placement with a transport error the moment
     /// the socket drops. TWS may already hold the order, so it must stay
     /// trackable (`NoStatus` keeps the order-id mapping), not read as rejected.
     #[test]
     fn transport_loss_while_awaiting_placement_is_no_status() {
         for e in [
             ibapi::Error::ConnectionReset,
+            ibapi::Error::Reconnecting,
+            ibapi::Error::TwsLinkLost,
             ibapi::Error::ConnectionFailed,
             ibapi::Error::Shutdown,
             ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
@@ -5425,12 +5704,12 @@ mod order_status_tests {
     }
 
     fn order_notice(code: i32, message: &str) -> Result<PlaceOrder, ibapi::Error> {
-        Err(ibapi::Error::Notice(ibapi::Notice {
+        Err(ibapi::Error::Notice(ibapi::notices::Notice {
             request_id: Some(42),
             code,
             message: message.to_string(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }))
     }
 
@@ -5438,18 +5717,23 @@ mod order_status_tests {
     /// for a short sale). Either way the order is live, so placement must not report it rejected.
     #[test]
     fn held_order_notices_are_held_pending_not_rejected() {
-        // The notices below are built by hand, so pin the ibapi routing they stand for: a 404 is
-        // a plain error, which ends the placement subscription as `Err(Error::Notice)`. Should a
-        // later ibapi make it informational, it would be dropped before reaching this code, and
-        // `INFORMATIONAL_ORDER_CODES`' account of it would need revisiting.
-        let held_for_locate = ibapi::Notice {
+        // The notices below are built by hand, so pin the ibapi routing they stand for. Since
+        // ibapi 6.2 a 404 is a warning, dropped before it reaches this code, so the placement
+        // reads the order's status instead; the 404 case below guards a 404 that still arrives
+        // as an error. Should a later ibapi make it an error again, it would end the placement
+        // subscription as `Err(Error::Notice)`, and `INFORMATIONAL_ORDER_CODES`' account of it
+        // would need revisiting.
+        let held_for_locate = ibapi::notices::Notice {
             request_id: Some(42),
             code: 404,
             message: String::new(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         };
-        assert_eq!(held_for_locate.category(), ibapi::NoticeCategory::Error);
+        assert_eq!(
+            held_for_locate.category(),
+            ibapi::notices::NoticeCategory::Warning
+        );
 
         for (code, message) in [
             (
@@ -5488,69 +5772,118 @@ mod order_status_tests {
 
     #[test]
     fn non_transport_error_while_awaiting_placement_is_rejected() {
-        let events = vec![Err(ibapi::Error::Simple("boom".into()))];
+        let events = vec![Err(ibapi::Error::InvalidArgument("boom".into()))];
         assert!(matches!(
             await_order_placement(events),
             PlacementOutcome::Rejected(reason) if reason.contains("boom")
         ));
     }
 
-    /// A send refused because the transport is down or reconnecting never
-    /// reached TWS: it is a transient connectivity error, not a venue rejection.
+    /// How a failed send is classified, by whether ibapi wrote it and whether the same client can
+    /// retry it.
     #[test]
-    fn send_error_separates_transport_loss_from_refusal() {
-        let refused: OrderError<AssetNameExchange, InstrumentNameExchange> =
-            send_error(&ibapi::Error::ConnectionReset, "down".into());
-        assert!(
-            matches!(&refused, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "down")
-        );
-        assert!(refused.is_transient());
+    fn send_error_classifies_by_whether_the_request_was_written() {
+        type Error = OrderError<AssetNameExchange, InstrumentNameExchange>;
+        let io = || ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
 
-        let io: OrderError<AssetNameExchange, InstrumentNameExchange> = send_error(
-            &ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            "io".into(),
-        );
-        assert!(io.is_transient());
-        assert!(
-            io.is_outcome_unknown(),
-            "a failed write may have sent part of it"
-        );
+        // Refused unwritten while ibapi restores the connection: transient.
+        for e in [ibapi::Error::Reconnecting, ibapi::Error::TwsLinkLost] {
+            let label = e.to_string();
+            let error: Error = send_error(&e, "down".into());
+            assert!(
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "down"),
+                "{label}: {error:?}"
+            );
+            assert!(error.is_transient(), "{label}");
+        }
 
-        // ibapi has given up reconnecting: retrying cannot succeed.
+        // Refused unwritten for any other reason: a refusal, which a retry repeats.
         for e in [
-            ibapi::Error::Shutdown,
-            ibapi::Error::ConnectionFailed,
-            ibapi::Error::Simple("no".into()),
+            ibapi::Error::InvalidArgument("no".into()),
+            ibapi::Error::AlreadySubscribed,
         ] {
             let label = e.to_string();
-            let rejected: OrderError<AssetNameExchange, InstrumentNameExchange> =
-                send_error(&e, "no".into());
+            let error: Error = send_error(&e, "no".into());
             assert!(
-                matches!(&rejected, OrderError::Rejected(ApiError::OrderRejected(m)) if m == "no"),
-                "{label} must be a non-transient refusal"
+                matches!(&error, OrderError::Rejected(ApiError::OrderRejected(m)) if m == "no"),
+                "{label}: {error:?}"
             );
-            assert!(!rejected.is_transient(), "{label}");
+            assert!(!error.is_transient(), "{label}");
+        }
+
+        // Possibly written, on a connection ibapi is restoring: outcome unknown, transient.
+        for e in [ibapi::Error::ConnectionReset, io()] {
+            let label = e.to_string();
+            let error: Error = send_error(&e, "cut".into());
+            assert!(
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "cut"),
+                "{label}: {error:?}"
+            );
+            assert!(error.is_transient(), "{label}");
+            assert!(error.is_outcome_unknown(), "{label}");
+        }
+        let timeout: Error = send_error(&ibapi::Error::Timeout, "slow".into());
+        assert_eq!(
+            timeout,
+            OrderError::Connectivity(ConnectivityError::Timeout)
+        );
+
+        // Possibly written, on a connection that will not come back: outcome unknown, and the
+        // same client cannot retry it.
+        for e in [ibapi::Error::Shutdown, ibapi::Error::ConnectionFailed] {
+            let label = e.to_string();
+            let error: Error = send_error(&e, "closed".into());
+            assert!(
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Closed(m)) if m == "closed"),
+                "{label}: {error:?}"
+            );
+            assert!(!error.is_transient(), "{label}");
+            assert!(error.is_outcome_unknown(), "{label}");
+            assert!(error.is_cancel_outcome_unknown(), "{label}");
         }
     }
 
-    /// An open ibapi refused with `ConnectionReset` was never written, so the order was not
-    /// placed. Every other send error is classified as for a cancel, an `Io` one leaving the
-    /// outcome unknown.
+    /// An open ibapi refused unwritten while it restores the connection was not placed. Every
+    /// other send error is classified as for a cancel: one that may have been written, a
+    /// `Shutdown` included, leaves the outcome unknown.
     #[test]
     fn open_send_error_reports_a_refused_send_as_not_placed() {
-        let refused: OrderError<AssetNameExchange, InstrumentNameExchange> =
-            open_send_error(&ibapi::Error::ConnectionReset, "down".into());
-        assert!(matches!(
-            &refused,
-            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m))) if m == "down"
-        ));
-        assert!(!refused.is_outcome_unknown());
+        type Error = OrderError<AssetNameExchange, InstrumentNameExchange>;
+        for e in [ibapi::Error::Reconnecting, ibapi::Error::TwsLinkLost] {
+            let label = e.to_string();
+            let refused: Error = open_send_error(&e, "down".into());
+            assert!(
+                matches!(
+                    &refused,
+                    OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m))) if m == "down"
+                ),
+                "{label}: {refused:?}"
+            );
+            assert!(!refused.is_outcome_unknown(), "{label}");
+            assert!(refused.is_transient(), "{label}");
+        }
 
-        let io: OrderError<AssetNameExchange, InstrumentNameExchange> = open_send_error(
-            &ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            "io".into(),
+        let reset: Error = open_send_error(&ibapi::Error::ConnectionReset, "reset".into());
+        assert!(
+            matches!(&reset, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "reset")
         );
-        assert!(io.is_outcome_unknown());
+        assert!(
+            reset.is_outcome_unknown(),
+            "a write the drop cut off may have reached TWS"
+        );
+
+        let shutdown: Error = open_send_error(&ibapi::Error::Shutdown, "closed".into());
+        assert!(
+            matches!(&shutdown, OrderError::Connectivity(ConnectivityError::Closed(m)) if m == "closed")
+        );
+        assert!(
+            shutdown.is_outcome_unknown(),
+            "a closed socket fails a pending write with Shutdown"
+        );
+
+        let invalid: Error =
+            open_send_error(&ibapi::Error::InvalidArgument("no".into()), "no".into());
+        assert!(matches!(invalid, OrderError::Rejected(_)), "{invalid:?}");
     }
 
     /// A failed open forgets its IB order id, unless its outcome is unknown: TWS may hold the
@@ -5938,6 +6271,61 @@ mod order_status_tests {
         );
     }
 
+    /// A leg ibapi refused before writing it is not rolled back, as it never reached TWS; a leg
+    /// whose send failed any other way may have, so it is cancelled with the legs before it.
+    #[test]
+    fn a_leg_whose_send_may_have_reached_tws_is_rolled_back() {
+        assert_eq!(
+            legs_to_roll_back(&ibapi::Error::Reconnecting, &[1, 2], 3),
+            vec![1, 2]
+        );
+        assert_eq!(
+            legs_to_roll_back(&ibapi::Error::InvalidArgument("no".into()), &[], 1),
+            Vec::<i32>::new()
+        );
+        for e in [
+            ibapi::Error::ConnectionReset,
+            ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ibapi::Error::Shutdown,
+        ] {
+            let label = e.to_string();
+            assert_eq!(legs_to_roll_back(&e, &[1, 2], 3), vec![1, 2, 3], "{label}");
+            assert_eq!(legs_to_roll_back(&e, &[], 1), vec![1], "{label}");
+        }
+    }
+
+    /// A parent ibapi refused unwritten leaves the bracket not placed, with nothing rolled back;
+    /// a parent whose write may have reached TWS is rolled back.
+    #[test]
+    fn a_parent_send_failure_rolls_back_only_a_parent_that_may_have_been_written() {
+        let unsent = parent_send_failure(&ibapi::Error::Reconnecting, |_, _| {
+            panic!("a parent refused unwritten has nothing to roll back")
+        });
+        assert!(matches!(
+            &unsent.error,
+            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m)))
+                if m.starts_with("parent order failed: ")
+        ));
+        assert!(unsent.unresolved.is_empty());
+
+        let mut rolled_back = None;
+        let written = parent_send_failure(&ibapi::Error::ConnectionReset, |e, message| {
+            rolled_back = Some((e.is_unsent(), message));
+            BracketFailure {
+                error: OrderError::Rejected(ApiError::OrderRejected("rolled back".into())),
+                unresolved: vec![7],
+            }
+        });
+        let (unsent_error, message) = rolled_back.expect("a parent maybe written is rolled back");
+        assert!(!unsent_error);
+        assert!(message.starts_with("parent order failed: "), "{message}");
+        assert_eq!(written.unresolved, vec![7]);
+        assert!(matches!(
+            written.error,
+            OrderError::Rejected(ApiError::OrderRejected(m)) if m == "rolled back"
+        ));
+    }
+
     /// A later leg's send failure keeps `send_error`'s classification only when
     /// every rollback cancel went out; otherwise it is a non-transient
     /// rejection naming the cancels that failed.
@@ -6067,34 +6455,43 @@ mod order_status_tests {
     }
 
     /// With no unresolved leg the failure keeps its all-inactive shape and
-    /// releases every mapping.
+    /// releases every mapping, whether IB refused it or it was never sent; either
+    /// way its outcome is known.
     #[test]
     fn failed_bracket_without_unresolved_legs_is_all_inactive() {
-        let request = bracket_request();
-        let (tp_cid, sl_cid) = derive_child_cids(&request.parent_cid);
-        let order_ids = OrderIdMap::new();
-        order_ids
-            .register(request.parent_cid.clone(), 10, ctx())
-            .unwrap();
-        order_ids.register(tp_cid, 11, ctx()).unwrap();
-        order_ids.register(sl_cid, 12, ctx()).unwrap();
+        for error in [
+            OrderError::Rejected(ApiError::OrderRejected("boom".into())),
+            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(
+                "reconnecting".into(),
+            ))),
+        ] {
+            let request = bracket_request();
+            let (tp_cid, sl_cid) = derive_child_cids(&request.parent_cid);
+            let order_ids = OrderIdMap::new();
+            order_ids
+                .register(request.parent_cid.clone(), 10, ctx())
+                .unwrap();
+            order_ids.register(tp_cid, 11, ctx()).unwrap();
+            order_ids.register(sl_cid, 12, ctx()).unwrap();
 
-        let result = failed_bracket(
-            &request,
-            [10, 11, 12],
-            BracketFailure {
-                error: OrderError::Rejected(ApiError::OrderRejected("boom".into())),
-                unresolved: Vec::new(),
-            },
-            &order_ids,
-            Timestamp::now(),
-        );
+            let result = failed_bracket(
+                &request,
+                [10, 11, 12],
+                BracketFailure {
+                    error,
+                    unresolved: Vec::new(),
+                },
+                &order_ids,
+                Timestamp::now(),
+            );
 
-        for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
-            assert!(matches!(leg.state, OrderState::Inactive(_)));
-        }
-        for ib_id in [10, 11, 12] {
-            assert!(order_ids.get_client_id(ib_id).is_none());
+            for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
+                assert!(matches!(leg.state, OrderState::Inactive(_)));
+                assert!(!leg.state.is_outcome_unknown());
+            }
+            for ib_id in [10, 11, 12] {
+                assert!(order_ids.get_client_id(ib_id).is_none());
+            }
         }
     }
 }
@@ -6220,6 +6617,7 @@ mod order_reader_tests {
                         quantity: Decimal::ONE,
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -6292,6 +6690,7 @@ mod order_reader_tests {
                 quantity: Decimal::ONE,
                 kind: OrderKind::Limit,
                 time_in_force: tif,
+                algo: IbAlgoFields::default(),
             };
             let cid = ClientOrderId::new("cid-7");
             match placement {
@@ -6387,6 +6786,7 @@ mod order_reader_tests {
             quantity: Decimal::ONE,
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::ImmediateOrCancel,
+            algo: IbAlgoFields::default(),
         };
         let cid = ClientOrderId::new("cid-7");
         order_ids
@@ -6441,6 +6841,7 @@ mod order_reader_tests {
                     quantity: Decimal::ONE,
                     kind: OrderKind::Limit,
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    algo: IbAlgoFields::default(),
                 },
             )
             .unwrap();
@@ -6489,6 +6890,7 @@ mod order_reader_tests {
             quantity: Decimal::ONE,
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         };
         let status = |order_id, status| {
             Ok(OrderUpdate::OrderStatus(OrderStatus {
@@ -6543,7 +6945,7 @@ mod order_reader_tests {
         use crate::trade::TradeAmendmentKind;
         use ibapi::{
             contracts::Contract,
-            orders::{CommissionReport, Execution, ExecutionData},
+            orders::{CommissionAndFeesReport, Execution, ExecutionData},
         };
 
         let contracts = ContractRegistry::new();
@@ -6568,6 +6970,7 @@ mod order_reader_tests {
                     quantity: Decimal::ONE,
                     kind: OrderKind::Limit,
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    algo: IbAlgoFields::default(),
                 },
             )
             .unwrap();
@@ -6591,12 +6994,14 @@ mod order_reader_tests {
             }))
         };
         let commission = |exec_id: &str| {
-            Ok(OrderUpdate::CommissionReport(CommissionReport {
-                execution_id: exec_id.to_string(),
-                commission: 1.0,
-                currency: "USD".to_string(),
-                ..CommissionReport::default()
-            }))
+            Ok(OrderUpdate::CommissionAndFeesReport(
+                CommissionAndFeesReport {
+                    execution_id: exec_id.to_string(),
+                    commission_and_fees: 1.0,
+                    currency: "USD".to_string(),
+                    ..CommissionAndFeesReport::default()
+                },
+            ))
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -6701,7 +7106,7 @@ mod order_reader_tests {
         use ibapi::{
             contracts::Contract,
             orders::{
-                CommissionReport, Execution, ExecutionData, Executions, OrderData,
+                CommissionAndFeesReport, Execution, ExecutionData, Executions, OrderData,
                 OrderState as IbOrderState, OrderStatusKind, Orders,
             },
             subscriptions::SubscriptionItem,
@@ -6803,7 +7208,7 @@ mod order_reader_tests {
             assert_eq!(
                 failed(ibapi::Error::ConnectionReset),
                 Err(UnindexedClientError::Connectivity(
-                    ConnectivityError::Socket("test: ConnectionReset".to_string())
+                    ConnectivityError::Socket(format!("test: {}", ibapi::Error::ConnectionReset))
                 ))
             );
             for permanent in [ibapi::Error::ConnectionFailed, ibapi::Error::Shutdown] {
@@ -6837,12 +7242,12 @@ mod order_reader_tests {
         }
 
         fn ib_notice(code: i32) -> ListingError {
-            ListingError::Ibapi(ibapi::Error::Notice(ibapi::Notice {
+            ListingError::Ibapi(ibapi::Error::Notice(ibapi::notices::Notice {
                 request_id: Some(9),
                 code,
                 message: "notice".to_string(),
                 error_time: None,
-                advanced_order_reject_json: String::new(),
+                advanced_order_reject_json: None,
             }))
         }
 
@@ -6934,11 +7339,22 @@ mod order_reader_tests {
             let transient = [
                 (
                     ibapi::Error::ConnectionReset,
-                    ConnectivityError::Socket("reading: ConnectionReset".to_string()),
+                    ConnectivityError::Socket(format!(
+                        "reading: {}",
+                        ibapi::Error::ConnectionReset
+                    )),
                 ),
                 (
                     ibapi::Error::Io(std::io::Error::other("broken pipe")),
                     ConnectivityError::Socket("reading: broken pipe".to_string()),
+                ),
+                (
+                    ibapi::Error::Reconnecting,
+                    ConnectivityError::Socket(format!("reading: {}", ibapi::Error::Reconnecting)),
+                ),
+                (
+                    ibapi::Error::TwsLinkLost,
+                    ConnectivityError::Socket(format!("reading: {}", ibapi::Error::TwsLinkLost)),
                 ),
                 (ibapi::Error::Timeout, ConnectivityError::Timeout),
             ];
@@ -6951,7 +7367,7 @@ mod order_reader_tests {
             for e in [
                 ibapi::Error::ConnectionFailed,
                 ibapi::Error::Shutdown,
-                ibapi::Error::Simple("no".into()),
+                ibapi::Error::InvalidArgument("no".into()),
             ] {
                 let label = e.to_string();
                 let classified = read_error("reading", e);
@@ -6963,47 +7379,221 @@ mod order_reader_tests {
             }
         }
 
-        /// The account summary stays live after its listing, so only its `End` item ends the
-        /// read; one that stops before it is not a whole balance set.
-        #[test]
-        fn an_account_summary_read_needs_its_end_item() {
-            use ibapi::accounts::{AccountSummary, AccountSummaryResult};
+        fn account_row(account: &str, key: &str, currency: &str) -> AccountMultiValue {
+            AccountMultiValue {
+                account: account.to_string(),
+                key: key.to_string(),
+                value: "100".to_string(),
+                currency: currency.to_string(),
+                ..AccountMultiValue::default()
+            }
+        }
 
-            let summary = || {
-                Ok(SubscriptionItem::Data(AccountSummaryResult::Summary(
-                    AccountSummary {
-                        account: "DU1".to_string(),
-                        tag: "TotalCashBalance".to_string(),
-                        value: "100".to_string(),
-                        currency: "USD".to_string(),
-                    },
-                )))
+        /// An account's values stay live after their listing, so only its `End` item ends the
+        /// read; one that stops, stalls, drops or fails before it is not a whole listing.
+        #[test]
+        fn an_account_values_read_needs_its_end_item() {
+            let row = |key: &str| {
+                Ok(SubscriptionItem::Data(
+                    AccountUpdateMulti::AccountMultiValue(account_row("DU1", key, "USD")),
+                ))
             };
-            let read = |items| {
-                read_account_summary(
+            let end = || Ok(SubscriptionItem::Data(AccountUpdateMulti::End));
+            let read = |items, stalls, connected: bool| {
+                let mut keys = Vec::new();
+                read_account_values(
+                    "ledger of DU1",
+                    Duration::from_millis(40),
+                    || connected,
+                    subscription(items, stalls),
+                    |row| keys.push(row.key.clone()),
+                )
+                .map(|()| keys)
+            };
+
+            // Rows after the end are updates to the listing, not part of it.
+            assert_eq!(
+                read(vec![row("a"), row("b"), end(), row("c")], false, true),
+                Ok(vec!["a".to_string(), "b".to_string()])
+            );
+            let cut_short = read(vec![row("a")], false, true);
+            assert!(
+                matches!(&cut_short, Err(UnindexedClientError::Internal(e)) if e.contains("DU1")),
+                "{cut_short:?}"
+            );
+            assert_eq!(
+                read(vec![row("a")], true, true),
+                Err(ConnectivityError::Timeout.into())
+            );
+            let dropped = read(vec![row("a")], false, false);
+            assert!(
+                matches!(
+                    dropped,
+                    Err(UnindexedClientError::Connectivity(
+                        ConnectivityError::Socket(_)
+                    ))
+                ),
+                "{dropped:?}"
+            );
+            let refused = read(vec![row("a"), Err(ibapi::Error::Shutdown)], false, true);
+            assert!(
+                matches!(refused, Err(UnindexedClientError::Internal(_))),
+                "{refused:?}"
+            );
+        }
+
+        /// Each account needs a cash balance of its own: another account's does not stand in for
+        /// it, nor does a row without cash.
+        #[test]
+        fn every_account_needs_a_cash_row() {
+            let (one, two) = (AccountId("DU1".into()), AccountId("DU2".into()));
+            let mut aggregator = BalanceAggregator::new();
+            aggregator.process_ledger(&account_row("DU1", "TotalCashBalance", "USD"));
+            aggregator.process_ledger(&account_row("DU2", "ExchangeRate", "USD"));
+            aggregator.process_account(&account_row("DU2", "AvailableFunds", "USD"));
+
+            assert_eq!(require_cash_row(&aggregator, &one), Ok(()));
+            let missing = require_cash_row(&aggregator, &two);
+            assert!(
+                matches!(&missing, Err(UnindexedClientError::Internal(e)) if e.contains("DU2")),
+                "{missing:?}"
+            );
+
+            // The ledger's total alone is a cash balance, in no currency that is held.
+            aggregator.process_ledger(&account_row("DU2", "$LEDGER-TotalCashBalance", "BASE"));
+            assert_eq!(require_cash_row(&aggregator, &two), Ok(()));
+            assert_eq!(aggregator.to_balances(Timestamp::now()).len(), 1);
+        }
+
+        /// Each account's cash comes from its ledger-only listing and its `AvailableFunds` from the
+        /// other, and every account must be read whole.
+        #[test]
+        fn balances_come_from_two_listings_of_every_account() {
+            let row = |account: &str, key: &str, value: &str| {
+                Ok(SubscriptionItem::Data(
+                    AccountUpdateMulti::AccountMultiValue(AccountMultiValue {
+                        value: value.to_string(),
+                        ..account_row(account, key, "USD")
+                    }),
+                ))
+            };
+            let end = || Ok(SubscriptionItem::Data(AccountUpdateMulti::End));
+            let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
+            // `cash` is the key of the second account's cash row, and the flags say whether its
+            // listings end.
+            let calls = std::cell::RefCell::new(Vec::new());
+            let read = |cash: &str, ledger_ends: bool, values_end: bool| {
+                read_balances(
+                    &accounts,
                     Duration::from_millis(40),
                     || true,
-                    subscription(items, false),
+                    |_, account, ledger_only| {
+                        let id = account.0.as_str();
+                        let second = id == "DU2";
+                        let (mut items, ends) = match ledger_only {
+                            LedgerOnly::Yes => (
+                                vec![
+                                    row(id, if second { cash } else { "TotalCashBalance" }, "1000"),
+                                    row(id, "ExchangeRate", "1"),
+                                    row(id, "AccruedCash", "3"),
+                                ],
+                                ledger_ends,
+                            ),
+                            // Unprefixed, the account's own accrual reads like the ledger's.
+                            LedgerOnly::No => (
+                                vec![
+                                    row(id, "AvailableFunds", if second { "20" } else { "500" }),
+                                    row(id, "AccruedCash", "77"),
+                                    row(id, "TotalCashBalance", "1000"),
+                                    row(id, "ExchangeRate", "1"),
+                                ],
+                                values_end,
+                            ),
+                        };
+                        if ends || !second {
+                            items.push(end());
+                        }
+                        calls.borrow_mut().push((id.to_string(), "request"));
+                        let mut next = subscription(items, false);
+                        let (calls, id) = (&calls, id.to_string());
+                        Ok(move |timeout| {
+                            calls.borrow_mut().push((id.clone(), "read"));
+                            next(timeout)
+                        })
+                    },
                 )
             };
 
-            let balances = read(vec![
-                summary(),
-                Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
-            ])
-            .unwrap()
-            .to_balances(Timestamp::now());
+            let before = Timestamp::now();
+            let balances = read("TotalCashBalance", true, true).unwrap();
             assert_eq!(balances.len(), 1, "{balances:?}");
-            let cut_short = read(vec![summary()]);
+            let usd = &balances[0];
+            assert_eq!(
+                (usd.balance.total, usd.balance.free, usd.balance.accrued),
+                (dec!(2000), dec!(520), Some(dec!(6)))
+            );
+            assert!(before <= usd.time_exchange && usd.time_exchange <= Timestamp::now());
+            // Both listings of an account are requested before either is read.
+            for account in ["DU1", "DU2"] {
+                let calls = calls.borrow();
+                let of_account = calls.iter().filter(|(id, _)| id == account);
+                let first: Vec<_> = of_account.map(|(_, call)| *call).take(3).collect();
+                assert_eq!(first, ["request", "request", "read"], "{account}");
+            }
+
+            for (what, result) in [
+                ("no cash row", read("NetLiquidation", true, true)),
+                ("ledger cut short", read("TotalCashBalance", false, true)),
+                ("values cut short", read("TotalCashBalance", true, false)),
+            ] {
+                assert!(
+                    matches!(&result, Err(UnindexedClientError::Internal(e)) if e.contains("DU2")),
+                    "{what}: {result:?}"
+                );
+            }
+        }
+
+        /// Only an account that lists no `AvailableFunds` is warned about, and its balances are
+        /// read all the same.
+        #[test]
+        fn an_account_without_available_funds_is_warned_about() {
+            let (log, _guard) = crate::test_log::capture_warnings();
+            let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
+            let balances = read_balances(
+                &accounts,
+                Duration::from_millis(40),
+                || true,
+                |_, account, ledger_only| {
+                    let id = account.0.as_str();
+                    let keys: &[&str] = match ledger_only {
+                        LedgerOnly::Yes => &["TotalCashBalance", "ExchangeRate"],
+                        LedgerOnly::No if id == "DU1" => &["AvailableFunds"],
+                        LedgerOnly::No => &["NetLiquidation"],
+                    };
+                    let rows = keys.iter().map(|key| {
+                        AccountUpdateMulti::AccountMultiValue(account_row(id, key, "USD"))
+                    });
+                    let items = rows
+                        .chain([AccountUpdateMulti::End])
+                        .map(|update| Ok(SubscriptionItem::Data(update)))
+                        .collect();
+                    Ok(subscription(items, false))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(balances.len(), 1, "{balances:?}");
+            let log = log.text();
+            let warnings: Vec<_> = log.lines().collect();
+            assert_eq!(warnings.len(), 1, "{log}");
             assert!(
-                matches!(cut_short, Err(UnindexedClientError::Internal(_))),
-                "{cut_short:?}"
+                warnings[0].contains("no AvailableFunds") && warnings[0].contains("DU2"),
+                "{log}"
             );
         }
 
         fn listed(api_client_id: i32, order_id: i32, order: ibapi::orders::Order) -> Orders {
-            Orders::OrderData(OrderData {
-                order_id,
+            Orders::OpenOrder(OrderData {
                 contract: Contract {
                     contract_id: CON_ID,
                     ..Contract::default()
@@ -7038,7 +7628,7 @@ mod order_reader_tests {
         fn stop_order() -> ibapi::orders::Order {
             ibapi::orders::Order {
                 action: ibapi::orders::Action::Sell,
-                order_type: "STP".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Stop),
                 total_quantity: 3.0,
                 aux_price: Some(140.5),
                 tif: ibapi::orders::TimeInForce::Day,
@@ -7063,6 +7653,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7077,7 +7668,7 @@ mod order_reader_tests {
                         2,
                         ibapi::orders::Order {
                             action: ibapi::orders::Action::Buy,
-                            order_type: "LMT".to_owned(),
+                            order_type: Some(ibapi::orders::OrderType::Limit),
                             total_quantity: 12.0,
                             limit_price: Some(151.0),
                             tif: ibapi::orders::TimeInForce::GoodTillCanceled,
@@ -7148,6 +7739,7 @@ mod order_reader_tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                algo: IbAlgoFields::default(),
             };
             order_ids
                 .register(ClientOrderId::new("tracked"), 2, held)
@@ -7178,20 +7770,20 @@ mod order_reader_tests {
         /// one whose shape this client never sends is listed without an order, and not exactly.
         #[test]
         fn open_orders_leave_out_what_cannot_be_reported_open() {
-            let unregistered = Orders::OrderData(OrderData {
-                order_id: 3,
+            let unregistered = Orders::OpenOrder(OrderData {
                 contract: Contract {
                     contract_id: 1,
                     ..Contract::default()
                 },
                 order: ibapi::orders::Order {
                     client_id: API_CLIENT,
+                    order_id: 3,
                     ..stop_order()
                 },
                 order_state: IbOrderState::default(),
             });
             let unreadable = ibapi::orders::Order {
-                order_type: "REL".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Relative),
                 ..stop_order()
             };
 
@@ -7242,6 +7834,7 @@ mod order_reader_tests {
                     trigger_price: dec!(140.5),
                 },
                 time_in_force: TimeInForce::GoodUntilEndOfDay,
+                algo: IbAlgoFields::default(),
             };
             let list = |trigger: f64, state: OrderStatusKind| {
                 let order_ids = OrderIdMap::new();
@@ -7346,13 +7939,25 @@ mod order_reader_tests {
         }
 
         /// An order this client does not track, such as one placed before a restart, is named by
-        /// the client order id its order reference carries, and tracked from then on.
+        /// the client order id its order reference carries, and tracked from then on, with the
+        /// algo IB lists for it, so an amend sends it again.
         #[test]
         fn an_untracked_order_is_named_by_its_reference_and_adopted() {
             let order_ids = OrderIdMap::new();
+            let adaptive = IbAlgoFields::of(Some(&crate::order::venue_options::IbAlgo::Adaptive {
+                priority: crate::order::venue_options::AdaptivePriority::Patient,
+            }));
             let listed = open_orders_from_listing(
                 [
-                    listed(API_CLIENT, 7, referenced("before-restart")),
+                    listed(
+                        API_CLIENT,
+                        7,
+                        ibapi::orders::Order {
+                            algo_strategy: adaptive.strategy.clone(),
+                            algo_params: adaptive.params.clone(),
+                            ..referenced("before-restart")
+                        },
+                    ),
                     status(API_CLIENT, 7, OrderStatusKind::Submitted, 1.0),
                 ],
                 API_CLIENT,
@@ -7373,6 +7978,7 @@ mod order_reader_tests {
             );
             let (_, ctx) = order_ids.get_client_id_and_context(7).unwrap();
             assert_eq!(ctx.quantity, dec!(3));
+            assert_eq!(ctx.algo, adaptive);
         }
 
         /// A tracked order under the listed order's IB order id but another client order id is an
@@ -7393,6 +7999,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7438,6 +8045,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7480,11 +8088,11 @@ mod order_reader_tests {
                 )
                 .unwrap();
             let in_msft = |order_id, order| {
-                let Orders::OrderData(mut data) = listed(API_CLIENT, order_id, order) else {
+                let Orders::OpenOrder(mut data) = listed(API_CLIENT, order_id, order) else {
                     unreachable!()
                 };
                 data.contract.contract_id = 272093;
-                Orders::OrderData(data)
+                Orders::OpenOrder(data)
             };
             let listed_orders = open_orders_from_listing(
                 [
@@ -7540,11 +8148,11 @@ mod order_reader_tests {
         }
 
         fn commission(exec_id: &str) -> Executions {
-            Executions::CommissionReport(CommissionReport {
+            Executions::CommissionAndFeesReport(CommissionAndFeesReport {
                 execution_id: exec_id.to_string(),
-                commission: 1.25,
+                commission_and_fees: 1.25,
                 currency: "USD".to_string(),
-                ..CommissionReport::default()
+                ..CommissionAndFeesReport::default()
             })
         }
 
@@ -7699,6 +8307,7 @@ mod order_reader_tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                algo: IbAlgoFields::default(),
             }
         }
 
@@ -7708,7 +8317,7 @@ mod order_reader_tests {
                 client_id: CLIENT,
                 order_id: IB_ID,
                 action: ibapi::orders::Action::Buy,
-                order_type: "LMT".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Limit),
                 total_quantity: quantity,
                 limit_price: Some(price),
                 tif: ibapi::orders::TimeInForce::Day,
@@ -7719,7 +8328,6 @@ mod order_reader_tests {
 
         fn open_order(order: IbOrder) -> Result<OrderUpdate, ibapi::Error> {
             Ok(OrderUpdate::OpenOrder(OrderData {
-                order_id: order.order_id,
                 contract: Contract {
                     contract_id: CON_ID,
                     ..Contract::default()
@@ -7839,7 +8447,6 @@ mod order_reader_tests {
                 ..modified(101.5, 12.0)
             };
             let other_contract = Ok(OrderUpdate::OpenOrder(OrderData {
-                order_id: IB_ID,
                 contract: Contract {
                     contract_id: 1,
                     ..Contract::default()
@@ -7852,13 +8459,12 @@ mod order_reader_tests {
                 ..modified(101.5, 12.0)
             };
             let unreadable = IbOrder {
-                order_type: "REL".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Relative),
                 ..modified(101.5, 12.0)
             };
             let no_quantity = modified(101.5, 0.0);
             let unvalidated = |status: OrderStatusKind| {
                 Ok(OrderUpdate::OpenOrder(OrderData {
-                    order_id: IB_ID,
                     contract: Contract {
                         contract_id: CON_ID,
                         ..Contract::default()
@@ -7892,12 +8498,53 @@ mod order_reader_tests {
             }
         }
 
+        /// A restatement is logged when IB states other terms or another algo than the ones held,
+        /// and not when it states the ones held.
+        #[test]
+        fn a_restatement_is_logged_when_the_terms_or_the_algo_change() {
+            use crate::test_log::capture_logs;
+
+            let as_placed = IbOrder {
+                tif: ibapi::orders::TimeInForce::GoodTillCanceled,
+                ..modified(100.0, 10.0)
+            };
+            let other_algo = IbOrder {
+                algo_strategy: "Adaptive".to_owned(),
+                algo_params: vec![ibapi::contracts::TagValue {
+                    tag: "adaptivePriority".to_owned(),
+                    value: "Normal".to_owned(),
+                }],
+                ..as_placed.clone()
+            };
+            let other_price = IbOrder {
+                limit_price: Some(101.5),
+                ..as_placed.clone()
+            };
+
+            for (case, order, logged) in [
+                ("the terms held", as_placed, false),
+                ("another algo", other_algo, true),
+                ("another price", other_price, true),
+            ] {
+                let (log, guard) = capture_logs(tracing::Level::DEBUG);
+                let (_, held) = read(vec![open_order(order)]);
+                drop(guard);
+                assert_eq!(
+                    log.text().contains("IBKR restated an order's terms"),
+                    logged,
+                    "{case}: {}",
+                    log.text()
+                );
+                assert_eq!(held.quantity, dec!(10), "{case}");
+            }
+        }
+
         /// An `OpenOrder` that does not read back clears the mark an earlier one left, so the
         /// status after it states nothing.
         #[test]
         fn an_unreadable_open_order_withdraws_an_earlier_restatement() {
             let unreadable = IbOrder {
-                order_type: "REL".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Relative),
                 ..modified(103.0, 12.0)
             };
             let (reports, held) = read(vec![
@@ -7976,7 +8623,7 @@ mod end_reason_tests {
     use super::*;
     use crate::client::dedup::new_dedup_cache;
     use ibapi::{
-        Notice,
+        notices::Notice,
         orders::{OrderStatus, OrderStatusKind, OrderUpdate},
         subscriptions::SubscriptionItem,
     };
@@ -8028,7 +8675,7 @@ mod end_reason_tests {
             code,
             message: message.to_string(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         })))
     }
 
@@ -8075,6 +8722,7 @@ mod end_reason_tests {
                         quantity: Decimal::ONE,
                         kind: OrderKind::Limit,
                         time_in_force,
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -8279,7 +8927,7 @@ mod end_reason_tests {
             code: 202,
             message: "Order Canceled - reason:".to_string(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         };
         assert_eq!(NoticeLog::of(&unnamed), NoticeLog::Other);
     }
@@ -8363,6 +9011,7 @@ mod made_amend_tests {
             quantity: dec!(10),
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         };
         let open = || {
             Open::new(

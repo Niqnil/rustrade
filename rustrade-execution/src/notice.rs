@@ -32,7 +32,9 @@ use std::fmt::{Display, Formatter};
 /// - The simulated venue
 ///   ([`SimulatedVenue`](crate::exchange::mock::SimulatedVenue)), when its spot margin account is
 ///   configured with a [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation): a
-///   liquidation, and an optional margin call and its restoration, for the account as a whole.
+///   liquidation, and an optional margin call and its restoration, for the account as a whole. A
+///   US stock margin account with a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement)
+///   sends the same kinds, its status naming the requirement.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, Constructor)]
 pub struct AccountNotice<InstrumentKey> {

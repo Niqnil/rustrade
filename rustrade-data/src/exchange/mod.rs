@@ -85,6 +85,10 @@ pub mod us_treasury;
 #[cfg(feature = "cboe")]
 pub mod cboe;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "federal-reserve")]
+pub mod federal_reserve;
+
 /// New York wall-clock times, shared by the providers that report US market times without an
 /// offset.
 #[cfg(any(
@@ -237,6 +241,9 @@ where
     /// How long establishing a connection to the venue may take (the TCP connect, the TLS
     /// handshake and the WebSocket upgrade together) before the attempt is abandoned with
     /// [`DataError::ConnectTimeout`](crate::error::DataError::ConnectTimeout).
+    ///
+    /// A connect timeout set in the subscriber's network options ([`Subscriber::network`])
+    /// replaces it.
     ///
     /// Defaults to
     /// [`DEFAULT_CONNECT_TIMEOUT`](rustrade_integration::protocol::websocket::DEFAULT_CONNECT_TIMEOUT).

@@ -22,6 +22,7 @@ use futures_util::StreamExt;
 use jiff::SignedDuration;
 use rust_decimal::Decimal;
 use rustrade_data::{
+    error::DataError,
     exchange::hyperliquid::{
         Hyperliquid, Network,
         historical::{HistoricalRequest, HyperliquidHistoricalData},
@@ -57,7 +58,7 @@ fn init_logging() {
 async fn test_historical_client_creation() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet).await;
+    let client = HyperliquidHistoricalData::new(Network::Mainnet);
     assert!(
         client.is_ok(),
         "Failed to create historical client: {:?}",
@@ -70,9 +71,7 @@ async fn test_historical_client_creation() {
 async fn test_historical_candles_hourly() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::hourly("BTC", 1);
     let candles = client.fetch_candles(request).await;
@@ -105,9 +104,7 @@ async fn test_historical_candles_hourly() {
 async fn test_historical_candles_daily() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::daily("ETH", 7);
     let candles = client.fetch_candles(request).await;
@@ -129,9 +126,7 @@ async fn test_historical_candles_daily() {
 async fn test_historical_candles_all_intervals() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let intervals = [
         CandleInterval::Min15,
@@ -174,7 +169,7 @@ async fn test_trade_stream_connection() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -201,7 +196,7 @@ async fn test_trade_stream_receives_data() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -245,7 +240,7 @@ async fn test_l2_book_stream_connection() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -272,7 +267,7 @@ async fn test_l2_book_stream_receives_data() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -306,7 +301,7 @@ async fn test_multiple_symbols_stream() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [
                 (
                     Hyperliquid,
@@ -372,9 +367,7 @@ async fn test_multiple_symbols_stream() {
 async fn test_historical_invalid_coin() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::hourly("INVALID_COIN_XYZ", 1);
     let result = client.fetch_candles(request).await;
@@ -386,12 +379,46 @@ async fn test_historical_invalid_coin() {
     );
 }
 
+/// Hyperliquid can be relied on for the newest 5,000 candles of an interval: a range up to now that
+/// reaches past them is refused, naming a start that is served, and one starting there succeeds.
+/// Testnet.
+#[tokio::test]
+#[ignore]
+async fn test_historical_range_past_the_candles_kept_is_refused() {
+    init_logging();
+
+    let client = HyperliquidHistoricalData::new(Network::Testnet).expect("Failed to create client");
+    let fetch = |interval, start_time| {
+        client.fetch_candles(HistoricalRequest {
+            coin: "BTC".to_string(),
+            interval,
+            start_time,
+            end_time: jiff::Timestamp::now(),
+        })
+    };
+
+    for (interval, minutes) in [(CandleInterval::Min1, 1), (CandleInterval::Hour1, 60)] {
+        let start = jiff::Timestamp::now() - SignedDuration::from_mins(minutes) * 8_000;
+        let earliest = match fetch(interval, start).await {
+            Err(DataError::HistoryNotAvailable { earliest, .. }) => earliest,
+            other => panic!("{interval}: expected HistoryNotAvailable, got {other:?}"),
+        };
+        assert!(earliest > start, "{interval}: {earliest}");
+
+        // One interval later, in case a candle closed in between.
+        let start = earliest + SignedDuration::from_mins(minutes);
+        let candles = fetch(interval, start).await.unwrap();
+        assert_eq!(candles[0].close_time, start, "{interval}");
+        assert!(candles.len() >= 4_998, "{interval}: {}", candles.len());
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_historical_testnet() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Testnet).await;
+    let client = HyperliquidHistoricalData::new(Network::Testnet);
     assert!(
         client.is_ok(),
         "Failed to create testnet client: {:?}",

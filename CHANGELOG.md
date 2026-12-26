@@ -7,6 +7,668 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-26
+
+### Added
+
+- **The IBKR live tests run on CI against the paper account** (CI, #1299). A new `IBKR Paper`
+  workflow logs an IB Gateway container in to the paper account for each run, weekly in the US
+  regular session and on demand, then runs the execution and market data live tests. The image is
+  pinned by digest and its signature verified before it starts. A run gives way to a session
+  already logged in on the same username instead of ending it, and never retries a failed login.
+  A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
+  leave an open order or a position. The log is public, so it shows only test names, results and
+  where a test panicked: no account figures or market data.
+- **`EndOfDay::candle_with_closing_spread`: a ThetaData daily candle with its closing bid/ask
+  spread** (`rustrade-data`, #1286). It returns the end-of-day candle with `spread` set to the
+  closing NBBO's ask minus bid, so a simulated venue under `SimFillConfig::BidAsk` charges a taker
+  half of it. The spread is at most twice the close, so the bid at the close is never below zero,
+  and `None` when the NBBO has no ask or is crossed. `EndOfDay::candle` still carries no spread.
+- **Network options on the IBKR market data and historical clients and the Databento live client**
+  (`rustrade-data`, `rustrade-integration`, #1309). `IbkrStreamConfig::with_network` and
+  `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
+  reconnects too, and refuse a TLS configuration, since the connection to TWS/Gateway is plain TCP.
+  `DatabentoLive::new_with` and `from_env_with` take a connect timeout, in place of the `databento`
+  client's 10 s and rounded up to whole seconds, which is all that client counts, and refuse the
+  other two, which it offers no way to set. A refused option is an `UnsupportedNetworkOption`, or
+  the new `DataError::UnsupportedNetworkOption` where the client connects as it is built;
+  `NetworkOption` is now ordered and serialisable. `NetworkOptions::connect_tcp_blocking` takes an
+  IPv6 address in brackets (`[::1]`).
+- **Network options on the market data streams** (`rustrade-data`, #1309).
+  `WebSocketSubscriber::with_network`, `AlpacaSubscriber::with_network`,
+  `MassiveSubscriber::with_network`, `LseSubscriber::with_network` and
+  `DynamicSubscribers::with_network` take a `NetworkOptions`: a local address that every connection
+  of a stream connects from, its reconnects included, a TLS configuration in place of the default,
+  and a connect timeout in place of the connector's. A stream's initial order book snapshots over
+  HTTP (Binance spot and USD-margined futures) are fetched with the same options as its socket,
+  except that they follow the environment's proxy variables and the socket does not.
+- **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
+  #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
+  SEC EDGAR reader does by default for its releases, so releases from another source can be timed
+  the same way before they are merged with those. Early closes are not known to it.
+- **Earnings releases timed against the day's actual session** (`rustrade-data`, #1312).
+  `ReleaseTiming::from_session_calendar` places a release's instant against the session a
+  `SessionCalendar` gives for its day, so a release after an early close is `AfterClose`, where the
+  fixed 09:30 to 16:00 said `DuringSession`. So is one on a day with no session, whatever the time.
+  `SecEdgarClient::with_session_calendar` times the client's releases that way; without a calendar
+  it keeps the fixed hours. A calendar that cannot answer for a release's day fails the read with
+  the new `SecEdgarError::SessionCalendar`, and one that does not keep New York time is refused.
+- **Network options: a local address, a caller's TLS and a connect timeout**
+  (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local
+  address to connect from, for a venue that accepts an API key only from listed addresses; a
+  rustls `ClientConfig` to use in place of the system's trust store (another root store, a client
+  certificate); and a connect timeout. A local address also restricts connections to its address
+  family: `0.0.0.0` connects over IPv4 only without choosing the address.
+  `protocol::websocket::connect_with(request, &NetworkOptions)` applies all three to a WebSocket
+  (`protocol::websocket::dial` is its TCP dial, for a client that finishes the handshake itself),
+  and `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
+  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks HTTP/2
+  (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
+  client that cannot apply a set option is to refuse it when built, with
+  `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
+  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The entries
+  here say which clients and streams take the options. There is no proxy option: REST clients
+  follow the environment's proxy variables, as reqwest does by default, and WebSockets connect
+  directly. `RestClient`'s `http_client` field can be set to a client built with
+  `apply_to_reqwest`.
+- **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
+  `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
+  `NetworkOptions`: a local address that every connection of the client is made from (REST, the
+  spot WebSocket API, the margin account stream), a TLS configuration in place of the client's own
+  post-quantum one, and, on margin, a connect timeout. An option a client cannot apply is
+  refused, with `UnsupportedNetworkOption`, when it is set: the spot client refuses the connect
+  timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s.
+- **Network options on the IBKR execution client** (`rustrade-execution`, `rustrade-integration`,
+  #1309). `IbkrConfig::with_network` takes a `NetworkOptions`: a local address that the connection to
+  TWS/Gateway is made from, for a Gateway that accepts API clients only from listed addresses (a
+  reconnect keeps it), and a connect timeout on the TCP connect. TLS is refused with
+  `UnsupportedNetworkOption`, since the connection is plain TCP. `IbkrConfig::network` reads them
+  back; they are not serialised. With neither set, `ibapi` opens the connection as before.
+  `NetworkOptions::connect_tcp_blocking` is the blocking dial they use, for a client whose
+  transport is a `std` socket.
+- **Network options on the Alpaca execution client** (`rustrade-execution`, #1309).
+  `AlpacaConfig::with_network` takes a `NetworkOptions`, and the client applies all three options
+  to its REST requests and to the account stream's WebSocket, reconnects included: a local address
+  that every connection is made from, a TLS configuration in place of the default, and a connect
+  timeout. On REST, the connect timeout replaces the client's own 5 s bound on connecting, within
+  `request_timeout`; on the WebSocket, it bounds the whole connection. `AlpacaConfig::network`
+  reads them back; they are not deserialised.
+- **`HyperliquidConfig::with_network` refuses every network option** (`rustrade-execution`,
+  #1309). `hyperliquid_rust_sdk` opens the Hyperliquid client's connections itself, with no way to
+  set the local address, TLS configuration or connect timeout on its WebSocket, so any option set
+  is refused with `UnsupportedNetworkOption`, as the other clients refuse one they cannot apply.
+  With none set, the config is returned unchanged.
+- **Network options on the Cboe, US Treasury, Federal Reserve, Alpha Vantage and SEC EDGAR
+  clients** (`rustrade-data`, #1309). Each client's `with_network` takes a `NetworkOptions` and
+  rebuilds its HTTP client with them, keeping its User-Agent, timeouts and redirect policy: a local
+  address that every request connects from, a TLS configuration in place of the default, and a
+  connect timeout in place of 10 s. The base URL and the request pace are kept.
+- **Network options on Hyperliquid's REST reads** (`rustrade-data`, feature `hyperliquid`, #1309).
+  `HyperliquidHistoricalData::with_network` takes a `NetworkOptions`, and
+  `HyperliquidMeta::fetch_with` reads the market metadata as `fetch` does with one: a local address
+  that every request connects from, a TLS configuration in place of the default, and a connect
+  timeout.
+- **Network options on the Alpaca data, Massive, IBKR Flex, Databento and ThetaData clients**
+  (`rustrade-data`, #1309). `AlpacaRestClient`, `AlpacaOptionsClient`, `MassiveRestClient`,
+  `IbkrFlexClient`, `DatabentoHistorical` and `ThetaDataClient` each gain `with_network`, which takes
+  a `NetworkOptions` and rebuilds the client's HTTP client with them: a local address that every
+  request connects from, a TLS configuration in place of the default, and a connect timeout. Each
+  keeps its credentials, timeouts, redirect policy and base URL. `ThetaDataClient` keeps the
+  options through `with_base_url` and `with_read_timeout`, called in either order; its TLS
+  configuration applies only to an `https` base URL. The Alpaca credential headers are now marked
+  sensitive.
+- **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
+  client was shut down or gave up reconnecting, after a request may have been written: its outcome
+  is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
+  but `is_transient()` is `false`, since the same client cannot retry it. `ConnectivityError`'s
+  other variants stay transient. The enum is `#[non_exhaustive]`, so matches need no change, but a
+  serialized `Closed` cannot be read by an older build.
+- **A bid/ask spread carried on bars, for a simulated venue on a bar feed** (`rustrade-data`,
+  `rustrade-execution`, `rustrade`, #1272). `Candle::spread` holds the full bid/ask spread at the
+  candle's close, in price units, from the feed or from the caller's own estimate. When a candle is
+  an instrument's newest price input, `DefaultInstrumentMarketData::market_snapshot` gives the market
+  as bid `close − spread/2` and ask `close + spread/2`, so under `SimFillConfig::BidAsk` a taker
+  crosses half the spread, and a limit order between the close and the ask rests rather than
+  fills. No quote needs to be sent beside a bar any more. The spread is part of the bar, so
+  `StaleMarketPolicy::Wait` still finds a bar where nothing traded stale: an immediate order on it
+  is refused and any other waits for the next bar something traded in, and crosses that bar's
+  spread. A quote sent beside each bar, the previous way to charge a spread, made every bar fresh
+  and silently defeated `Wait`. A candle's spread describes that candle alone. `MarketBar::spread`
+  (`with_spread`) carries it to the venue, and a market order held for the next bar
+  (`MarketOrderTiming::NextBar`) crosses half of that bar's spread around its reference price.
+  `MarketSnapshot::from_price_and_spread` and `MarketSnapshot::quoted_around` build such a market.
+  `aggregate_candles` gives a bucket its last candle's spread. Where a candle's spread gives the
+  sides, a simulated venue on a feed with a book too sees no size at them, since the book's sizes
+  describe other sides. A spread below zero, or one too wide to quote, is read as unknown, with a
+  warning; a spread wider than twice the close quotes a bid below zero.
+- **`rustrade_instrument::index::list_for_miss` and `MISS_LISTED`** (`rustrade-instrument`,
+  #1282): the capped list (at most 20 entries, then a count) that `IndexedInstruments`' lookup
+  misses put in their `IndexError`, for other lookups' miss messages to share.
+- **The FOMC's meeting calendar and statement release times, from the Federal Reserve's website**
+  (`rustrade-data`, feature `federal-reserve`, #1263). `FederalReserveClient::fomc_meetings(years)`
+  reads each meeting of a range of years as an `FomcMeeting`:
+  - its first and last day, and its kind (`FomcMeetingKind`: scheduled, unscheduled, conference
+    call, notation vote, cancelled);
+  - whether projections go with it, and whether its date is still tentative, by the Board's rule
+    that a date is tentative until confirmed at the meeting before it;
+  - the link to the policy statement it issued.
+
+  `FederalReserveClient::statement_release(&link)` reads a statement's press release for its date,
+  and for the instant it was released where the release states one. Press releases state a time
+  only from 2016 on; those from 2008 to 2015 give a date alone (`released_at: None`). Any
+  convention for the time is left to the caller. The reader is checked against the Board's pages
+  from 2008 on; older pages link statements in other forms. The Board's pages are in the public
+  domain; cite the Board as the source.
+- **The next given number of sessions after an instant** (`rustrade-instrument`, #1273).
+  `SessionCalendar::sessions_after(after, count) -> Result<Vec<Session>, CalendarError>` answers
+  the first `count` sessions opening strictly after `after`, in order, for a horizon counted in
+  sessions rather than time: a settlement lag, an event window, a holding limit in trading days.
+  It is a provided method, so every calendar has it and the trait stays usable as `dyn
+  SessionCalendar`. It reads each date once, rather than rescanning from each session as repeated
+  `next_session_after` calls do.
+- **IBKR orders can be worked by IB's Adaptive algo** (`rustrade-execution`, #882). A new
+  `RequestOpen::venue_options` (builder `with_venue_options`) carries options that one venue alone
+  takes, as a `VenueOrderOptions` with one variant per venue; the first is
+  `VenueOrderOptions::Ibkr(IbkrOrderOptions)`, whose `algo` is an `IbAlgo`, today
+  `IbAlgo::Adaptive { priority }` with `AdaptivePriority::{Urgent, Normal, Patient}`. The IBKR
+  client sends the algo with the order, keeps it with its record of the order and sends it again
+  with every amend, since IB refuses a modify that leaves it out; an order adopted from IB's
+  listing keeps the algo IB lists. It refuses an algo on a combo unsent, and leaves the order's
+  type and time in force to IB, which has accepted and worked Adaptive stop-limit and
+  good-till-cancelled orders as well as the limit and market day orders it documents. Every other
+  client reads no venue options, and refuses a request carrying any unsent, with the new
+  `OrderError::UnsupportedVenueOptions`, rather than place the order without them.
+- **A simulated venue refuses an order carrying venue options, or fills it as the order beneath
+  them** (`rustrade-execution`, #882). `MockExecutionConfig::venue_order_options`
+  (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
+  fills the order as if it carried no options, so its fills can differ from the live venue's: an
+  algo such as Adaptive works the order over time, inside the spread.
+- **Daily margin interest on a stock margin account's debit balance, on a simulated venue**
+  (`rustrade-execution`, #909). The new `DailyMarginInterest` charges a loan once a day in arrears,
+  at a cutoff in the venue's time zone, for the days its `DailyAccrual` says the cutoff covers.
+  With `AccrualDays::Settlement`, and a cutoff where the market's trade date ends (20:00 New York
+  time for US stocks), it charges the settled debit for every calendar day, as US stock brokers
+  do. A loan repaid before the cutoff costs nothing. `PeriodicMarginInterest` stays the model for a
+  crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, netting the loan
+  against free cash, and short sale proceeds held as collateral.
+- **A daily borrow fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowModel` trait says what a short in a
+  stock is charged, and when. The one provided, `StockBorrowFee`, charges cash at a daily cutoff
+  for the shares the account is short, rounded up to whole lots, at a marked-up close times the
+  stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
+  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
+  each of which refuses an empty history. Set a model with `SimVenueOptions::with_stock_borrow` or
+  `SimulatedVenue::with_stock_borrow`. Shares borrowed for a sell that has not filled cost
+  nothing. Not modelled: monthly posting and recalls. The new `AccountState::short` gives
+  how much of an asset the account is short.
+- **A locate fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, #910). A short in a stock whose `StockBorrowTerms` have prices from the new
+  `with_locate_prices` pays, when the order that borrows the shares is accepted, a fee per share
+  for whole lots of them, reported as the new `CashFlowKind::LocateFee`. What a lot leaves over
+  covers the next short until the day's cutoff. Buying a short back returns no locate, no fee is
+  refunded, and an order whose fee the free balance cannot pay is refused. A caller's own model
+  answers `StockBorrowModel::locate`, which charges nothing unless implemented. A venue with a
+  shortability provider now refuses a short in a stock charged a borrow fee where the provider does
+  not say how much there is to borrow. Not modelled: the separate request for a locate that some
+  brokers require before the order. **Breaking:** `Reservation` has a new public field, `located`:
+  give `None` when building one.
+- **A US stock margin account on a simulated venue** (`rustrade-execution`, `rustrade`, #911). Give
+  the new `UsEquityMarginConfig` to `MockExecutionConfig::with_spot_margin`. An order that opens or
+  increases a position is refused, with `BalanceInsufficient`, if it would leave the account's
+  equity below its maintenance requirement, with every resting order counted as if filled: up to
+  four times the equity in long stock at FINRA's 25%. A held order is checked again when it is
+  released, and cancelled if the account can no longer support it. An order that only reduces a
+  position is never refused for margin. Below an equity of $2,000, which can be set, the account
+  borrows nothing to open a position. The requirements are FINRA Rule 4210's minimums
+  (`StockMarginRequirement::finra_minimum`) unless given a broker's own, by price band, side and
+  stock. Every instrument must be quoted in the account's cash. A `SimStart` below its requirement
+  is refused with the new `SimStartError::BelowMaintenance`, and so is `SpotFeeAsset::Received` at
+  build, since a US broker charges no fee in shares. Not modelled: concentration and options
+  requirements.
+- **Margin calls and liquidation of a US stock margin account** (`rustrade-execution`, #911). Off
+  unless set with `UsEquityMarginConfig::with_enforcement`. The venue then checks the account's
+  maintenance requirement after every input, and Regulation T's 50% (`with_initial` sets another) at
+  a daily cutoff before each session's close, for what the day's trades opened. So an account may
+  hold four times its equity during the day and twice overnight, and a fall in price alone does not
+  fail the daily check. `MarginEnforcement::Liquidate` liquidates at once. `MarginEnforcement::Call`
+  sends a `NoticeKind::MarginCall`, whose status is `maintenance` or `initial`, and liquidates what
+  is left of the shortfall a set number of business days later. A liquidation cancels the open
+  orders and closes only as much as ends the shortfall, the position that frees the most first, and
+  waits for a stock that is halted or whose session is closed. Nothing is checked while a stock held
+  or owed has no price yet, as after a restore. The cutoff needs a session calendar
+  on the venue: without one it panics when its clock first moves.
+
+- **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
+  feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
+  weight per IP across every caller behind it. `rate_limit::RequestWeightPool` follows one such
+  limit for any venue that reports the weight used: the weight last reported, a pause for routine
+  requests once it nears the limit (90% by default) until the window ends, and a cooldown after a
+  rate-limit refusal that every request waits for (`wait`, `observe_used`, `hold_for`,
+  `pause_for`, `used`, `cooldown_remaining`). The Binance clients now keep their rate-limit state
+  in one: `BinanceSpotConfig::with_spot_weight_pool`, and `BinanceMarginConfig::with_spot_weight_pool`
+  and `with_sapi_weight_pool`, make a client follow a pool the caller shares
+  (`client::binance::spot_weight_pool` and `sapi_weight_pool` make one with Binance's documented
+  limits). A refusal any client sharing it receives then holds the others back before they send,
+  and the weight any response reports pauses all of their queries. A caller's own requests can
+  wait on it and report to it too. Without one, each client keeps a pool of its own, as before.
+  A shared pool's own cooldown cap (`max_cooldown_sleep`) decides which cooldowns a client
+  sleeps through; a pool given to a Binance client must count per minute (the config builders
+  panic otherwise).
+
+- **How long a Binance order or cancel can take, for a caller's bound** (`rustrade-execution`,
+  feature `binance`, #1265). `BinanceSpotConfig::order_request_budget()` and
+  `BinanceMarginConfig::order_request_budget()` return an `OrderRequestBudget`: the longest each
+  wait inside the client can take before an order or cancel request returns, and its `total()`. The
+  waits are the load of a symbol's order rules when none are usable, up to 5 s with `pre_send_rules`
+  enforced (#1266), the rate-limit cooldown slept through, the server-time read before a signed
+  request, the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
+  WebSocket API session's close after a transport error, and the retries after rate-limit refusals.
+  A caller that bounds these requests, such as an execution manager's `request_timeout`, can check
+  its bound against `total()` instead of copying the client's figures: below it, a request the
+  client would have finished can be cut short, and a sent order's outcome left unknown. At the
+  defaults (5 s `rest_timeout`, server-time sync on) it is 128 s on spot, whose cancel-replace is
+  sent over REST and retried, and 113 s on margin. The spot client now sets its WebSocket API's wait
+  for an answer (5 s) and both clients their REST retries (3, 1 s apart times the retry's number)
+  themselves, at binance-sdk's defaults, so the budget states the client's own figures.
+
+### Changed
+
+- **BREAKING: `load_trades_from_dbn` and `load_quotes_from_dbn` no longer read DBZ**, the format that
+  came before DBN (`rustrade-data`, #1338). It was never documented, but such a file used to load. It
+  now gives a `Decode` error; convert it to DBN first.
+- **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
+  `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
+  rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
+  the second key share a client sends to a server it has no record of is its first classical
+  group's, so the default order would generate a SECP384R1 key for it. X25519's share is already
+  part of the hybrid one. With rustls 0.23.48 the shares first sent to such a server are unchanged.
+  A server that picks a classical group by the client's order, over TLS 1.2 included, now picks
+  X25519 rather than SECP384R1.
+
+- **BREAKING: `IbkrHistoricalDataConfig` carries network options, so it is no longer `Copy`,
+  `PartialEq` or `Eq`** (`rustrade-data`, feature `ibkr`, #1309). Clone it where it was copied.
+- **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
+  (`rustrade-data`, #1309). Write `WebSocketSubscriber::default()` (or `new()`) where
+  `WebSocketSubscriber` was a value. It no longer derives `Copy`, `PartialEq`, `Eq`,
+  `PartialOrd`, `Ord`, `Hash`, `Serialize` or `Deserialize`, since a TLS configuration has none of
+  them. The `Subscriber` trait gains a required `network(&self) -> &NetworkOptions`,
+  `SnapshotFetcher::fetch_snapshots` takes the stream's subscriber's `&NetworkOptions` first, and
+  `init_multi_order_book_l2_manager` takes the `WebSocketSubscriber` its batches subscribe through
+  as its first argument.
+- **BREAKING: Hyperliquid's historical candles no longer go through `hyperliquid_rust_sdk`**
+  (`rustrade-data`, feature `hyperliquid`, #1309). `HyperliquidHistoricalData` reads Hyperliquid's
+  `candleSnapshot` from its info endpoint with the crate's own HTTP client, so `rustrade-data` no
+  longer depends on `hyperliquid_rust_sdk` (nor, through it, on `ethers` and a second `reqwest`).
+  Each request is now abandoned after 30 seconds. `HyperliquidHistoricalData::new` is no longer
+  `async` (drop the `.await`), and `from_client` is removed (use `new` and `with_network`). A
+  refused candle request's error carries the status and the start of what Hyperliquid sent, and a
+  failed one its cause, such as a timeout or a refused connection.
+  `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
+  and `Decode` (a response that is not the metadata), which were `Http` before.
+- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the newest
+  5,000 candles** (`rustrade-data`, #1323), all that Hyperliquid can be relied on to serve. It
+  returned the newest 5,000 as if they were the whole range, or nothing for a range wholly older.
+  The error is the new `DataError::HistoryNotAvailable`, whose `earliest` is a start that is served.
+  A coin listed so recently that it has fewer candles still succeeds. Telling the two apart costs a
+  second request when a range that starts more than 2,500 intervals ago comes back without its first
+  candle.
+- **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
+  both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
+  `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
+  client with them (a local address that every request connects from, a TLS configuration in place
+  of the default, and a connect timeout), keeping the base URL, pace and, for LSE, the key,
+  timeouts and redirect policy. A client supplied with `with_client` and an option set do not
+  combine, in either order: the options cannot reach the supplied client, and a client built for
+  them would drop it. Both refuse that with the new `BinanceDataError::Network` and
+  `LseError::Network` variants, which carry the `UnsupportedNetworkOption`; options that set
+  nothing keep a supplied client. A caller of `with_client` adds `?` (or `.expect(..)` where no
+  options are set). `BinanceDataError` is not `#[non_exhaustive]`, so an exhaustive match on it
+  needs the new arm.
+- **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
+  (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
+  company files under a new CIK from the succession on, with its earlier releases under the old
+  one. Pass both to read across the succession: the client merges their filing indices before
+  pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
+  filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+  Pass only CIKs of one company on one fiscal calendar: with periods that end on different dates, a
+  release can be missing or paired with the other CIK's period, with no error.
+
+- **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
+  `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
+  6.x's, among them the `Contract` that `rustrade-instrument`'s IBKR registry holds:
+  `exchange::ibkr::trades::from_ib_trade` and `parse_trade_time` take an `ibapi` `TickLast` in
+  place of a `Trade`. Removed: `HistoricalTicks::truncation_error`, since a tick request now
+  fails whole rather than returning part of its ticks, and `IbkrBarSource::AggTrades`, which IB
+  has never streamed (it refused it with error 321); crypto candles stream through
+  `IbkrBarSource::Trades`. Behaviour:
+  - **Order sends.** `ibapi` 6 refuses a send while it reconnects with its new `Reconnecting`
+    error, before writing anything, and reports `ConnectionReset` only for a write the drop may
+    have cut off. So an open refused with `Reconnecting` is `NotPlaced::NotSent`, and an open
+    that fails with `ConnectionReset` is now `OrderError::Connectivity`, whose outcome is
+    unknown: the client keeps tracking the order, which TWS may hold. Reads refused with
+    `Reconnecting`, or an open-orders listing refused with the new `TwsLinkLost` while TWS's own
+    link to IB is down, are transient `ConnectivityError`s. A bracket leg whose send failed in a
+    way that may have reached TWS is cancelled with the legs sent before it, and stays tracked
+    (`Open`) if that cancel cannot be sent, as it usually cannot while the connection is down. A
+    bracket whose parent was refused with `Reconnecting` is `NotPlaced::NotSent`, as a single
+    open is.
+  - **Held for a locate.** `ibapi` 6.2 treats IB's notice 404 (a short sale held while shares are
+    located) as a warning and goes on reading the order, so such an open now reports the order's
+    `Submitted` status rather than ending held pending on the notice.
+  - **Lost items.** A market data subscription that reports lost items now ends with
+    `DataError::ConnectionLost`, so the stream reconnects and resubscribes; the account stream's
+    order updates log a gap and read on, with fill recovery covering it; and a listing, amend,
+    shortability or recovery read that reports one fails (an amend's outcome is then unknown).
+  - **CFDs.** A market data or depth subscription that IB ends by naming a CFD's underlying
+    contract fails with `DataError::Socket` naming that contract.
+  - **Timeouts.** `IbkrHistoricalDataConfig::request_timeout: None` still means no timeout, though
+    `ibapi` 6 now bounds its one-shot requests by default. On an `IbkrHistoricalData::from_client`
+    connection, the historical tick fetches are now bounded by the client's own one-shot
+    timeout, as its candle requests were, rather than by 120 s: a client built without one gives
+    them `ibapi`'s 30-minute default.
+  - **Historical ticks.** A tick request's answer comes whole, so an error fails the request. A
+    size TWS did not send now reads as 0.0, where 5.x dropped the tick. Historical trade ids
+    change, so ids stored from 5.x no longer match.
+  - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
+    underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
+    `ibapi` 5 returned an empty chain.
+- **BREAKING: A simulated venue gives no price to a taker on the side a one-sided book lacks**
+  (`rustrade-execution`, #1294). Backtest results can change where a book quotes one side only. A
+  book that quotes offers and no bids has no one to sell to, and the last price says only what
+  traded before. Until now a market sell against it filled at the last price under
+  `SimFillConfig::BidAsk`, and under `Midpoint` and `LastPrice`, and a sell limit at or below the
+  last price counted as marketable and filled. The venue now decides that before asking any fill
+  model, custom ones included:
+  - a market order is refused, naming the missing side ("the book quotes no bid to sell to");
+  - a market order held for the next observation, released into such a book, is cancelled as
+    `EndReason::Unpriceable`;
+  - a limit order does not cross and rests; an immediate-or-cancel one ends unfilled, and a
+    post-only one rests rather than being refused as taking;
+  - a resting order is no longer filled by the last price the venue holds beside a one-sided
+    book, whether or not the queue is modelled. Under `QueueModel::Displayed`, a print at or
+    through its limit still fills it;
+  - an expiring long option with no bid is not sold out and goes on to expiry, and a spot margin
+    liquidation does not trade through a pair whose book lacks the side it would take.
+
+  The side the book does quote trades as before. A market with no book at all, trades alone or bars
+  without a spread, still trades at its last price. `MidpointFillModel` on a one-sided book now
+  fills the quoted side at its touch instead of the last price. New `MarketSnapshot::has_book` and
+  `MarketSnapshot::lacks_counterparty` state the rule.
+
+- **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
+  WebSocket opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with`
+  now sets `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca
+  trade-updates and Binance margin user-data streams. Before, Nagle's algorithm could hold a small
+  frame (a subscription, a pong, an authentication message) until the peer acknowledged the
+  previous one.
+- **WebSocket connections race IPv6 and IPv4** (`rustrade-integration`, #1291). Every WebSocket
+  opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with` now
+  dials as the REST clients do: when the host has addresses of both families, the other family
+  joins after 300 ms, so a broken IPv6 route no longer holds a connect or reconnect for the whole
+  connect timeout before IPv4 is tried. Each TCP connect is bounded by its share of the timeout,
+  and one that runs out reports `SocketError::ConnectTimeout`, as the overall timeout does; any
+  other failure to connect is still `SocketError::WebSocket` with an I/O error of the same kind
+  and message, but no longer the operating system's error code.
+- **BREAKING: `wss://` connections trust the system's certificate store** (`rustrade-integration`,
+  #1292).
+  WebSocket connections verified servers against a root bundle compiled into the binary, while
+  the REST clients used the operating system's store, so a certificate authority an organisation
+  installs (a TLS-inspecting proxy, a private mirror) let REST through and failed every market-data
+  WebSocket. Both now use the system's store, through the platform verifier, with a TLS
+  configuration built once per process on the process-default rustls `CryptoProvider`, or
+  aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
+  CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
+  as its REST requests already did: install the system's CA bundle, or pass a TLS configuration
+  with `NetworkOptions::with_tls`.
+- **BREAKING: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
+  builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
+  candle serialised before the field existed still deserialises, with no spread.
+- **A simulated venue asks its shortability provider about a margin account's shorts**
+  (`rustrade-execution`, #910). `SimulatedVenue::with_shortability` covered CFD shorts only, so a
+  spot sell that borrowed its base was always lent it. Such a sell is now refused with
+  `BorrowRejected` when the instrument is not shortable, when it would borrow past what is
+  available, or when a short-sale restriction is in effect and it is marketable, as a CFD short is.
+  `SimulatedVenue::borrow_capacity` counts what the provider leaves for a sell. The new
+  `AccountState::borrowed` gives the principal owed of an asset, without interest.
+- **`BorrowReject::available` on a refused amend is what is left beyond what the order already
+  takes** (`rustrade-execution`, #910). For a CFD sell it used to include the order's own quantity.
+- **BREAKING: `MockExecutionConfig::spot_margin` holds a `SpotMarginRegime`** (`rustrade-execution`,
+  #911), so that a simulated margin account can follow rules other than a crypto venue's.
+  `SpotMarginRegime::Cross` holds today's `SpotMarginConfig`, whose behaviour is unchanged.
+  `SpotMarginRegime::UsEquity` holds a `UsEquityMarginConfig` (see Added). `with_spot_margin` takes
+  a regime or either configuration. Code that sets the field wraps the configuration with `.into()`,
+  and code that reads it calls `cross` or `into_cross`. Serialised, the configuration now sits under
+  its regime's name: `"spot_margin": {"cross": {..}}`.
+- **BREAKING: `ShortabilityTable::new` takes how to describe an instrument it has no entry for**
+  (`rustrade-execution`, #910), and the table no longer implements `Default`. A gap in the data used
+  to allow every short. Pass `Shortability::new().with_shortable(false)` to refuse one, or
+  `Shortability::new()` to allow it as before.
+- **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
+  `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
+  `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every
+  instrument of a large book by name, such as a few option chains, is no longer quadratic, and
+  neither is building a collection with many assets. The build now sorts instruments and assets
+  by `(exchange, name_internal)` explicitly, the order it already produced, so no index changes.
+- **A lookup miss lists at most 20 entries** (`rustrade-instrument`, #1280). The error of a
+  `find_instrument_index`, `find_asset_index` or `find_exchange_index` miss named every
+  instrument, asset or exchange of the collection; it now lists the first 20 and how many more
+  there are. No lookup builds its error message on a hit any more.
+- **`index_market_data_subscription_batches` keys the instruments once rather than scanning them
+  per subscription** (`rustrade-data`, #1282). It formatted the whole instrument list on every
+  subscription it resolved, and dropped it unused, so indexing a large book's subscriptions was
+  quadratic in time and allocation. It now resolves `S` subscriptions over `N` instruments in
+  O(N + S), formats nothing on a hit, and an unmatched subscription's error lists at most 20
+  instruments, then a count. Which instrument a subscription resolves to is unchanged.
+- **`InstrumentNameInternal::new` and `AssetNameInternal::new` copy only a name that needs
+  lowercasing** (`rustrade-instrument`, #1279). A lowercase ASCII name, such as
+  `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
+  digit was copied. The name produced is unchanged for every input.
+
+- **BREAKING: `client::ibkr::order::OrderContext` has a new `algo` field** (`rustrade-execution`,
+  feature `ibkr`, #882), an `IbAlgoFields`: the algo as IB names it. A struct literal of it needs
+  one.
+
+- **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP
+  ban from a throttle** (`rustrade-data`, #1260). `BinanceHistoricalClient` now keeps a
+  `RequestWeightPool` for its surface (spot 6,000 per minute, USD-M futures `/fapi` 2,400), its own
+  unless `with_weight_pool` gives one to share; `weight_pool()` hands it out. To share spot weight
+  with the execution crate's Binance clients too, pass all of them one pool from
+  `rustrade_execution::client::binance::spot_weight_pool()`. Before each page it waits while the
+  weight Binance last reported (`x-mbx-used-weight-1m`, read from every response) is at 90% of the
+  limit or more, until that minute ends, and through a cooldown of up to 10 s; with a longer
+  cooldown it sends nothing and yields `RateLimited`. A `429` or `418` now starts a cooldown for
+  every client sharing the pool (`Retry-After`, or 10 s and 2 minutes without one) before the stream
+  yields and ends, as before. A `418` now yields the new
+  `BinanceDataError::IpBanned { retry_after }` in place of `RateLimited`. Both carry the time left
+  on the pool's cooldown as a plain `Duration`, no longer an `Option`, so a `429` without
+  `Retry-After` now reports 10 s, not `None`.
+  Migration: read `retry_after` as a `Duration`, match `IpBanned` wherever `BinanceDataError` is
+  matched exhaustively, and wait its `retry_after` in full before resuming, since a request sent
+  during a ban lengthens it. A backfill near the limit now pauses for up to a minute instead of
+  drawing a `429`. `with_weight_pool` panics on a pool that does not count per minute.
+
+- **The Binance clients' rate-limit log lines name the weight pool** (`rustrade-execution`,
+  #1260): a cooldown starts with the warning "Rate-limit cooldown started" and the pause near the
+  limit logs "Request weight near the limit, pausing routine requests until the window ends", each
+  with a `pool` field (`Binance spot /api` or `Binance /sapi IP weight`), in place of "Binance
+  entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
+  pausing queries until the next minute".
+
+- **`binance-sdk` 81.2.0 → 83.1.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
+  corrects the type of a margin order's borrowed amount, which the clients already read for
+  themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
+  are unchanged, so the requests the clients send are too. An application that depends on
+  `binance-sdk` directly should move to the same version, so that only one copy is built.
+- **A `HoldingCostModel`'s or `MarginInterestModel`'s boundaries must be a fixed schedule**
+  (`rustrade-execution`, #910), as their contracts now say. A simulated venue could already skip
+  every boundary of a model that counts them from the instant it is asked from, such as an hour
+  after it. The built-in models keep a fixed schedule.
+
+### Fixed
+
+- **A simulated venue's clock that jumps past an option's expiry charges interest on the loan its
+  delivery took** (`rustrade-execution`, #910). A put exercised without the shares, or a call
+  without the cash, borrows at the expiry. Interest boundaries later in the same `advance_time` or
+  `apply_market` were not charged. A driver that stops at each `next_deadline`, as `SimRunner` does,
+  was not affected.
+- **Option orders a simulated venue holds and releases together are costed in turn**
+  (`rustrade-execution`, #1364). Under `StaleMarketPolicy::Wait`, the first of two held sells could
+  be cancelled for want of funds although it only closed a long, because it was costed as if the
+  second were ahead of it. Two buys held against a short went wrong the same way. An order is now
+  costed without those released after it.
+- **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
+  #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
+  bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
+  build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
+  and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. A held
+  option buy on such a bar meets a book with only an ask, so under `MidpointFillModel` it now pays
+  the ask rather than the bar's price, as an order arriving to a one-sided book does. Other
+  instruments keep the documented behaviour, since some do trade below zero.
+- **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
+  - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
+    so a file cut short loaded as if it were complete. One that ends part way through a record or a
+    compressed frame now gives a `Decode` error as its last item. A file cut exactly between two
+    records, or between two compressed frames, still cannot be told from a complete one.
+  - An error the live gateway reports, such as a refused subscription, was only logged. It is now an
+    error item of `DatabentoLive`'s stream, with the kind that matches its code, and the stream goes
+    on.
+  - A live gateway that closes the connection ended the stream without an error. The stream's last
+    item is now a `Network` error, so a live stream no longer ends without one.
+  - The `fetch_*_stream` methods end after a decoder error, and the file iterators after one that
+    stops the decoder, such as a damaged record. Polled on, they repeated it without end. A record of
+    another type in a file is still an error item that the iterator goes on from.
+- **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
+  (`rustrade-data`, #1333). An authentication that timed out was a
+  `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
+  contains "authentication". It is now `Network`, to be retried with backoff. A rejected key is
+  still `Authentication`.
+- **Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1335). The kind says
+  whether to retry, and these said the wrong thing:
+  - A live record that cannot be decoded was `Network`; it is `Decode`. An error receiving live
+    records now also ends the stream, as `DatabentoLive::start` documented: before, polling on
+    after such a record gave the same error without end.
+  - An I/O error on a live connection, such as a broken pipe or a failed DNS lookup, could be `Api`;
+    it is `Network`.
+  - A live gateway that closes the connection during the login was `Authentication`, or `Api` if it
+    closed before the login began; it is `Network`.
+  - A historical download cut off part way was `Decode` from the `fetch_*_stream` methods, and could
+    be `Api` from the others; it is `Network`.
+  - A local DBN file with a header cut short was `Network`; it is `Decode`. One that cannot be opened
+    or read is `Api`, whatever words its path contains.
+
+- **More Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1339), by their
+  type or HTTP status rather than by words in their message:
+  - `Network`: a historical request that fails on the way, such as a connection closed before the
+    response, and a 408 or 5xx status, which is a failure on Databento's side.
+  - `Authentication`: an API key that is missing or malformed, and a key the historical API rejects.
+    A 403 status is `Api`, since the key is valid but has no permission for the request.
+  - `RateLimit`: a 429 status.
+- **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
+  feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
+  8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
+  the new `SecEdgarError::SuccessionGap`, naming the CIK, the notice and its filing date. It used
+  to return only the releases since the succession, which looked complete. Retry with the
+  predecessor's CIK added, or with the range starting on the notice's filing date.
+
+- **Alpaca option snapshots hold their quote, trade and implied volatility** (`rustrade-data`,
+  #1376). `AlpacaOptionSnapshot`'s `latest_quote`, `latest_trade` and `implied_volatility`, and
+  `greeks().implied_volatility`, were always `None`: the fields were read under names Alpaca does
+  not send. A serialised snapshot now also keeps its Greeks, under a new `greeks` key, where they
+  were dropped. One stored without the key still loads.
+- **`AlpacaOptionsClient::fetch_chain_snapshots` returns the whole option chain** (`rustrade-data`,
+  #1373). It returned only the contracts that expire before the upcoming weekend, and nothing when
+  there were none, because it listed the contracts with no expiration range and Alpaca then applies
+  that one. It now reads Alpaca's option chain endpoint. Expect far more snapshots (over 12,000 for
+  SPY, in 13 requests), and an API error instead of an empty result for an underlying Alpaca does
+  not know. `fetch_contracts` still has Alpaca's default range, now documented.
+- **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
+  Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
+  messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
+  sending request for url (..)", or "HTTP request timed out" for a `SocketError`'s timeout. The cause
+  (a timeout, a refused connection, a failed TLS handshake) now follows.
+- **`SocketError` and `IbkrFlexError::Http` return the error they hold from `source()`**
+  (`rustrade-integration`, `rustrade-data`, #1348), so code that walks the chain finds the
+  `reqwest`, `serde_json` or `prost` error, or the boxed WebSocket one
+  (`Box<tungstenite::Error>`). Their own messages, and those of `SocketError::QueryParams`,
+  `UrlEncoded` and `UrlParse`, no longer include that error's text: "HTTP error" where it was "HTTP
+  error: error sending request for url (..)". To print the causes too, use the new
+  `SocketError::message_with_causes`, or `rustrade_integration::error::message_with_causes` for any
+  error. A `DataError` or `ConnectivityError` made from a `SocketError` still says why, and the
+  latter now includes a failed request's cause.
+
+- **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
+  #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
+  `ConnectionFailed` was reported as `OrderError::Rejected`, and an open then dropped its order-id
+  mapping, though ibapi says a closed socket fails a pending write with `Shutdown`: the order may be
+  live, and its status and fills could no longer be matched to it. Sends are now classified by
+  whether ibapi wrote them. One refused unwritten while ibapi restores the connection
+  (`Reconnecting`) is a transient `Connectivity` error, or for an open `NotPlaced(NotSent)`; one
+  refused unwritten for another reason stays `Rejected`. One that may have been written is
+  `Connectivity` with its outcome unknown: `Closed` (not transient) for `Shutdown` and
+  `ConnectionFailed`, `Timeout` for a timeout (was `Rejected`), and `Socket` otherwise. A send
+  refused after the client shut down reports `Closed` too, since ibapi answers it with the same
+  error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
+  `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+- **BREAKING: IBKR balances can be read more than twice on a connection** (`rustrade-execution`,
+  feature `ibkr`, #1353). `fetch_balances` and `account_snapshot` made an account summary request
+  for each read. IB allows two per connection and does not act on the cancel `ibapi` sends for one,
+  so the third read and every later one failed with IB error 322 until the client reconnected. The
+  balances now come from IB's account updates, two requests for each account the login manages. The
+  read fails with `UnindexedClientError::Internal` if IB lists no cash balance for any one of the
+  accounts, where it returned the balances it had, or none. `BalanceAggregator::process` is replaced by
+  `process_ledger` and `process_account`, which take `ibapi`'s `AccountMultiValue`.
+- **The IBKR client reads balances from a Gateway that prefixes its ledger tags**
+  (`rustrade-execution`, feature `ibkr`, #1351). TWS and IB Gateway have an API setting, "Prepend
+  '$LEDGER-' prefix to per-currency account values", that renames an account's
+  per-currency values. With it on, `fetch_balances` and `account_snapshot` recognised none of them
+  and answered with no balances, as if the account held no cash. Both forms are read now.
+- **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
+  (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
+  IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
+  reports IB sends the quantity left unfilled there, not the size ordered. A 1000-share order
+  cancelled after 600 filled was reported with quantity 400. The size is now `totalQuantity +
+  filledQuantity`. A filled order, and one cancelled unfilled, came out right before and still do.
+- **A Binance order no longer waits for its symbol's rules to refresh** (`rustrade-execution`,
+  feature `binance`, #1266). With `pre_send_rules` enforced, an order that found the rules an hour
+  old reloaded them before it was sent, and near the request-weight limit that read waited for the
+  minute to end. It now uses the rules held, up to 24 hours old, while one refresh runs in the
+  background. Until the refresh lands, an order can be checked against rules Binance has since
+  changed, and one that breaks only the old rule is refused unsent. An order with no usable rules
+  still waits for them, now for at most 5 s and not for the pause near the limit; past that it is
+  sent unchecked with a warning, as after a failed load. One symbol's load no longer holds up
+  another's first order.
+- **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
+  answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
+  answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as
+  `BinanceDataError::Api { status: 403, .. }` and started no cooldown, so other clients sharing its
+  weight pool kept sending. It now treats a `403` as it treats a `429`: it holds the pool for the
+  `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
+  start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
+  never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+- **A cross margin account restored without a liquidation setting borrows again**
+  (`rustrade-execution`, #1369). A `SimulatedVenue` snapshot taken during a liquidation, restored
+  with a `SpotMarginConfig` that sets none, stayed "being liquidated" for good and refused every
+  loan. The restore now ends the liquidation, and drops an outstanding margin call.
+- **A simulated venue no longer prices against an L1 book the market has moved past** (`rustrade`,
+  #1285). On a feed that turns from quotes to bars, `DefaultInstrumentMarketData::market_snapshot`
+  passed the last book's bid and ask through, however old, beside a newer candle's close. Under
+  `SimFillConfig::BidAsk`, and in marketability and post-only checks, a simulated venue then priced
+  against a book that might be days older than the price it marked positions at. Now, when the
+  newest input is a candle with no usable spread and its close falls outside the older book's bid
+  and ask, the snapshot drops both sides: a taker fills at the close, and the venue reads the book's
+  depth as unknown. A book that still brackets the close keeps its sides, however old, since a quiet
+  book can stay right, and on a connector that stamps its book from the host clock, a candle can
+  close after a book that is still current. A drop is logged as a warning, rate-limited, when the
+  candle or the book that causes it arrives.
+- **A newer one-sided L1 book keeps its side beside an older candle's spread** (`rustrade`, #1293).
+  `DefaultInstrumentMarketData::market_snapshot` took both sides from a candle's `spread` whenever
+  the candle was the newest price input, and ranked a book against the candle only through the
+  book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
+  only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
+  lacked filled in from it. A book stamped at or after the close now gives the sides even with one
+  side or neither: a side it has stands, and a side it lacks stays missing. A simulated venue
+  gives a taker on the missing side no price (#1294).
+
 ## [0.25.0] - 2026-12-15
 
 ### Added

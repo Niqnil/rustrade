@@ -43,7 +43,7 @@
 //! };
 //!
 //! let fetched = client.fetch_historical_ticks(request).await?;
-//! let trades = fetched.ticks; // `fetched.truncation_error` flags a confirmed short read
+//! let trades = fetched.ticks;
 //! ```
 //!
 //! # Why Vec Instead of Stream
@@ -57,7 +57,10 @@
 //!
 //! [`IbkrMarketStream`]: super::IbkrMarketStream
 
-use super::options::{OptionChainEntry, OptionGreeks};
+use super::{
+    connect,
+    options::{OptionChainEntry, OptionGreeks},
+};
 use crate::{
     books::Level,
     error::DataError,
@@ -69,16 +72,20 @@ use crate::{
     },
 };
 use ibapi::{
-    client::blocking::Client,
+    client::blocking::{Client, Subscription},
     contracts::{Contract, OptionChain, SecurityType},
     market_data::{
         IgnoreSize, TradingHours,
-        historical::{BarSize, Duration, TickBidAsk, TickLast, TickSubscription, WhatToShow},
+        historical::{
+            BarSize, Duration, HistoricalTicksBuilder, TickBidAsk, TickLast, WhatToShow,
+            tick_anchor::TickAnchor,
+        },
     },
-    subscriptions::{Subscription, SubscriptionItem},
+    subscriptions::SubscriptionItem,
 };
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use smol_str::format_smolstr;
 use std::{
     hash::{Hash, Hasher},
@@ -113,7 +120,7 @@ pub struct IbkrHistoricalData {
 /// How [`IbkrHistoricalData::connect_with`] sets up its connection.
 ///
 /// Build it with [`default`](Self::default) and the `with_*` setters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct IbkrHistoricalDataConfig {
     /// How long each [`IbkrHistoricalData`] request waits for IB's complete answer before it
@@ -125,10 +132,10 @@ pub struct IbkrHistoricalDataConfig {
     /// [`calculate_implied_volatility`](IbkrHistoricalData::calculate_implied_volatility) and
     /// [`fetch_option_chain`](IbkrHistoricalData::fetch_option_chain).
     ///
-    /// The bound covers the whole call, from when it is made. For the candle and calculator
+    /// The bound covers the whole call, from when it is made. For the candle, tick and calculator
     /// requests it also covers a wait for the connection to come back and the request to be
-    /// resent after it drops. A request that runs out of time fails whole: the ticks or chain
-    /// entries received before then are not returned.
+    /// resent after it drops. A request that runs out of time fails whole: the chain entries
+    /// received before then are not returned.
     ///
     /// Without a bound, a call IB never answers never returns, and a candle or calculator call
     /// caught by a dropped connection waits through every reconnect attempt. Either way it holds
@@ -137,6 +144,8 @@ pub struct IbkrHistoricalDataConfig {
     /// Defaults to [`DEFAULT_REQUEST_TIMEOUT`](Self::DEFAULT_REQUEST_TIMEOUT). A long window or a
     /// cold historical data server can make IB slow to answer, so raise it for large fetches.
     pub request_timeout: Option<StdDuration>,
+    /// Set through [`Self::with_network`], which refuses what the connection cannot apply.
+    network: NetworkOptions,
 }
 
 impl IbkrHistoricalDataConfig {
@@ -147,7 +156,38 @@ impl IbkrHistoricalDataConfig {
     /// [`IbkrHistoricalData::connect_with`] fail.
     #[must_use]
     pub fn with_request_timeout(self, request_timeout: Option<StdDuration>) -> Self {
-        Self { request_timeout }
+        Self {
+            request_timeout,
+            ..self
+        }
+    }
+
+    /// This config making the connection to TWS/Gateway as `network` says. The options replace
+    /// any set before.
+    ///
+    /// - **Local address**: the connection is made from it, for a Gateway that accepts API clients
+    ///   only from listed addresses, a reconnect after a drop included; see
+    ///   [`NetworkOptions::with_local_address`] for the address family rule. The host's addresses
+    ///   are tried one after another, not raced.
+    /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
+    ///   limit; it is divided between the host's addresses to try (only those of the local
+    ///   address's family, when one is set). It does not bound resolving the host or the
+    ///   IB API handshake that follows.
+    ///
+    /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
+    /// `ibapi` opens the connection itself.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
+    /// apply: [`Tls`](rustrade_integration::protocol::network::NetworkOption::Tls).
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, UnsupportedNetworkOption> {
+        connect::ensure_supported(&network)?;
+        Ok(Self { network, ..self })
+    }
+
+    /// The network options of the connection to TWS/Gateway ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 }
 
@@ -155,6 +195,7 @@ impl Default for IbkrHistoricalDataConfig {
     fn default() -> Self {
         Self {
             request_timeout: Some(Self::DEFAULT_REQUEST_TIMEOUT),
+            network: NetworkOptions::default(),
         }
     }
 }
@@ -186,7 +227,8 @@ impl IbkrHistoricalData {
     /// # Errors
     ///
     /// [`DataError::Socket`] if the connection fails, or if `config` has a zero
-    /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout).
+    /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout), or if `url` is not
+    /// `host:port` while `config` sets a network option.
     pub fn connect_with(
         url: &str,
         client_id: i32,
@@ -199,10 +241,12 @@ impl IbkrHistoricalData {
             "Connecting to IB for historical data"
         );
 
-        let builder = Client::builder().address(url).client_id(client_id);
+        let builder = connect::dial(Client::builder(), url, &config.network)?.client_id(client_id);
+        // Without a bound `ibapi` applies its own (30 minutes for a download, 30 seconds for a
+        // calculation), so `None` asks it to wait without a limit, as documented.
         let builder = match config.request_timeout {
             Some(timeout) => builder.one_shot_timeout(timeout),
-            None => builder,
+            None => builder.no_one_shot_timeout(),
         };
         let client = builder
             .connect()
@@ -218,16 +262,20 @@ impl IbkrHistoricalData {
     ///
     /// # Request timeout
     ///
-    /// The caller sets the timeout of the candle and calculator requests
+    /// The caller sets the timeout of the candle, tick and calculator requests
     /// ([`fetch_candles`](Self::fetch_candles),
+    /// [`fetch_historical_ticks`](Self::fetch_historical_ticks),
+    /// [`fetch_historical_bid_ask`](Self::fetch_historical_bid_ask),
     /// [`calculate_theoretical_greeks`](Self::calculate_theoretical_greeks),
     /// [`calculate_implied_volatility`](Self::calculate_implied_volatility)): the client's own
     /// `ibapi` `one_shot_timeout` (`Client::builder().one_shot_timeout(..)`) bounds them. A
-    /// client built without one, such as one from `Client::connect`, leaves them without a
-    /// limit: see [`IbkrHistoricalDataConfig::request_timeout`] for what that risks.
+    /// client built without one, such as one from `Client::connect`, bounds them by `ibapi`'s
+    /// defaults: 30 minutes for a download, 30 seconds for a calculation. One built with
+    /// `no_one_shot_timeout()` leaves them without a limit: see
+    /// [`IbkrHistoricalDataConfig::request_timeout`] for what that risks.
     ///
-    /// The tick and option chain requests, which `one_shot_timeout` does not cover, are bounded
-    /// by [`IbkrHistoricalDataConfig::DEFAULT_REQUEST_TIMEOUT`]. Use
+    /// The option chain request, which `one_shot_timeout` does not cover, is bounded by
+    /// [`IbkrHistoricalDataConfig::DEFAULT_REQUEST_TIMEOUT`]. Use
     /// [`connect_with`](Self::connect_with) to set one timeout for every request.
     ///
     /// # Shared Connection Hazards
@@ -324,20 +372,17 @@ impl IbkrHistoricalData {
                 TradingHours::Extended
             };
 
-            // ibapi 3.x: historical bars are requested via a builder. `ending` is
-            // optional — omitting it anchors the window at the current time, matching
-            // the previous `end_date: None` behavior.
-            let mut builder = client
+            // Without an end date, the window ends now.
+            let builder = client
                 .historical_data(&request.contract, request.bar_size)
                 .what_to_show(request.what_to_show)
                 .duration(request.duration)
                 .trading_hours(trading_hours);
-            if let Some(end_date) = request.end_date {
-                builder = builder.ending(offset_from_utc(end_date));
+            let historical_data = match request.end_date {
+                Some(end_date) => builder.ending(offset_from_utc(end_date)).fetch(),
+                None => builder.fetch(),
             }
-            let historical_data = builder
-                .fetch()
-                .map_err(|e| request_error("fetch_candles", e))?;
+            .map_err(|e| request_error("fetch_candles", e))?;
 
             let mut candles = Vec::with_capacity(historical_data.bars.len());
             for bar in &historical_data.bars {
@@ -370,9 +415,8 @@ impl IbkrHistoricalData {
     ///
     /// # Returns
     ///
-    /// A [`HistoricalTicks`] carrying the trades in chronological order plus a
-    /// `truncation_error` flag. Invalid ticks (non-finite prices) are filtered
-    /// out with a warning.
+    /// A [`HistoricalTicks`] carrying the trades in chronological order. Invalid
+    /// ticks (non-finite prices) are filtered out with a warning.
     ///
     /// # Errors
     ///
@@ -391,15 +435,20 @@ impl IbkrHistoricalData {
     ///   identical `(timestamp, price, size)` may collide across batches.
     ///   IB timestamps have only 1-second resolution and IB provides no
     ///   native unique identifier.
-    /// - A mid-stream IB API error is surfaced two ways: ibapi 3.1+ yields it as
-    ///   an `Err` on the tick iterator, so this method logs a `warn!`, ends
-    ///   iteration, and sets [`HistoricalTicks::truncation_error`] on the
-    ///   returned value (the ticks received before the error are still returned).
-    ///   Separately, this method also emits a `warn!` when the number of raw ticks
-    ///   received is less than `request.number_of_ticks`. Because a short batch is
-    ///   also a normal end-of-data signal, treat that warning as a flag for
-    ///   investigation (or a prompt to paginate), **not** as proof of an error;
-    ///   `truncation_error.is_some()` is the authoritative signal for a confirmed error.
+    /// - IB answers with all its ticks at once. An IB error, or a connection
+    ///   that drops before the answer is complete, fails the request whole, so
+    ///   the ticks returned are never cut short. A `warn!` is
+    ///   logged when IB sent fewer ticks than `request.number_of_ticks`: usually
+    ///   the end of the available history, so a prompt to paginate rather than
+    ///   a sign of an error.
+    /// - Anchored at `request.start` if it is set, else at `request.end`. IB
+    ///   answers a request given both from its start alone, so the end of such a
+    ///   request is not sent.
+    /// - A `number_of_ticks` outside 1-1000 fails with `DataError::Socket`,
+    ///   nothing sent.
+    /// - `ibapi` reads a size TWS did not send as `0.0`, so such a trade has a
+    ///   zero amount rather than being dropped. TWS sent a size on every
+    ///   historical tick probed.
     pub async fn fetch_historical_ticks(
         &self,
         request: HistoricalTickRequest,
@@ -410,7 +459,6 @@ impl IbkrHistoricalData {
             ));
         }
 
-        let deadline = deadline(self.request_timeout);
         let client = self.client.clone();
         let symbol = request.contract.symbol.clone();
 
@@ -421,50 +469,20 @@ impl IbkrHistoricalData {
         );
 
         let fetched = tokio::task::spawn_blocking(move || {
-            let trading_hours = if request.regular_trading_hours_only {
-                TradingHours::Regular
-            } else {
-                TradingHours::Extended
-            };
-
-            // ibapi 3.x: historical ticks use a builder; the tick type is selected
-            // by the terminal method (`.trade()` here). At least one of
-            // `starting`/`ending` is required (validated above).
-            let mut builder = client
-                .historical_ticks(&request.contract, request.number_of_ticks)
-                .trading_hours(trading_hours);
-            if let Some(start) = request.start {
-                builder = builder.starting(offset_from_utc(start));
-            }
-            if let Some(end) = request.end {
-                builder = builder.ending(offset_from_utc(end));
-            }
-            let subscription = builder
-                .trade()
-                .map_err(|e| DataError::Socket(format!("fetch_historical_ticks: {e}")))?;
-
-            // ibapi 3.1+ wraps tick items in a `SubscriptionItem` envelope and
-            // surfaces mid-stream IB errors as `Err` on the iterator (3.0.1 dropped
-            // them silently). `DataUntil` filters non-fatal notices (logged at
-            // `warn!`) and yields `Result<TickLast, Error>` until the deadline;
-            // `collect_ticks` drains it, stops at the first `Err`, and records the reason.
-            let mut data = DataUntil::new(&subscription, deadline, "fetch_historical_ticks");
-            let fetched = collect_ticks(
-                &mut data,
-                request.contract.symbol.0.as_str(),
+            let operation = "fetch_historical_ticks";
+            let ticks =
+                tick_reply(&client, &request, Trades).map_err(|e| request_error(operation, e))?;
+            warn_if_short_tick_fetch(
+                &request.contract.symbol.0,
+                ticks.len(),
                 request.number_of_ticks,
-                tick_last_to_public_trade,
-                |e| {
-                    warn!(
-                        symbol = %request.contract.symbol.0,
-                        error = %e,
-                        "Historical trade tick stream ended with an IB error; \
-                         results may be truncated"
-                    );
-                },
             );
-            data.timed_out()?;
-            Ok::<_, DataError>(fetched)
+            let trades = ticks
+                .iter()
+                .enumerate()
+                .filter_map(|(seq, tick)| tick_last_to_public_trade(tick, seq))
+                .collect();
+            Ok::<_, DataError>(HistoricalTicks { ticks: trades })
         })
         .await
         .map_err(|e| {
@@ -478,7 +496,6 @@ impl IbkrHistoricalData {
         debug!(
             symbol = %symbol,
             count = fetched.ticks.len(),
-            truncation_error = ?fetched.truncation_error,
             "Received historical trade ticks"
         );
 
@@ -492,13 +509,13 @@ impl IbkrHistoricalData {
     /// # Arguments
     ///
     /// * `request` - Historical tick request parameters
-    /// * `ignore_size` - If true, return ticks even when size is zero
+    /// * `ignore_size` - If true, IB leaves out the updates that change only a size; every
+    ///   tick still carries its sizes
     ///
     /// # Returns
     ///
-    /// A [`HistoricalTicks`] carrying the L1 quotes in chronological order plus a
-    /// `truncation_error` flag. Invalid ticks (non-finite prices) are filtered
-    /// out with a warning.
+    /// A [`HistoricalTicks`] carrying the L1 quotes in chronological order.
+    /// Invalid ticks (non-finite prices) are filtered out with a warning.
     ///
     /// # Errors
     ///
@@ -511,15 +528,20 @@ impl IbkrHistoricalData {
     ///
     /// - Maximum 1000 ticks per request (IB limit)
     /// - For larger ranges, paginate using last tick's timestamp as new `start`
-    /// - A mid-stream IB API error is surfaced two ways: ibapi 3.1+ yields it as
-    ///   an `Err` on the tick iterator, so this method logs a `warn!`, ends
-    ///   iteration, and sets [`HistoricalTicks::truncation_error`] on the
-    ///   returned value (the ticks received before the error are still returned).
-    ///   Separately, this method also emits a `warn!` when the number of raw ticks
-    ///   received is less than `request.number_of_ticks`. Because a short batch is
-    ///   also a normal end-of-data signal, treat that warning as a flag for
-    ///   investigation (or a prompt to paginate), **not** as proof of an error;
-    ///   `truncation_error.is_some()` is the authoritative signal for a confirmed error.
+    /// - IB answers with all its ticks at once. An IB error, or a connection
+    ///   that drops before the answer is complete, fails the request whole, so
+    ///   the ticks returned are never cut short. A `warn!` is
+    ///   logged when IB sent fewer ticks than `request.number_of_ticks`: usually
+    ///   the end of the available history, so a prompt to paginate rather than
+    ///   a sign of an error.
+    /// - Anchored at `request.start` if it is set, else at `request.end`. IB
+    ///   answers a request given both from its start alone, so the end of such a
+    ///   request is not sent.
+    /// - A `number_of_ticks` outside 1-1000 fails with `DataError::Socket`,
+    ///   nothing sent.
+    /// - `ibapi` reads a size TWS did not send as `0.0`, so such a quote has a
+    ///   zero-size level rather than being dropped. TWS sent both sizes on
+    ///   every historical bid/ask tick probed, with `ignore_size` or without.
     pub async fn fetch_historical_bid_ask(
         &self,
         request: HistoricalTickRequest,
@@ -531,7 +553,6 @@ impl IbkrHistoricalData {
             ));
         }
 
-        let deadline = deadline(self.request_timeout);
         let client = self.client.clone();
         let symbol = request.contract.symbol.clone();
 
@@ -543,55 +564,24 @@ impl IbkrHistoricalData {
         );
 
         let fetched = tokio::task::spawn_blocking(move || {
-            let trading_hours = if request.regular_trading_hours_only {
-                TradingHours::Regular
-            } else {
-                TradingHours::Extended
-            };
-
-            // ibapi 3.x: same builder as trades, with `.bid_ask(IgnoreSize)` as the
-            // terminal. At least one of `starting`/`ending` is required (validated above).
-            let mut builder = client
-                .historical_ticks(&request.contract, request.number_of_ticks)
-                .trading_hours(trading_hours);
-            if let Some(start) = request.start {
-                builder = builder.starting(offset_from_utc(start));
-            }
-            if let Some(end) = request.end {
-                builder = builder.ending(offset_from_utc(end));
-            }
+            let operation = "fetch_historical_bid_ask";
             let ignore_size = if ignore_size {
                 IgnoreSize::Yes
             } else {
                 IgnoreSize::No
             };
-            let subscription = builder
-                .bid_ask(ignore_size)
-                .map_err(|e| DataError::Socket(format!("fetch_historical_bid_ask: {e}")))?;
-
-            // ibapi 3.1+ wraps tick items in a `SubscriptionItem` envelope and
-            // surfaces mid-stream IB errors as `Err` on the iterator (3.0.1 dropped
-            // them silently). `DataUntil` filters non-fatal notices (logged at
-            // `warn!`) and yields `Result<TickBidAsk, Error>` until the deadline;
-            // `collect_ticks` drains it, stops at the first `Err`, and records the
-            // reason. The bid/ask decode needs no sequence index, so `seq` is ignored.
-            let mut data = DataUntil::new(&subscription, deadline, "fetch_historical_bid_ask");
-            let fetched = collect_ticks(
-                &mut data,
-                request.contract.symbol.0.as_str(),
+            let ticks = tick_reply(&client, &request, BidAsk(ignore_size))
+                .map_err(|e| request_error(operation, e))?;
+            warn_if_short_tick_fetch(
+                &request.contract.symbol.0,
+                ticks.len(),
                 request.number_of_ticks,
-                |tick, _seq| tick_bid_ask_to_order_book_l1(tick),
-                |e| {
-                    warn!(
-                        symbol = %request.contract.symbol.0,
-                        error = %e,
-                        "Historical bid/ask tick stream ended with an IB error; \
-                         results may be truncated"
-                    );
-                },
             );
-            data.timed_out()?;
-            Ok::<_, DataError>(fetched)
+            let quotes = ticks
+                .iter()
+                .filter_map(tick_bid_ask_to_order_book_l1)
+                .collect();
+            Ok::<_, DataError>(HistoricalTicks { ticks: quotes })
         })
         .await
         .map_err(|e| {
@@ -605,7 +595,6 @@ impl IbkrHistoricalData {
         debug!(
             symbol = %symbol,
             count = fetched.ticks.len(),
-            truncation_error = ?fetched.truncation_error,
             "Received historical bid/ask ticks"
         );
 
@@ -783,12 +772,12 @@ impl IbkrHistoricalData {
     /// # Arguments
     ///
     /// * `symbol` - Underlying symbol (e.g., "AAPL")
-    /// * `exchange` - TWS's `fut_fop_exchange` filter, which narrows the chain
-    ///   to a *futures* options exchange. Pass `None` for every underlying that
-    ///   is not a future: TWS then returns one entry per listing exchange.
-    ///   Naming a routing exchange — `Some("SMART")` included — filters the
-    ///   result to zero rows. Only pass `Some(..)` for a futures underlying,
-    ///   e.g. `Some("CME")`.
+    /// * `exchange` - A futures underlying's exchange, e.g. `Some("CME")`, which
+    ///   TWS requires for a future (it refuses a futures request without one).
+    ///   Pass `None` for every underlying that is not a future: TWS then returns
+    ///   one entry per listing exchange. An exchange named for any other
+    ///   underlying is refused with `DataError::Socket`, nothing sent: TWS
+    ///   answered such a request with an empty chain.
     /// * `security_type` - Type of underlying (typically `SecurityType::Stock`)
     /// * `contract_id` - IB contract ID of the underlying. Must be a valid
     ///   conId; IBKR's `reqSecDefOptParams` rejects `0` with
@@ -802,7 +791,10 @@ impl IbkrHistoricalData {
     ///
     /// # Errors
     ///
-    /// Returns `DataError::Socket` if IB rejects the request up front.
+    /// Returns `DataError::Socket` if IB rejects the request up front, and with nothing sent
+    /// when `exchange` is set for an underlying other than a future: the exchange names a
+    /// futures underlying's exchange, and IB answers any other underlying's request that names
+    /// one with an empty chain.
     ///
     /// [`DataError::RequestTimeout`] if IB gives no complete answer within the connection's
     /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout).
@@ -813,9 +805,7 @@ impl IbkrHistoricalData {
     /// disconnect) does **not** discard the entries already decoded: each entry
     /// is built from one complete IB message, so every received entry is valid
     /// in isolation. This method logs a `warn!`, ends enumeration, and sets
-    /// [`OptionChainResult::truncation_error`] on the returned value — the
-    /// same contract as [`fetch_historical_ticks`](Self::fetch_historical_ticks).
-    /// Check `truncation_error.is_none()` before treating the entry list as the
+    /// [`OptionChainResult::truncation_error`] on the returned value. Check `truncation_error.is_none()` before treating the entry list as the
     /// complete chain catalog.
     ///
     /// # Example
@@ -842,6 +832,7 @@ impl IbkrHistoricalData {
         security_type: SecurityType,
         contract_id: i32,
     ) -> Result<OptionChainResult, DataError> {
+        check_option_chain_exchange(exchange, &security_type)?;
         let deadline = deadline(self.request_timeout);
         let client = self.client.clone();
         let symbol = symbol.to_string();
@@ -854,14 +845,12 @@ impl IbkrHistoricalData {
         );
 
         let chains = tokio::task::spawn_blocking(move || {
-            // ibapi 4.0: `option_chain` returns a builder and `exchange` is a
-            // setter rather than a positional argument. An unset exchange is
-            // now omitted from the wire entirely instead of being sent as an
-            // empty string; TWS treats the two identically.
-            let builder = client.option_chain(&symbol, security_type, contract_id);
+            // `check_option_chain_exchange` let an exchange through for a future only.
             let builder = match exchange.as_deref() {
-                Some(exchange) => builder.exchange(exchange),
-                None => builder,
+                Some(exchange) => {
+                    client.futures_option_chain(symbol.as_str(), contract_id, exchange)
+                }
+                None => client.option_chain(symbol.as_str(), security_type, contract_id),
             };
             let subscription = builder
                 .subscribe()
@@ -913,6 +902,25 @@ impl IbkrHistoricalData {
         })??;
 
         Ok(chains)
+    }
+}
+
+/// Refuses an option chain request naming an `exchange` for an underlying other than a future.
+///
+/// The exchange names a futures underlying's exchange. IB answers any other underlying's request
+/// that names one with an empty chain, so `ibapi` has no way to send it.
+fn check_option_chain_exchange(
+    exchange: Option<&str>,
+    security_type: &SecurityType,
+) -> Result<(), DataError> {
+    match exchange {
+        Some(exchange) if *security_type != SecurityType::Future => {
+            Err(DataError::Socket(format!(
+                "fetch_option_chain: the exchange {exchange} applies only to a futures \
+                 underlying, not a {security_type:?} one"
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1051,41 +1059,21 @@ impl HistoricalTickRequest {
 
 /// Outcome of a historical tick fetch.
 ///
-/// Wraps the collected ticks together with whether the stream was cut short by a
-/// mid-stream IB error. A short `ticks` count on its own is ambiguous — it is
-/// also the normal end-of-data signal — so
-/// [`truncation_error`](Self::truncation_error) disambiguates the *confirmed*
-/// error case, letting callers react programmatically (retry, alert, paginate)
-/// instead of parsing logs.
+/// IB answers a tick request with all its ticks at once, and a request whose
+/// answer is cut short fails whole, so the ticks are IB's complete answer.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoricalTicks<T> {
-    /// Ticks collected in chronological order, up to the point the stream ended.
+    /// Ticks in chronological order.
     ///
     /// Invalid ticks (non-finite prices) are filtered out, so this may be shorter
-    /// than the number of raw ticks IB sent.
+    /// than the number of raw ticks IB sent. It can also be shorter than the
+    /// count requested when that much history is not available.
     pub ticks: Vec<T>,
-
-    /// `Some(reason)` if a mid-stream IB error ended the stream early — `reason`
-    /// is the formatted `ibapi::Error` — meaning [`ticks`](Self::ticks) may be
-    /// incomplete. `None` on a clean end-of-data, which can still return fewer
-    /// ticks than requested when that much history simply isn't available.
-    ///
-    /// The reason is a formatted string rather than a typed error, matching this
-    /// module's existing `DataError::Socket(String)` convention: `ibapi::Error`
-    /// is `#[non_exhaustive]` and not meaningfully sub-classifiable for this use
-    /// case, so a typed wrapper would create false precision and a second point
-    /// that must be kept in sync with `ibapi`'s version. Do not match on the
-    /// string contents — treat it as human-facing detail and use `.is_some()`
-    /// for the programmatic "was it truncated?" check.
-    pub truncation_error: Option<String>,
 }
 
-/// Consumes the wrapper and iterates its [`ticks`](HistoricalTicks::ticks),
-/// discarding [`truncation_error`](HistoricalTicks::truncation_error). Lets
-/// callers that only need the data write `for tick in fetched { .. }`, matching
-/// the pre-`HistoricalTicks` `Vec<T>` ergonomics; inspect the flag before
-/// iterating when truncation matters.
+/// Consumes the wrapper and iterates its [`ticks`](HistoricalTicks::ticks), so
+/// that callers can write `for tick in fetched { .. }`.
 impl<T> IntoIterator for HistoricalTicks<T> {
     type Item = T;
     type IntoIter = std::vec::IntoIter<T>;
@@ -1120,10 +1108,11 @@ pub struct OptionChainResult {
     /// genuinely has no listed options for the requested `exchange` filter,
     /// not an error.
     ///
-    /// The reason is a formatted string rather than a typed error for the same
-    /// reasons as [`HistoricalTicks::truncation_error`]: do not match on the
-    /// string contents — treat it as human-facing detail and use `.is_some()`
-    /// as the programmatic "was this truncated?" check.
+    /// The reason is a formatted string rather than a typed error, matching this
+    /// module's `DataError::Socket(String)` convention: `ibapi::Error` is
+    /// `#[non_exhaustive]` and not meaningfully sub-classifiable here. Do not
+    /// match on the string contents — treat it as human-facing detail and use
+    /// `.is_some()` as the programmatic "was this truncated?" check.
     pub truncation_error: Option<String>,
 }
 
@@ -1177,8 +1166,6 @@ macro_rules! timed_items {
     };
 }
 
-timed_items!(TickSubscription<TickLast>, TickLast);
-timed_items!(TickSubscription<TickBidAsk>, TickBidAsk);
 timed_items!(Subscription<OptionChain>, OptionChain);
 
 /// The data items of a subscription, read until it ends or `deadline` passes.
@@ -1265,6 +1252,8 @@ impl<S: TimedItems> Iterator for DataUntil<'_, S> {
                         "IB notice during a historical request"
                     );
                 }
+                // Items were lost, so the answer is incomplete.
+                Ok(SubscriptionItem::Gap(gap)) => return Some(Err(ibapi::Error::Gap(gap))),
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -1272,16 +1261,13 @@ impl<S: TimedItems> Iterator for DataUntil<'_, S> {
 }
 
 /// Drain a subscription iterator, stopping at the first `Err` yielded by
-/// `iter`. Shared by `collect_ticks` and `fetch_option_chain` — both consume
-/// the same `Subscription`/`iter_data()` machinery, whose `Err` is a genuine
-/// mid-stream failure, not a warning-level notice (`iter_data()` already
-/// filters non-fatal notices).
+/// `iter`, for `fetch_option_chain`. The iterator is a [`DataUntil`], which
+/// skips non-fatal notices, so its `Err` is a genuine mid-stream failure.
 ///
 /// `map(&raw, seq)` decodes/validates a raw item; `seq` is the zero-based
-/// index among *raw* items received so far (gaps from rejected items are not
-/// reflected in `seq`, matching the numbering `tick_last_to_public_trade` uses
-/// for ID generation). Returning `None` from `map` silently drops an invalid
-/// item — a data-quality filter that does **not** count as truncation.
+/// index among *raw* items received so far. Returning `None` from `map`
+/// silently drops an invalid item — a data-quality filter that does **not**
+/// count as truncation.
 ///
 /// `on_error(&err)` runs exactly once, when `iter` yields `Err`, so callers
 /// can log a stream-specific message before this function records the
@@ -1304,8 +1290,8 @@ fn drain_until_error<Raw, Out>(
         let raw = match item {
             Ok(raw) => raw,
             // A timeout stops the drain without `on_error`'s truncation message. The reason is
-            // still recorded, so `collect_ticks` skips its short-fetch warning, but no caller
-            // returns it: each fails the whole request through `DataUntil::timed_out`.
+            // still recorded, but the caller does not return it: it fails the whole request
+            // through `DataUntil::timed_out`.
             Err(ibapi::Error::Timeout) => {
                 truncation_error = Some(ibapi::Error::Timeout.to_string());
                 break;
@@ -1325,44 +1311,102 @@ fn drain_until_error<Raw, Out>(
     (items, received, truncation_error)
 }
 
-/// Drain a tick iterator into a `HistoricalTicks<Out>` via
-/// [`drain_until_error`], layering the tick-specific short-fetch heuristic on
-/// top: the generic warning (`warn_if_short_tick_fetch`) fires only on a clean
-/// end-of-data — never alongside a confirmed truncation — so call sites no
-/// longer need to guard against a double warning themselves.
-fn collect_ticks<Raw, Out>(
-    iter: impl Iterator<Item = Result<Raw, ibapi::Error>>,
-    symbol: &str,
-    requested: i32,
-    map: impl FnMut(&Raw, usize) -> Option<Out>,
-    on_error: impl FnOnce(&ibapi::Error),
-) -> HistoricalTicks<Out> {
-    // Pre-size to the requested count (IB caps this at 1000); a mid-stream error
-    // or short end-of-data only ever leaves this over-allocated, never under.
-    let capacity = usize::try_from(requested).unwrap_or(0);
-    let (ticks, received, truncation_error) = drain_until_error(iter, capacity, map, on_error);
+/// Which ticks a historical tick request asks for: the terminal it ends with.
+trait TickTerminal {
+    type Tick;
+    /// Send the anchored request `builder` and wait for IB's complete answer.
+    fn fetch<A: TickAnchor>(
+        &self,
+        builder: HistoricalTicksBuilder<'_, Client, A>,
+    ) -> Result<Vec<Self::Tick>, ibapi::Error>;
+}
 
-    // Only run the ambiguous short-batch heuristic when the stream ended
-    // gracefully; a confirmed truncation is already recorded and logged above.
-    if truncation_error.is_none() {
-        warn_if_short_tick_fetch(symbol, received, requested);
+/// Trades.
+struct Trades;
+
+impl TickTerminal for Trades {
+    type Tick = TickLast;
+    fn fetch<A: TickAnchor>(
+        &self,
+        builder: HistoricalTicksBuilder<'_, Client, A>,
+    ) -> Result<Vec<TickLast>, ibapi::Error> {
+        builder.last()
     }
+}
 
-    HistoricalTicks {
-        ticks,
-        truncation_error,
+/// Bid/ask quotes.
+struct BidAsk(IgnoreSize);
+
+impl TickTerminal for BidAsk {
+    type Tick = TickBidAsk;
+    fn fetch<A: TickAnchor>(
+        &self,
+        builder: HistoricalTicksBuilder<'_, Client, A>,
+    ) -> Result<Vec<TickBidAsk>, ibapi::Error> {
+        builder.bid_ask(self.0)
+    }
+}
+
+/// Where a historical tick request is anchored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickAnchorAt {
+    /// Ticks forward from this time.
+    Start(Timestamp),
+    /// Ticks back from this time.
+    End(Timestamp),
+}
+
+/// Where `request` is anchored: at its `start` if it has one, else at its `end`; `None` without
+/// either. IB answers a request given both from its start alone, so the end of such a request is
+/// not sent.
+fn tick_anchor(request: &HistoricalTickRequest) -> Option<TickAnchorAt> {
+    match (request.start, request.end) {
+        (Some(start), _) => Some(TickAnchorAt::Start(start)),
+        (None, Some(end)) => Some(TickAnchorAt::End(end)),
+        (None, None) => None,
+    }
+}
+
+/// IB's complete answer to `request` for the ticks `terminal` names, anchored as [`tick_anchor`]
+/// says.
+///
+/// A count outside 1-1000 fails with `ibapi`'s validation error, with nothing sent; so does a
+/// request with neither a start nor an end.
+fn tick_reply<T: TickTerminal>(
+    client: &Client,
+    request: &HistoricalTickRequest,
+    terminal: T,
+) -> Result<Vec<T::Tick>, ibapi::Error> {
+    let trading_hours = if request.regular_trading_hours_only {
+        TradingHours::Regular
+    } else {
+        TradingHours::Extended
+    };
+    // A negative count reads as 0, which `ibapi` refuses as it refuses any count outside 1-1000.
+    let count = usize::try_from(request.number_of_ticks).unwrap_or(0);
+    let builder = client
+        .historical_ticks(&request.contract)
+        .trading_hours(trading_hours);
+    match tick_anchor(request) {
+        Some(TickAnchorAt::Start(start)) => {
+            terminal.fetch(builder.starting(offset_from_utc(start)).count(count))
+        }
+        Some(TickAnchorAt::End(end)) => {
+            terminal.fetch(builder.ending(offset_from_utc(end)).count(count))
+        }
+        None => Err(ibapi::Error::InvalidArgument(
+            "a historical tick request needs a start or an end".to_owned(),
+        )),
     }
 }
 
 /// Warn when a historical tick fetch returned fewer raw ticks than requested.
 ///
-/// With ibapi 3.1+, an explicit mid-stream IB error is surfaced as an `Err` on
-/// the tick iterator and logged separately by the fetch loop. This warning
-/// therefore covers the *residual* ambiguous case: the stream ended gracefully
-/// (end-of-data) with fewer than `requested` ticks, which is indistinguishable
-/// through the public API from a genuine end-of-data within the requested range.
+/// IB answers a tick request whole, and an error fails the request, so a short
+/// answer is IB's complete one: usually the end of the available history within
+/// the requested range.
 ///
-/// This is therefore a **best-effort, flag-for-investigation** signal, **not** a
+/// This is a **best-effort, flag-for-investigation** signal, **not** a
 /// precise error indicator: it fires on every legitimately short batch (e.g. the
 /// available history ends before `requested` ticks) as well as on truncation.
 /// Callers needing completeness guarantees should treat it as a prompt to retry
@@ -1399,18 +1443,13 @@ fn warn_if_short_tick_fetch(symbol: &str, received: usize, requested: i32) {
 ///
 /// # Returns
 ///
-/// Returns `None` if the price is non-finite, or if the tick carries no usable
-/// size (invalid data from IB — see the note on sizes below).
+/// Returns `None` if the price or the size is non-finite (invalid data from IB).
 ///
-/// # Sizes are optional as of ibapi 4.0
+/// # Sizes
 ///
-/// `TickLast::size` is `Option<f64>`, not `i32`. `None` means TWS sent no value
-/// at all — the field was absent, empty, or one of TWS's "unset" sentinels —
-/// which is distinct from a real `Some(0.0)`. [`PublicTrade`] has no encoding
-/// for "size unknown", and substituting zero would reintroduce exactly the
-/// silent data loss the `Option<f64>` change fixed, so such a tick is dropped
-/// with a `warn!` rather than fabricated. Fractional sizes (crypto, fractional
-/// shares) now survive: the old `i32` decode truncated `0.5` to `0`.
+/// `ibapi` reads a size TWS did not send as `0.0`, so such a tick has a zero amount. TWS sent a
+/// size on every historical tick `ibapi`'s maintainers probed. Fractional sizes (crypto,
+/// fractional shares) are kept.
 fn tick_last_to_public_trade(tick: &TickLast, seq: usize) -> Option<PublicTrade> {
     if !tick.price.is_finite() {
         warn!(
@@ -1420,19 +1459,19 @@ fn tick_last_to_public_trade(tick: &TickLast, seq: usize) -> Option<PublicTrade>
         return None;
     }
 
-    let Some(size) = tick.size.filter(|size| size.is_finite()) else {
+    if !tick.size.is_finite() {
         warn!(
-            size = ?tick.size,
-            "Historical tick has no usable size, skipping"
+            size = tick.size,
+            "Historical tick has non-finite size, skipping"
         );
         return None;
-    };
+    }
 
     let price = Decimal::try_from(tick.price).ok()?;
-    let amount = Decimal::try_from(size).ok()?;
+    let amount = Decimal::try_from(tick.size).ok()?;
 
     Some(PublicTrade {
-        id: generate_tick_id(tick.timestamp, tick.price, tick.size, seq),
+        id: generate_tick_id(tick.time, tick.price, tick.size, seq),
         price,
         amount,
         side: None,
@@ -1463,21 +1502,20 @@ fn parse_tick_timestamp(timestamp: OffsetDateTime) -> Option<Timestamp> {
 /// (timestamp, price, size) — common since IB timestamps have only
 /// 1-second resolution.
 ///
-/// `size` is hashed through [`f64::to_bits`], as `price` already was, because
-/// `f64` is not [`Hash`]. Hashing the `Option` rather than an unwrapped value
-/// keeps "TWS sent no size" distinct from a real zero. Note that this makes the
-/// generated id a function of the ibapi wire type: the same logical tick hashed
-/// as `i32` under ibapi 3.x and as `Option<f64>` here produces different ids.
+/// `price` and `size` are hashed through [`f64::to_bits`], because `f64` is not
+/// [`Hash`]. The id is a function of the `ibapi` wire type: the same logical
+/// tick, hashed with its size as an `Option<f64>` under `ibapi` 4 and 5, has
+/// another id.
 fn generate_tick_id(
     timestamp: OffsetDateTime,
     price: f64,
-    size: Option<f64>,
+    size: f64,
     seq: usize,
 ) -> smol_str::SmolStr {
     let mut hasher = fnv::FnvHasher::default();
     timestamp.unix_timestamp_nanos().hash(&mut hasher);
     price.to_bits().hash(&mut hasher);
-    size.map(f64::to_bits).hash(&mut hasher);
+    size.to_bits().hash(&mut hasher);
     seq.hash(&mut hasher);
     format_smolstr!("{:016x}", hasher.finish())
 }
@@ -1486,14 +1524,8 @@ fn generate_tick_id(
 ///
 /// # Returns
 ///
-/// Returns `None` if any price is non-finite, or if either side carries no
-/// usable size (invalid data from IB).
-///
-/// As of ibapi 4.0 `size_bid`/`size_ask` are `Option<f64>`; see
-/// [`tick_last_to_public_trade`] for why an absent size drops the tick rather
-/// than decoding as zero. Both sides are required because [`Level`] has no
-/// encoding for a known price at an unknown size, and a substituted zero would
-/// misrepresent the book.
+/// Returns `None` if any price or size is non-finite (invalid data from IB). A
+/// size TWS did not send reads as `0.0`, as in [`tick_last_to_public_trade`].
 fn tick_bid_ask_to_order_book_l1(tick: &TickBidAsk) -> Option<OrderBookL1> {
     if !tick.price_bid.is_finite() || !tick.price_ask.is_finite() {
         warn!(
@@ -1504,25 +1536,22 @@ fn tick_bid_ask_to_order_book_l1(tick: &TickBidAsk) -> Option<OrderBookL1> {
         return None;
     }
 
-    let (Some(size_bid), Some(size_ask)) = (
-        tick.size_bid.filter(|size| size.is_finite()),
-        tick.size_ask.filter(|size| size.is_finite()),
-    ) else {
+    if !tick.size_bid.is_finite() || !tick.size_ask.is_finite() {
         warn!(
-            size_bid = ?tick.size_bid,
-            size_ask = ?tick.size_ask,
-            "Historical tick has no usable size, skipping"
+            size_bid = tick.size_bid,
+            size_ask = tick.size_ask,
+            "Historical tick has non-finite size, skipping"
         );
         return None;
-    };
+    }
 
     let bid_price = Decimal::try_from(tick.price_bid).ok()?;
     let ask_price = Decimal::try_from(tick.price_ask).ok()?;
-    let bid_amount = Decimal::try_from(size_bid).ok()?;
-    let ask_amount = Decimal::try_from(size_ask).ok()?;
+    let bid_amount = Decimal::try_from(tick.size_bid).ok()?;
+    let ask_amount = Decimal::try_from(tick.size_ask).ok()?;
 
     Some(OrderBookL1 {
-        last_update_time: parse_tick_timestamp(tick.timestamp)?,
+        last_update_time: parse_tick_timestamp(tick.time)?,
         best_bid: Some(Level::new(bid_price, bid_amount)),
         best_ask: Some(Level::new(ask_price, ask_amount)),
     })
@@ -1628,25 +1657,17 @@ pub(super) fn bar_to_candle(
         Decimal::try_from(bar.low).map_err(|e| DataError::Socket(format!("parse low: {e}")))?;
     let close =
         Decimal::try_from(bar.close).map_err(|e| DataError::Socket(format!("parse close: {e}")))?;
-    // IB uses `-1` as the "not available" sentinel for both volume and trade
-    // count (e.g. on MIDPOINT/BID/ASK bars). Map the sentinel to `None` (unknown)
-    // rather than fabricating a zero — or, worse, a negative volume — that a
-    // consumer could not distinguish from a genuine value.
-    let volume = if bar.volume < 0.0 {
-        None
-    } else {
-        Some(
-            Decimal::try_from(bar.volume)
-                .map_err(|e| DataError::Socket(format!("parse volume: {e}")))?,
-        )
-    };
-    let trade_count = if bar.count < 0 {
-        None
-    } else {
-        // Non-negative by the guard above.
-        #[allow(clippy::cast_sign_loss)] // guarded: bar.count >= 0 in this branch
-        Some(bar.count as u64)
-    };
+    // `ibapi` reads volume and trade count as `None` on a bar with no trade data (MIDPOINT,
+    // BID, ASK), for which IB sends `-1`. A negative value is still read as unknown rather than
+    // passed on as a negative volume or count.
+    let volume = bar
+        .volume
+        .filter(|volume| *volume >= 0.0)
+        .map(|volume| {
+            Decimal::try_from(volume).map_err(|e| DataError::Socket(format!("parse volume: {e}")))
+        })
+        .transpose()?;
+    let trade_count = bar.count.and_then(|count| u64::try_from(count).ok());
 
     Ok(Candle {
         close_time,
@@ -1656,6 +1677,7 @@ pub(super) fn bar_to_candle(
         close,
         volume,
         trade_count,
+        spread: None,
     })
 }
 
@@ -1682,9 +1704,9 @@ mod tests {
             high: 155.0,
             low: 149.0,
             close: 153.5,
-            volume: 1_000_000.0,
-            wap: 152.0,
-            count: 50_000,
+            volume: Some(1_000_000.0),
+            wap: Some(152.0),
+            count: Some(50_000),
         }
     }
 
@@ -1695,6 +1717,7 @@ mod tests {
         assert_eq!(config.request_timeout, Some(StdDuration::from_secs(120)));
         assert_eq!(
             config
+                .clone()
                 .with_request_timeout(Some(StdDuration::from_secs(5)))
                 .request_timeout,
             Some(StdDuration::from_secs(5))
@@ -1735,10 +1758,13 @@ mod tests {
             }
         );
         assert_eq!(
-            request_error("fetch_candles", ibapi::Error::Simple("no".to_owned())),
+            request_error(
+                "fetch_candles",
+                ibapi::Error::InvalidArgument("no".to_owned())
+            ),
             DataError::Socket(format!(
                 "fetch_candles: {}",
-                ibapi::Error::Simple("no".to_owned())
+                ibapi::Error::InvalidArgument("no".to_owned())
             ))
         );
     }
@@ -1770,16 +1796,18 @@ mod tests {
 
     #[test]
     fn bar_to_candle_maps_unavailable_sentinel_to_none() {
-        let mut bar = bar_at(datetime!(2024-01-15 16:00 UTC).into());
-        bar.count = -1; // IB returns -1 for "not available"
-        bar.volume = -1.0; // same sentinel on volume-less bar types
+        // `ibapi` reads IB's "not available" as `None`; a negative value that slips through is
+        // read as unknown too, never passed on as a negative volume or count.
+        for (volume, count) in [(None, None), (Some(-1.0), Some(-1))] {
+            let mut bar = bar_at(datetime!(2024-01-15 16:00 UTC).into());
+            bar.volume = volume;
+            bar.count = count;
 
-        let candle = bar_to_candle(&bar, BarSize::Hour).unwrap();
+            let candle = bar_to_candle(&bar, BarSize::Hour).unwrap();
 
-        // The -1 sentinel is "unknown", reported as `None` — never a fabricated
-        // zero (trade count) or a nonsensical negative (volume).
-        assert_eq!(candle.trade_count, None);
-        assert_eq!(candle.volume, None);
+            assert_eq!(candle.trade_count, None);
+            assert_eq!(candle.volume, None);
+        }
     }
 
     #[test]
@@ -1883,13 +1911,13 @@ mod tests {
     // Historical Tick Conversion Tests
     // ========================================================================
 
-    fn make_tick_last(unix_time: i64, price: f64, size: Option<f64>) -> TickLast {
+    fn make_tick_last(unix_time: i64, price: f64, size: f64) -> TickLast {
         use ibapi::market_data::historical::TickAttributeLast;
 
         TickLast {
-            timestamp: time::OffsetDateTime::from_unix_timestamp(unix_time)
+            time: time::OffsetDateTime::from_unix_timestamp(unix_time)
                 .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
-            tick_attribute_last: TickAttributeLast {
+            attributes: TickAttributeLast {
                 past_limit: false,
                 unreported: false,
             },
@@ -1903,16 +1931,16 @@ mod tests {
     fn make_tick_bid_ask(
         unix_time: i64,
         bid_price: f64,
-        bid_size: Option<f64>,
+        bid_size: f64,
         ask_price: f64,
-        ask_size: Option<f64>,
+        ask_size: f64,
     ) -> TickBidAsk {
         use ibapi::market_data::historical::TickAttributeBidAsk;
 
         TickBidAsk {
-            timestamp: time::OffsetDateTime::from_unix_timestamp(unix_time)
+            time: time::OffsetDateTime::from_unix_timestamp(unix_time)
                 .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
-            tick_attribute_bid_ask: TickAttributeBidAsk {
+            attributes: TickAttributeBidAsk {
                 bid_past_low: false,
                 ask_past_high: false,
             },
@@ -1927,7 +1955,7 @@ mod tests {
     fn tick_last_converts_to_public_trade() {
         use rust_decimal_macros::dec;
 
-        let tick = make_tick_last(1700000000, 150.25, Some(100.0));
+        let tick = make_tick_last(1700000000, 150.25, 100.0);
         let trade = tick_last_to_public_trade(&tick, 0).unwrap();
 
         assert_eq!(trade.price, dec!(150.25));
@@ -1938,78 +1966,43 @@ mod tests {
 
     #[test]
     fn tick_last_rejects_non_finite_price() {
-        let tick = make_tick_last(1700000000, f64::NAN, Some(100.0));
+        let tick = make_tick_last(1700000000, f64::NAN, 100.0);
         assert!(tick_last_to_public_trade(&tick, 0).is_none());
 
-        let tick = make_tick_last(1700000000, f64::INFINITY, Some(100.0));
+        let tick = make_tick_last(1700000000, f64::INFINITY, 100.0);
         assert!(tick_last_to_public_trade(&tick, 0).is_none());
     }
 
-    /// The point of ibapi 4.0's `Option<f64>` size: the old `i32` decode
-    /// truncated a fractional wire size such as `0.5` to `0`, silently losing
-    /// real data on crypto and fractional-share feeds.
+    /// A fractional size such as `0.5` is kept, as on crypto and fractional-share feeds.
     #[test]
     fn tick_last_preserves_fractional_size() {
         use rust_decimal_macros::dec;
 
-        let tick = make_tick_last(1700000000, 150.25, Some(0.5));
+        let tick = make_tick_last(1700000000, 150.25, 0.5);
         let trade = tick_last_to_public_trade(&tick, 0).expect("fractional size is valid");
 
         assert_eq!(trade.amount, dec!(0.5));
     }
 
-    /// `None` is TWS sending no size at all, which is distinct from a real
-    /// zero. `PublicTrade` cannot encode "size unknown", so the tick is dropped
-    /// rather than fabricated as zero.
-    #[test]
-    fn tick_last_without_size_is_dropped() {
-        assert!(tick_last_to_public_trade(&make_tick_last(1700000000, 150.25, None), 0).is_none());
-    }
-
     /// A non-finite size is as unusable as a non-finite price.
     #[test]
     fn tick_last_with_non_finite_size_is_dropped() {
-        let nan = make_tick_last(1700000000, 150.25, Some(f64::NAN));
+        let nan = make_tick_last(1700000000, 150.25, f64::NAN);
         assert!(tick_last_to_public_trade(&nan, 0).is_none());
 
-        let inf = make_tick_last(1700000000, 150.25, Some(f64::INFINITY));
+        let inf = make_tick_last(1700000000, 150.25, f64::INFINITY);
         assert!(tick_last_to_public_trade(&inf, 0).is_none());
     }
 
-    /// `Some(0.0)` is a genuine zero TWS reported, not an absent field, so it
-    /// must survive where `None` is dropped.
+    /// A zero size is kept: `ibapi` reads one TWS did not send as zero too.
     #[test]
     fn tick_last_keeps_a_real_zero_size() {
         use rust_decimal_macros::dec;
 
-        let tick = make_tick_last(1700000000, 150.25, Some(0.0));
+        let tick = make_tick_last(1700000000, 150.25, 0.0);
         let trade = tick_last_to_public_trade(&tick, 0).expect("a reported zero is real data");
 
         assert_eq!(trade.amount, dec!(0));
-    }
-
-    /// The generated id hashes the `Option`, so "no size" and a real zero do
-    /// not collide.
-    #[test]
-    fn tick_id_distinguishes_absent_size_from_zero() {
-        let absent = make_tick_last(1700000000, 150.25, None);
-        let zero = make_tick_last(1700000000, 150.25, Some(0.0));
-
-        assert_ne!(
-            generate_tick_id(absent.timestamp, absent.price, absent.size, 0),
-            generate_tick_id(zero.timestamp, zero.price, zero.size, 0)
-        );
-    }
-
-    /// Either side missing a size makes the whole L1 snapshot unusable: `Level`
-    /// has no encoding for a known price at an unknown size.
-    #[test]
-    fn tick_bid_ask_without_size_is_dropped() {
-        let no_bid = make_tick_bid_ask(1700000000, 150.00, None, 150.05, Some(300.0));
-        assert!(tick_bid_ask_to_order_book_l1(&no_bid).is_none());
-
-        let no_ask = make_tick_bid_ask(1700000000, 150.00, Some(500.0), 150.05, None);
-        assert!(tick_bid_ask_to_order_book_l1(&no_ask).is_none());
     }
 
     /// Fractional book sizes survive the same way trade sizes do.
@@ -2017,7 +2010,7 @@ mod tests {
     fn tick_bid_ask_preserves_fractional_sizes() {
         use rust_decimal_macros::dec;
 
-        let tick = make_tick_bid_ask(1700000000, 150.00, Some(0.25), 150.05, Some(0.75));
+        let tick = make_tick_bid_ask(1700000000, 150.00, 0.25, 150.05, 0.75);
         let l1 = tick_bid_ask_to_order_book_l1(&tick).expect("fractional sizes are valid");
 
         assert_eq!(l1.best_bid.expect("bid").amount, dec!(0.25));
@@ -2026,13 +2019,13 @@ mod tests {
 
     #[test]
     fn tick_last_generates_unique_ids() {
-        let tick1 = make_tick_last(1700000000, 150.25, Some(100.0));
-        let tick2 = make_tick_last(1700000001, 150.25, Some(100.0));
-        let tick3 = make_tick_last(1700000000, 150.26, Some(100.0));
+        let tick1 = make_tick_last(1700000000, 150.25, 100.0);
+        let tick2 = make_tick_last(1700000001, 150.25, 100.0);
+        let tick3 = make_tick_last(1700000000, 150.26, 100.0);
 
-        let id1 = generate_tick_id(tick1.timestamp, tick1.price, tick1.size, 0);
-        let id2 = generate_tick_id(tick2.timestamp, tick2.price, tick2.size, 0);
-        let id3 = generate_tick_id(tick3.timestamp, tick3.price, tick3.size, 0);
+        let id1 = generate_tick_id(tick1.time, tick1.price, tick1.size, 0);
+        let id2 = generate_tick_id(tick2.time, tick2.price, tick2.size, 0);
+        let id3 = generate_tick_id(tick3.time, tick3.price, tick3.size, 0);
 
         assert_ne!(id1, id2);
         assert_ne!(id1, id3);
@@ -2041,22 +2034,22 @@ mod tests {
 
     #[test]
     fn tick_last_same_data_same_seq_same_id() {
-        let tick1 = make_tick_last(1700000000, 150.25, Some(100.0));
-        let tick2 = make_tick_last(1700000000, 150.25, Some(100.0));
+        let tick1 = make_tick_last(1700000000, 150.25, 100.0);
+        let tick2 = make_tick_last(1700000000, 150.25, 100.0);
 
-        let id1 = generate_tick_id(tick1.timestamp, tick1.price, tick1.size, 0);
-        let id2 = generate_tick_id(tick2.timestamp, tick2.price, tick2.size, 0);
+        let id1 = generate_tick_id(tick1.time, tick1.price, tick1.size, 0);
+        let id2 = generate_tick_id(tick2.time, tick2.price, tick2.size, 0);
 
         assert_eq!(id1, id2);
     }
 
     #[test]
     fn tick_last_same_data_different_seq_different_id() {
-        let tick1 = make_tick_last(1700000000, 150.25, Some(100.0));
-        let tick2 = make_tick_last(1700000000, 150.25, Some(100.0));
+        let tick1 = make_tick_last(1700000000, 150.25, 100.0);
+        let tick2 = make_tick_last(1700000000, 150.25, 100.0);
 
-        let id1 = generate_tick_id(tick1.timestamp, tick1.price, tick1.size, 0);
-        let id2 = generate_tick_id(tick2.timestamp, tick2.price, tick2.size, 1);
+        let id1 = generate_tick_id(tick1.time, tick1.price, tick1.size, 0);
+        let id2 = generate_tick_id(tick2.time, tick2.price, tick2.size, 1);
 
         assert_ne!(id1, id2);
     }
@@ -2065,7 +2058,7 @@ mod tests {
     fn tick_bid_ask_converts_to_order_book_l1() {
         use rust_decimal_macros::dec;
 
-        let tick = make_tick_bid_ask(1700000000, 150.00, Some(500.0), 150.05, Some(300.0));
+        let tick = make_tick_bid_ask(1700000000, 150.00, 500.0, 150.05, 300.0);
         let l1 = tick_bid_ask_to_order_book_l1(&tick).unwrap();
 
         let bid = l1.best_bid.unwrap();
@@ -2080,10 +2073,10 @@ mod tests {
 
     #[test]
     fn tick_bid_ask_rejects_non_finite_prices() {
-        let tick = make_tick_bid_ask(1700000000, f64::NAN, Some(500.0), 150.05, Some(300.0));
+        let tick = make_tick_bid_ask(1700000000, f64::NAN, 500.0, 150.05, 300.0);
         assert!(tick_bid_ask_to_order_book_l1(&tick).is_none());
 
-        let tick = make_tick_bid_ask(1700000000, 150.00, Some(500.0), f64::INFINITY, Some(300.0));
+        let tick = make_tick_bid_ask(1700000000, 150.00, 500.0, f64::INFINITY, 300.0);
         assert!(tick_bid_ask_to_order_book_l1(&tick).is_none());
     }
 
@@ -2107,7 +2100,7 @@ mod tests {
     }
 
     // ========================================================================
-    // Short-fetch completeness mitigation (#122)
+    // Short-fetch warning
     // ========================================================================
     //
     // `warn_if_short_tick_fetch` has no return value to assert on — it only
@@ -2136,102 +2129,73 @@ mod tests {
     }
 
     // ========================================================================
-    // collect_ticks: mid-stream error / truncation handling
+    // tick_anchor: where a tick request is anchored
+    // ========================================================================
+
+    fn tick_request(start: Option<i64>, end: Option<i64>) -> HistoricalTickRequest {
+        let at = |second| Timestamp::from_second(second).unwrap();
+        HistoricalTickRequest {
+            contract: Contract::default(),
+            start: start.map(at),
+            end: end.map(at),
+            number_of_ticks: 10,
+            regular_trading_hours_only: true,
+        }
+    }
+
+    #[test]
+    fn a_tick_request_is_anchored_at_its_start_even_with_an_end() {
+        let start = Timestamp::from_second(100).unwrap();
+        assert_eq!(
+            tick_anchor(&tick_request(Some(100), None)),
+            Some(TickAnchorAt::Start(start))
+        );
+        assert_eq!(
+            tick_anchor(&tick_request(Some(100), Some(200))),
+            Some(TickAnchorAt::Start(start))
+        );
+    }
+
+    #[test]
+    fn a_tick_request_with_only_an_end_is_anchored_there() {
+        assert_eq!(
+            tick_anchor(&tick_request(None, Some(200))),
+            Some(TickAnchorAt::End(Timestamp::from_second(200).unwrap()))
+        );
+    }
+
+    #[test]
+    fn a_tick_request_with_neither_has_no_anchor() {
+        assert_eq!(tick_anchor(&tick_request(None, None)), None);
+    }
+
+    /// An exchange names a futures underlying's exchange, so it is refused for any other
+    /// underlying, and a request without one is sent for any.
+    #[test]
+    fn an_option_chain_exchange_is_taken_for_a_future_only() {
+        assert!(check_option_chain_exchange(Some("CME"), &SecurityType::Future).is_ok());
+        for security_type in [
+            SecurityType::Stock,
+            SecurityType::Index,
+            SecurityType::Future,
+        ] {
+            assert!(check_option_chain_exchange(None, &security_type).is_ok());
+        }
+        for security_type in [SecurityType::Stock, SecurityType::Index] {
+            assert!(matches!(
+                check_option_chain_exchange(Some("CBOE"), &security_type),
+                Err(DataError::Socket(reason)) if reason.contains("CBOE")
+            ));
+        }
+    }
+
+    // ========================================================================
+    // drain_until_error: the option chain's drain loop
     // ========================================================================
     //
-    // These exercise the `Err`/truncation branch that the live integration
-    // tests cannot reach without a real IB Gateway. `ibapi::Error::Simple` is a
-    // trivially constructible variant, so a fake `vec![Ok, Err, Ok]` iterator
-    // drives the exact match/break/bookkeeping the fetch methods rely on.
-
-    #[test]
-    fn collect_ticks_stops_and_records_reason_on_mid_stream_error() {
-        // Two good ticks, then an IB error, then a tick that must never be
-        // reached because iteration stops at the first `Err`.
-        let items: Vec<Result<TickLast, ibapi::Error>> = vec![
-            Ok(make_tick_last(1_700_000_000, 100.0, Some(10.0))),
-            Ok(make_tick_last(1_700_000_001, 101.0, Some(10.0))),
-            Err(ibapi::Error::Simple("boom".into())),
-            Ok(make_tick_last(1_700_000_002, 999.0, Some(10.0))),
-        ];
-        let mut on_error_calls = 0;
-
-        let fetched = collect_ticks(
-            items.into_iter(),
-            "TEST",
-            10,
-            tick_last_to_public_trade,
-            |_e| on_error_calls += 1,
-        );
-
-        assert_eq!(
-            fetched.ticks.len(),
-            2,
-            "ticks after the error must be dropped"
-        );
-        assert_eq!(
-            fetched.truncation_error.as_deref(),
-            Some("error occurred: boom"),
-            "the formatted ibapi::Error must be recorded"
-        );
-        assert_eq!(on_error_calls, 1, "on_error fires exactly once");
-    }
-
-    #[test]
-    fn collect_ticks_clean_end_of_data_is_not_truncated() {
-        let items: Vec<Result<TickLast, ibapi::Error>> = vec![
-            Ok(make_tick_last(1_700_000_000, 100.0, Some(10.0))),
-            Ok(make_tick_last(1_700_000_001, 101.0, Some(10.0))),
-        ];
-
-        let fetched = collect_ticks(
-            items.into_iter(),
-            "TEST",
-            2,
-            tick_last_to_public_trade,
-            |_e| panic!("on_error must not fire when the stream never yields Err"),
-        );
-
-        assert_eq!(fetched.ticks.len(), 2);
-        assert_eq!(fetched.truncation_error, None);
-    }
-
-    #[test]
-    fn collect_ticks_filters_non_finite_without_flagging_truncation() {
-        // A NaN price is a data-quality drop, not a wire truncation: the tick is
-        // filtered by the map closure but `truncation_error` stays `None`.
-        let items: Vec<Result<TickLast, ibapi::Error>> = vec![
-            Ok(make_tick_last(1_700_000_000, f64::NAN, Some(10.0))),
-            Ok(make_tick_last(1_700_000_001, 100.0, Some(10.0))),
-        ];
-
-        let fetched = collect_ticks(
-            items.into_iter(),
-            "TEST",
-            2,
-            tick_last_to_public_trade,
-            |_e| panic!("no error in this stream"),
-        );
-
-        assert_eq!(
-            fetched.ticks.len(),
-            1,
-            "NaN tick dropped by the map closure"
-        );
-        assert_eq!(
-            fetched.truncation_error, None,
-            "filtering is not truncation"
-        );
-    }
-
-    // ========================================================================
-    // drain_until_error: shared drain loop (ticks + option chains)
-    // ========================================================================
-    //
-    // The `collect_ticks` tests above exercise the helper through the tick
-    // path; these drive it directly with `OptionChain` items — the
-    // `fetch_option_chain` usage, whose truncation branch the live
-    // integration tests cannot reach without a real IB Gateway.
+    // These drive it with `OptionChain` items, the `fetch_option_chain` usage,
+    // whose truncation branch the live integration tests cannot reach without
+    // a real IB Gateway.
 
     fn make_option_chain(exchange: &str) -> ibapi::contracts::OptionChain {
         ibapi::contracts::OptionChain {
@@ -2239,7 +2203,7 @@ mod tests {
             trading_class: "AAPL".to_string(),
             multiplier: "100".to_string(),
             exchange: exchange.to_string(),
-            expirations: vec!["20300118".to_string()],
+            expirations: vec!["20300118".parse().unwrap()],
             strikes: vec![100.0, 105.0],
         }
     }
@@ -2251,7 +2215,7 @@ mod tests {
         let items: Vec<Result<ibapi::contracts::OptionChain, ibapi::Error>> = vec![
             Ok(make_option_chain("SMART")),
             Ok(make_option_chain("CBOE")),
-            Err(ibapi::Error::Simple("pacing violation".into())),
+            Err(ibapi::Error::InvalidArgument("pacing violation".into())),
             Ok(make_option_chain("NASDAQOM")),
         ];
         let mut on_error_calls = 0;
@@ -2302,9 +2266,9 @@ mod tests {
         assert_eq!(received, 2);
         assert_eq!(truncation_error, None);
     }
+
     /// A timeout ends the drain without `on_error`'s truncation message. Its reason is still
-    /// recorded, which keeps `collect_ticks` from warning of a short fetch; the caller then fails
-    /// the request instead of returning it.
+    /// recorded; the caller then fails the request instead of returning it.
     #[test]
     fn drain_until_error_stops_at_a_timeout_without_on_error() {
         let items: Vec<Result<ibapi::contracts::OptionChain, ibapi::Error>> =
@@ -2383,13 +2347,13 @@ mod tests {
         }
     }
 
-    fn notice() -> ibapi::Notice {
-        ibapi::Notice {
+    fn notice() -> ibapi::notices::Notice {
+        ibapi::notices::Notice {
             request_id: None,
             code: 2104,
             message: "farm ok".to_owned(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
     }
 
@@ -2436,6 +2400,27 @@ mod tests {
         );
     }
 
+    /// A gap, items the subscription lost, ends the answer with an error, so that it is recorded as
+    /// a truncation rather than returned as complete.
+    #[test]
+    fn data_until_reports_a_gap_as_an_error() {
+        let scripted = Scripted::new(vec![
+            Answer::Item(Ok(SubscriptionItem::Data(1))),
+            Answer::Item(Ok(SubscriptionItem::Gap(
+                ibapi::subscriptions::Gap::Reconnected,
+            ))),
+            Answer::Item(Ok(SubscriptionItem::Data(2))),
+        ]);
+        let mut data = DataUntil::new(&scripted, far_deadline(), "test");
+        assert!(matches!(data.next(), Some(Ok(1))));
+        assert!(matches!(
+            data.next(),
+            Some(Err(ibapi::Error::Gap(
+                ibapi::subscriptions::Gap::Reconnected
+            )))
+        ));
+    }
+
     /// A deadline already past times out without reading.
     #[test]
     fn data_until_times_out_at_a_passed_deadline() {
@@ -2467,11 +2452,14 @@ mod tests {
     /// A subscription error passes through, and is not a timeout.
     #[test]
     fn data_until_passes_a_subscription_error_through() {
-        let scripted = Scripted::new(vec![Answer::Item(Err(ibapi::Error::Simple(
+        let scripted = Scripted::new(vec![Answer::Item(Err(ibapi::Error::InvalidArgument(
             "no".to_owned(),
         )))]);
         let mut data = DataUntil::new(&scripted, far_deadline(), "test");
-        assert!(matches!(data.next(), Some(Err(ibapi::Error::Simple(_)))));
+        assert!(matches!(
+            data.next(),
+            Some(Err(ibapi::Error::InvalidArgument(_)))
+        ));
         assert_eq!(data.timed_out(), Ok(()));
     }
 }

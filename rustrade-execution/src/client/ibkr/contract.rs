@@ -1,7 +1,7 @@
 //! Contract builders for IB integration.
 
 use crate::error::ConnectivityError;
-use ibapi::contracts::{Contract, Currency, Exchange, OptionRight, SecurityType, Symbol};
+use ibapi::contracts::{Contract, Currency, Exchange, Expiry, OptionRight, SecurityType, Symbol};
 use thiserror::Error;
 
 /// Reasons a [`ContractConfig`](super::ContractConfig) cannot be mapped to a
@@ -125,6 +125,18 @@ pub fn stock_contract(symbol: &str, exchange: &str, currency: &str) -> Contract 
         .build()
 }
 
+/// `text` as the contract's expiry, sent as written: a `YYYYMMDD` date or `YYYYMM` month as one,
+/// any other text as is, and an empty one as none.
+fn expiry_as_written(text: &str) -> Option<Expiry> {
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        text.parse()
+            .unwrap_or_else(|_| Expiry::Unknown(text.to_owned())),
+    )
+}
+
 /// Build a futures contract.
 pub fn futures_contract(
     symbol: &str,
@@ -134,8 +146,8 @@ pub fn futures_contract(
 ) -> Contract {
     Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::Future,
-        last_trade_date_or_contract_month: last_trade_date.to_string(),
+        security_type: Some(SecurityType::Future),
+        last_trade_date_or_contract_month: expiry_as_written(last_trade_date),
         exchange: Exchange::new(exchange),
         currency: Currency::new(currency),
         ..Default::default()
@@ -171,9 +183,9 @@ pub fn option_contract(
         })?;
     Ok(Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::Option,
-        last_trade_date_or_contract_month: last_trade_date.to_string(),
-        strike,
+        security_type: Some(SecurityType::Option),
+        last_trade_date_or_contract_month: expiry_as_written(last_trade_date),
+        strike: Some(strike),
         right: Some(right),
         exchange: Exchange::new(exchange),
         currency: Currency::new(currency),
@@ -185,9 +197,81 @@ pub fn option_contract(
 pub fn forex_contract(symbol: &str, currency: &str) -> Contract {
     Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::ForexPair,
+        security_type: Some(SecurityType::ForexPair),
         exchange: Exchange::new("IDEALPRO"),
         currency: Currency::new(currency),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod tests {
+    use super::*;
+
+    /// An expiry is sent as written: a date or a month as one, any other text as is, and an
+    /// empty one as none.
+    #[test]
+    fn an_expiry_is_kept_as_written() {
+        assert_eq!(expiry_as_written(""), None);
+        for written in ["20261218", "202612", "20430504 16:00 Europe/London", "2026"] {
+            assert_eq!(
+                expiry_as_written(written).map(|expiry| expiry.to_string()),
+                Some(written.to_owned()),
+                "{written}"
+            );
+        }
+        assert!(matches!(
+            expiry_as_written("20261218"),
+            Some(Expiry::Date(_))
+        ));
+        assert!(matches!(
+            expiry_as_written("202612"),
+            Some(Expiry::Month(_))
+        ));
+        assert!(matches!(
+            expiry_as_written("2026"),
+            Some(Expiry::Unknown(text)) if text == "2026"
+        ));
+    }
+
+    /// A futures contract carries its symbol, type, expiry, exchange and currency.
+    #[test]
+    fn a_futures_contract_carries_every_field_given() {
+        let contract = futures_contract("ES", "202612", "CME", "USD");
+        assert_eq!(contract.symbol, Symbol::new("ES"));
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
+        assert_eq!(
+            contract.last_trade_date_or_contract_month,
+            expiry_as_written("202612")
+        );
+        assert_eq!(contract.exchange, Exchange::new("CME"));
+        assert_eq!(contract.currency, Currency::new("USD"));
+    }
+
+    /// An options contract carries its symbol, type, expiry, strike, right, exchange and currency.
+    #[test]
+    fn an_options_contract_carries_every_field_given() {
+        let contract = option_contract("AAPL", "20261218", 250.0, "p", "SMART", "USD").unwrap();
+        assert_eq!(contract.symbol, Symbol::new("AAPL"));
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
+        assert_eq!(
+            contract.last_trade_date_or_contract_month,
+            expiry_as_written("20261218")
+        );
+        assert_eq!(contract.strike, Some(250.0));
+        assert_eq!(contract.right, Some(OptionRight::Put));
+        assert_eq!(contract.exchange, Exchange::new("SMART"));
+        assert_eq!(contract.currency, Currency::new("USD"));
+    }
+
+    /// A forex pair carries its base symbol, type and quote currency, on IDEALPRO.
+    #[test]
+    fn a_forex_contract_carries_its_pair_on_idealpro() {
+        let contract = forex_contract("EUR", "GBP");
+        assert_eq!(contract.symbol, Symbol::new("EUR"));
+        assert_eq!(contract.security_type, Some(SecurityType::ForexPair));
+        assert_eq!(contract.exchange, Exchange::new("IDEALPRO"));
+        assert_eq!(contract.currency, Currency::new("GBP"));
     }
 }

@@ -4,8 +4,11 @@
 //!
 //! # Status
 //!
-//! **NOT TESTED in CI.** IBKR has not confirmed permission to use credentials
-//! for CI, and requires IB Gateway/TWS running locally.
+//! **Run on CI by the `IBKR Paper` workflow** (`.github/workflows/ibkr-paper.yml`): weekly in the
+//! US regular session and on demand, against an IB Gateway container logged in to the paper
+//! account. Its default set skips the short-sale, pre-market and `_raw` tests; see the workflow for
+//! why. Its log shows test names, results and panic sites only, so run a failing test locally to
+//! see its output.
 //!
 //! **Tested locally:** All execution tests (Tier 0) run on paper trading accounts
 //! — no market data subscriptions needed. The shortability tests (Tier 1) need market data.
@@ -47,6 +50,7 @@
 //! | `test_connect_refuses_a_configured_contract_it_cannot_register` | Strict connect fails, listing every bad contract, and frees the client ID |
 //! | `test_lenient_connect_reports_the_contracts_it_skips` | Lenient connect registers the rest and returns the skips |
 //! | `test_fetch_balances` | Fetch account balances |
+//! | `test_balances_read_repeatedly_on_one_connection` | More balance reads and snapshots than IB allows summary requests, one after another and at once; and the figures match IB's account summary |
 //! | `test_account_snapshot` | Fetch full account snapshot |
 //! | `test_account_snapshot_positions_match_ib` | The snapshot's positions match IB's own position listing |
 //! | `test_fetch_open_orders` | Fetch currently open orders |
@@ -71,6 +75,7 @@
 //! | `test_a_modify_made_away_is_reported_after_a_restart` | A modify made while disconnected is listed, and stated on the stream, after a restart |
 //! | `test_amend_a_resting_limit_order` | Amend a limit's price, quantity and both in place; a refused amend leaves it; two back to back are never answered made when IB did not make them; an amend of a cancelled order is refused |
 //! | `test_amend_a_resting_stop_limit_order` | Amend a stop-limit's trigger and limit together |
+//! | `test_amend_an_adaptive_order` | Place an Adaptive limit and amend its price: IB lists the algo after both, and the amend is made |
 //! | `test_place_moo_order_premarket` | Market-on-Open (timing-sensitive) |
 //! | `test_place_loo_order_premarket` | Limit-on-Open (timing-sensitive) |
 //! | `test_orders_found_by_client_order_id_across_a_restart` | Snapshot orders, adoption after a restart, ended-order lookup |
@@ -94,12 +99,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Integration tests: panics are the correct failure mode
 
 use ibapi::{
-    accounts::{AccountSummaryResult, AccountSummaryTags, AccountUpdate, types::AccountId},
+    accounts::{
+        AccountId, AccountSummaryResult, AccountSummaryTags, AccountUpdate, AccountUpdateMulti,
+        LedgerOnly,
+    },
     contracts::{Contract, Currency, Exchange, SecurityType, Symbol},
-    market_data::{MarketDataType, realtime::generic_tick},
+    market_data::{MarketDataType, realtime::GenericTick},
     subscriptions::SubscriptionItem,
 };
 use jiff::{SignedDuration, Timestamp};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     AccountEventKind,
@@ -126,6 +135,7 @@ use rustrade_instrument::{
 };
 use serial_test::serial;
 use std::{
+    collections::BTreeMap,
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
@@ -310,7 +320,7 @@ async fn test_contract_registration() {
     // A future with no expiry matches every listed contract month.
     let every_es_month = Contract {
         symbol: Symbol::from("ES"),
-        security_type: SecurityType::Future,
+        security_type: Some(SecurityType::Future),
         exchange: Exchange::from("CME"),
         currency: Currency::from("USD"),
         ..Contract::default()
@@ -340,10 +350,23 @@ async fn test_connect_refuses_a_configured_contract_it_cannot_register() {
         other => panic!("expected the bad contracts to fail the connect, got {other:?}"),
     }
 
-    // The refused connect dropped its connection, so the same client ID connects again.
-    let client = connect_client(resolved_aapl_config(23))
-        .await
-        .expect("the client ID was freed");
+    // The refused connect dropped its connection, so the same client ID connects again once IB has
+    // processed the close. Until then IB answers that the ID is in use, and nothing else.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        let connected =
+            tokio::task::spawn_blocking(|| IbkrClient::connect_sync(resolved_aapl_config(23)))
+                .await
+                .unwrap();
+        match connected {
+            Ok(client) => break client,
+            Err(IbkrConnectError::ClientIdInUse { .. }) => {
+                assert!(Instant::now() < deadline, "the client ID was not freed");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => panic!("expected the client ID to be free or in use, got {error:?}"),
+        }
+    };
     assert_eq!(client.contract_registry().len(), 1);
 }
 
@@ -419,7 +442,7 @@ async fn test_fetch_balances() {
     // A paper account always holds cash.
     assert!(!balances.is_empty(), "no balance returned");
     for balance in &balances {
-        // Stamped when the summary was asked for: within the call, never after it.
+        // Stamped when the balances were asked for: within the call, never after it.
         assert!(
             before <= balance.time_exchange && balance.time_exchange <= after,
             "{balance:?} not stamped within {before} ..= {after}"
@@ -435,6 +458,119 @@ async fn test_fetch_balances() {
             "free is capped at total: {balance:?}"
         );
     }
+}
+
+/// Balances can be read any number of times on one connection, by one read after another and by
+/// several at once on clones, and are what IB's account summary lists.
+///
+/// The client does not use the summary, since IB answers only two requests for it per connection
+/// (error 322 from the third on). The summary is read here on a connection of its own.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_balances_read_repeatedly_on_one_connection() {
+    init_logging();
+
+    let client = connect_client(test_config(36))
+        .await
+        .expect("connection failed");
+    for n in 0..6 {
+        let balances = client.fetch_balances(&[]).await;
+        assert!(
+            balances.as_ref().is_ok_and(|balances| !balances.is_empty()),
+            "read {n}: {:?}",
+            balances.err()
+        );
+    }
+    for n in 0..3 {
+        let snapshot = client.account_snapshot(&[], &[]).await;
+        assert!(
+            snapshot.as_ref().is_ok_and(|s| !s.balances.is_empty()),
+            "snapshot {n}: {:?}",
+            snapshot.err()
+        );
+    }
+    let at_once = futures::future::join_all((0..4).map(|_| {
+        let client = client.clone();
+        async move { client.fetch_balances(&[]).await }
+    }))
+    .await;
+    for (n, balances) in at_once.into_iter().enumerate() {
+        assert!(
+            balances.as_ref().is_ok_and(|balances| !balances.is_empty()),
+            "read {n} of 4 at once: {:?}",
+            balances.err()
+        );
+    }
+
+    // A balance can change between two reads, so the summary is held against the client's reads
+    // on both sides of it, and read again when those differ.
+    for attempt in 0..3 {
+        let before = totals(&client).await;
+        let listed = tokio::task::spawn_blocking(move || summary_totals(37 + attempt))
+            .await
+            .unwrap();
+        if before == totals(&client).await {
+            assert!(before == listed, "totals differ from IB's account summary");
+            return;
+        }
+    }
+    panic!("the balances changed during each of three comparisons");
+}
+
+/// The total of each balance the client reads.
+async fn totals(client: &IbkrClient) -> BTreeMap<String, Decimal> {
+    let balances = client.fetch_balances(&[]).await.expect("fetch_balances");
+    balances
+        .into_iter()
+        .map(|balance| (balance.asset.to_string(), balance.balance.total))
+        .collect()
+}
+
+/// Each currency's cash in IB's account summary, read on a connection of its own. Also checks that
+/// IB lists each account's `AvailableFunds` where the client looks for it, since the client falls
+/// back to an uncapped `free` without it.
+fn summary_totals(client_id_offset: i32) -> BTreeMap<String, Decimal> {
+    let address = format!("127.0.0.1:{}", test_port());
+    let client = ibapi::client::blocking::Client::connect(
+        &address,
+        test_client_id_base() + client_id_offset,
+    )
+    .expect("connection failed");
+
+    for account in client.managed_accounts().expect("managed_accounts") {
+        let values = client
+            .account_updates_multi(LedgerOnly::No)
+            .account(account.as_str())
+            .subscribe()
+            .expect("account_updates_multi");
+        let listed = values
+            .timeout_iter_data(Duration::from_secs(10))
+            .map(|update| update.expect("account values"))
+            .take_while(|update| !matches!(update, AccountUpdateMulti::End))
+            .any(|update| {
+                matches!(update, AccountUpdateMulti::AccountMultiValue(row)
+                    if row.key == "AvailableFunds" && row.value.parse::<Decimal>().is_ok())
+            });
+        assert!(listed, "no AvailableFunds listed for an account");
+    }
+
+    let summary = client
+        .account_summary("All", &[AccountSummaryTags::LEDGER_ALL])
+        .expect("account_summary failed");
+    let mut cash = BTreeMap::<String, Decimal>::new();
+    for item in summary.timeout_iter_data(Duration::from_secs(10)) {
+        match item.expect("account summary") {
+            AccountSummaryResult::Summary(row) => {
+                let tag = row.tag.strip_prefix("$LEDGER-").unwrap_or(&row.tag);
+                if tag == "TotalCashBalance" && row.currency != "BASE" {
+                    *cash.entry(row.currency).or_default() += row.value.parse::<Decimal>().unwrap();
+                }
+            }
+            AccountSummaryResult::End => return cash,
+        }
+    }
+    panic!("the account summary did not end");
 }
 
 #[tokio::test]
@@ -497,7 +633,7 @@ async fn test_account_snapshot_positions_match_ib() {
         for update in subscription.timeout_iter_data(Duration::from_secs(10)) {
             match update.expect("positions subscription failed") {
                 ibapi::accounts::PositionUpdate::Position(position) => {
-                    if position.contract.security_type == SecurityType::Stock
+                    if position.contract.security_type == Some(SecurityType::Stock)
                         && position.contract.currency == "USD"
                     {
                         let quantity = rust_decimal::Decimal::try_from(position.position)
@@ -507,7 +643,7 @@ async fn test_account_snapshot_positions_match_ib() {
                             .or_default() += quantity;
                     }
                 }
-                ibapi::accounts::PositionUpdate::PositionEnd => return held,
+                ibapi::accounts::PositionUpdate::End => return held,
             }
         }
         panic!("IB's position listing did not end");
@@ -1956,15 +2092,18 @@ async fn test_a_modify_made_away_is_reported_after_a_restart() {
             .expect("open_orders failed")
             .timeout_iter_data(Duration::from_secs(10))
             .find_map(|item| match item {
-                Ok(Orders::OrderData(data)) if data.order.order_ref == order_ref => Some(data),
+                Ok(Orders::OpenOrder(data)) if data.order.order_ref == order_ref => Some(data),
                 _ => None,
             })
             .expect("the order is listed");
         let mut order = data.order.clone();
         order.limit_price = Some(1.01);
         order.total_quantity = 2.0;
-        println!("Modifying IB order {} to BUY 2 @ $1.01", data.order_id);
-        raw.place_order(data.order_id, &data.contract, &order)
+        println!(
+            "Modifying IB order {} to BUY 2 @ $1.01",
+            data.order.order_id
+        );
+        raw.place_order(data.order.order_id, &data.contract, &order)
             .expect("modify failed")
             .timeout_iter_data(Duration::from_secs(10))
             .any(|item| {
@@ -2707,7 +2846,7 @@ fn test_account_values_raw() {
     let account = AccountId(config.account);
 
     let summary = client
-        .account_summary(&"All".into(), AccountSummaryTags::ALL)
+        .account_summary("All", AccountSummaryTags::ALL)
         .expect("account_summary failed");
     print_until_end(
         "summary",
@@ -2783,12 +2922,12 @@ fn test_event_time_formats_raw() {
     executions.cancel();
 
     let completed = client
-        .completed_orders(false)
+        .completed_orders(ibapi::orders::ApiOnly::No)
         .expect("completed_orders failed");
     let mut count = 0;
     while let Some(item) = completed.next_timeout(Duration::from_secs(10)) {
         match item {
-            Ok(SubscriptionItem::Data(ibapi::orders::Orders::OrderData(data))) => {
+            Ok(SubscriptionItem::Data(data)) => {
                 count += 1;
                 println!(
                     "completed: {:?} {} status {:?} completed_time {:?}",
@@ -2798,7 +2937,6 @@ fn test_event_time_formats_raw() {
                     data.order_state.completed_time
                 );
             }
-            Ok(SubscriptionItem::Data(_)) => {}
             Ok(item) => {
                 println!("completed: {item:?}");
                 break;
@@ -3014,7 +3152,7 @@ fn test_shortability_raw_ticks() {
         let contract = Contract::stock(symbol.as_str()).build();
         let subscription = match client
             .market_data(&contract)
-            .generic_ticks(&[generic_tick::SHORTABLE])
+            .generic_ticks([GenericTick::SHORTABLE])
             .subscribe()
         {
             Ok(subscription) => subscription,
@@ -3061,6 +3199,145 @@ fn amend_request<'a>(
             dec!(0),
         ),
     }
+}
+
+/// The algo and its parameters IB lists for the order whose reference is `order_ref`, read by a raw
+/// client under its own client id (`all_open_orders` lists every client's orders). An error, not a
+/// panic, when it cannot be read, so the test cancels its order before failing.
+fn listed_algo(order_ref: String) -> Result<(String, Vec<(String, String)>), String> {
+    let config = test_config(42);
+    let address = format!("{}:{}", config.host, config.port);
+    let raw = ibapi::client::blocking::Client::connect(&address, config.client_id)
+        .map_err(|error| format!("raw connection failed: {error}"))?;
+    raw.all_open_orders()
+        .map_err(|error| format!("all_open_orders failed: {error}"))?
+        .timeout_iter_data(Duration::from_secs(10))
+        .find_map(|item| match item {
+            Ok(ibapi::orders::Orders::OpenOrder(data)) if data.order.order_ref == order_ref => {
+                Some((
+                    data.order.algo_strategy,
+                    data.order
+                        .algo_params
+                        .into_iter()
+                        .map(|param| (param.tag, param.value))
+                        .collect(),
+                ))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "the order is not listed".to_owned())
+}
+
+/// [`listed_algo`] off the runtime, its panic as an error.
+async fn read_listed_algo(order_ref: String) -> Result<(String, Vec<(String, String)>), String> {
+    tokio::task::spawn_blocking(move || listed_algo(order_ref))
+        .await
+        .unwrap_or_else(|error| Err(format!("the read panicked: {error}")))
+}
+
+/// An order worked by IB's Adaptive algo rests with the algo, and an amend of its price is made:
+/// the client sends the algo again with the modify, which IB refuses without it (error 440).
+/// Outside regular trading hours too: IB holds the order for the open, far from the market.
+/// IB's own listing shows the algo after the placement and after the amend.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_amend_an_adaptive_order() {
+    use rustrade_execution::order::{
+        amend::{AmendPatch, AmendTarget},
+        venue_options::{AdaptivePriority, IbAlgo, IbkrOrderOptions},
+    };
+    const OFFSET: i32 = 41;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!("adaptive-{}", Timestamp::now().as_millisecond()));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-adaptive"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilEndOfDay;
+    println!("Placing Adaptive (Normal) limit order: BUY 1 AAPL @ $1.00 DAY");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                time_in_force,
+            )
+            .with_venue_options(IbkrOrderOptions::new().with_algo(IbAlgo::Adaptive {
+                priority: AdaptivePriority::Normal,
+            })),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let adaptive_normal = (
+        "Adaptive".to_owned(),
+        vec![("adaptivePriority".to_owned(), "Normal".to_owned())],
+    );
+    let order_ref = cid.0.to_string();
+    let placed_algo = read_listed_algo(order_ref).await;
+    println!("Amending the price to $1.01");
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(1.01)),
+        ))
+        .await;
+    println!("  answered: {:?}", answer.state);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let order_ref = cid.0.to_string();
+    let amended_algo = read_listed_algo(order_ref).await;
+
+    let cancel = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(id.clone()),
+            },
+        })
+        .await;
+    assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
+
+    let made = answer
+        .state
+        .expect("the amend is made, the algo sent again");
+    assert_eq!(made.price, Some(dec!(1.01)));
+    assert_eq!(made.kind, OrderKind::Limit);
+    assert_eq!(made.open.id, id, "the order keeps its IB order id");
+    assert_eq!(
+        placed_algo,
+        Ok(adaptive_normal.clone()),
+        "IB lists the order with the algo"
+    );
+    assert_eq!(
+        amended_algo,
+        Ok(adaptive_normal),
+        "the amended order keeps the algo"
+    );
 }
 
 /// Amends a resting limit order's price, then raises its quantity, then changes both, each made in
@@ -3277,11 +3554,12 @@ async fn test_amend_a_resting_limit_order() {
     );
 }
 
-/// Amends a limit order working at the exchange to a buy price far through the market, which
-/// IB's price check refuses by cancelling the order: the amend is answered refused with the order
-/// ended, and IB no longer lists it. Needs the US regular session, where the order is working
-/// (`Submitted`) rather than held. If IB made the amend instead, the order would buy 1 AAPL: run
-/// the paper account's flat check after.
+/// Amends a limit order working at the exchange to a buy price far through the market, which IB's
+/// price check refuses by cancelling the order: the amend is answered refused with the order ended,
+/// or, when IB begins the cancel over a second after its echo, answered made (see
+/// `IbkrClient::amend_order`). Either way IB no longer lists the order. Needs the US regular
+/// session, where the order is working (`Submitted`) rather than held. If IB made the amend
+/// instead, the order would buy 1 AAPL: run the paper account's flat check after.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -3331,6 +3609,7 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     println!("Amending the price to $2,500, far through the market");
+    let sent_at = Timestamp::now();
     let started = Instant::now();
     let answer = client
         .amend_order(amend_request(
@@ -3340,13 +3619,22 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             AmendPatch::default().with_price(dec!(2500)),
         ))
         .await;
-    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let open_orders = client
-        .fetch_open_orders(std::slice::from_ref(&aapl))
-        .await
-        .expect("fetch_open_orders failed");
-    let listed = open_orders.iter().any(|order| order.key.cid == cid);
+    let answered_in = started.elapsed();
+    println!("  answered in {answered_in:?}: {:?}", answer.state);
+    // IB can still be cancelling the order when the amend is answered.
+    let mut listed = true;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed = client
+            .fetch_open_orders(std::slice::from_ref(&aapl))
+            .await
+            .expect("fetch_open_orders failed")
+            .iter()
+            .any(|order| order.key.cid == cid);
+        if !listed {
+            break;
+        }
+    }
     if listed {
         let _ = client
             .cancel_order(rustrade_execution::order::OrderEvent {
@@ -3357,11 +3645,25 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             })
             .await;
     }
-    assert!(
-        matches!(answer.state, Err(OrderError::AmendEndedOrder(_))),
-        "IB's price check ends the order with the amend: {answer:?}"
-    );
-    assert!(!listed, "IB no longer lists the order");
+    assert!(!listed, "IB no longer lists the order: {answer:?}");
+    match &answer.state {
+        Err(OrderError::AmendEndedOrder(_)) => {}
+        // IB's cancel came after the second the client waits for one. An answer sooner than that
+        // did not wait.
+        Ok(amended)
+            if amended.price == Some(dec!(2500)) && answered_in >= Duration::from_secs(1) =>
+        {
+            println!("IB's price check cancelled the order after the amend was answered made");
+        }
+        _ => panic!("IB's price check ends the order with the amend: {answer:?}"),
+    }
+    // An order IB filled is unlisted too.
+    let trades = client
+        .fetch_trades(sent_at, Timestamp::now(), std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_trades failed")
+        .trades;
+    assert!(trades.is_empty(), "the order filled: {trades:?}");
 }
 
 /// Amends the limit of a stop-limit order IB holds until its trigger to a price far through the

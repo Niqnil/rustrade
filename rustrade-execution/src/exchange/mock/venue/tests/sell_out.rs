@@ -306,18 +306,28 @@ fn a_sale_pays_the_sell_side_fee() {
     assert_eq!(balance(&venue, usd()).total, d("11848.70"));
 }
 
-/// Under a bid-ask fill model, a book with no bid gives a sale no price, so nothing is sold and
-/// the position goes on to expiry, where it is exercised whatever it costs.
+/// A book with no bid gives a sale no price, whatever the fill model and however recent the last
+/// trade, so nothing is sold and the position goes on to expiry, where it is exercised whatever it
+/// costs.
 #[test]
 fn a_long_with_no_price_to_sell_at_goes_on_to_expiry() {
+    for model in [
+        SimFillConfig::BidAsk(Default::default()),
+        SimFillConfig::LastPrice(Default::default()),
+    ] {
+        a_long_with_no_bid_goes_on_to_expiry_under(model);
+    }
+}
+
+fn a_long_with_no_bid_goes_on_to_expiry_under(model: SimFillConfig) {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
         selling_out("10000", "0", sell_out())(config);
-        config.fill_model = SimFillConfig::BidAsk(Default::default());
+        config.fill_model = model;
     });
     let ask_only = MarketSnapshot {
         best_bid: None,
         best_ask: Some(d("1.5")),
-        last_price: None,
+        last_price: Some(d("1.4")),
     };
     let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
     let _ = venue.apply_market(&option_name(), MarketObservation::new(ask_only), time(2));
@@ -418,8 +428,11 @@ fn the_orders_working_on_the_option_are_cancelled_before_it_is_sold() {
 fn on_a_margin_venue_what_it_would_lend_counts_towards_a_call() {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
         selling_out("10000", "0", sell_out())(config);
-        config.spot_margin =
-            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
     });
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "1");
@@ -616,7 +629,8 @@ fn during_a_liquidation_what_the_venue_would_lend_does_not_count_towards_a_call(
             SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
                 .unwrap()
                 .with_liquidation(SpotMarginLiquidation::new(d("1.1"), d("0")).unwrap())
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     });
     feed(&mut venue, "100", "1.5", time(2));

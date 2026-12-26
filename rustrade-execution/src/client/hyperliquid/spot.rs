@@ -1030,6 +1030,11 @@ impl ExecutionClient for HyperliquidSpotClient {
         if let Some(effect) = request.state.margin_effect {
             return make_inactive(OrderError::UnsupportedMarginEffect(effect));
         }
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
+            return make_inactive(OrderError::UnsupportedVenueOptions(options.clone()));
+        }
 
         let Some((base, quote)) = spot_base_quote(request.key.instrument) else {
             warn!(
@@ -2275,6 +2280,43 @@ mod tests {
                     "{order:?}"
                 );
             }
+            assert!(sent_orders(&server).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn another_venues_options_are_refused_without_sending() {
+            use crate::order::venue_options::ibkr_adaptive;
+
+            let (server, client) = resting_client().await;
+            let instrument = InstrumentNameExchange::new("HYPE-USDC-SPOT");
+            let order = client
+                .open_order(OrderEvent {
+                    key: OrderKey {
+                        exchange: ExchangeId::HyperliquidSpot,
+                        instrument: &instrument,
+                        strategy: StrategyId::new("strategy"),
+                        cid: ClientOrderId::uuid(),
+                    },
+                    state: RequestOpen::new(
+                        Side::Buy,
+                        Some(dec!(10)),
+                        dec!(2),
+                        OrderKind::Limit,
+                        TimeInForce::GoodUntilCancelled { post_only: false },
+                    )
+                    .with_venue_options(ibkr_adaptive()),
+                })
+                .await;
+
+            assert!(
+                matches!(
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(
+                        OrderError::UnsupportedVenueOptions(refused)
+                    )) if *refused == ibkr_adaptive()
+                ),
+                "{order:?}"
+            );
             assert!(sent_orders(&server).await.is_empty());
         }
 

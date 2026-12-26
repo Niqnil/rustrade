@@ -409,6 +409,62 @@ fn a_restored_venue_carries_on_a_liquidation_under_way_without_a_second_notice()
     );
 }
 
+/// Without a liquidation in the restored configuration, nothing would ever end the one under way,
+/// which stops the venue lending.
+#[test]
+fn a_restore_without_a_liquidation_ends_the_one_under_way() {
+    let mut venue = short_one_btc(liquidation("1.1", "0.02"));
+    // 0.6 of the 1 BTC owed bought back at 18,200, leaving 8,861.6 USDT free.
+    let offered = MarketObservation::new(traded("18200"))
+        .with_depth(MarketDepth::new(Some(d("1")), Some(d("0.6"))));
+    let events = venue.apply_market(&instrument_name(), offered, time(2));
+    assert_eq!(notices(&events), [NoticeKind::Liquidation]);
+    assert!(venue.liquidation.under_way());
+
+    let config = config_from_balances(
+        vec![funded(base(), Decimal::ZERO), funded(quote(), d("10000"))],
+        FeeModelConfig::default(),
+    )
+    .with_spot_margin(SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow).unwrap());
+    let mut restored =
+        SimulatedVenue::from_snapshot(&config, spot_instruments(), venue.snapshot()).unwrap();
+    assert!(tick(&mut restored, "10000", 3).is_empty());
+
+    // 9,000 needs a loan of 138.4, which the leverage limit allows.
+    rested_open(&restored.open_order(gtc_limit("borrows", Side::Buy, "1", "9000")));
+    assert!(!restored.liquidation.under_way());
+}
+
+/// Nor would anything restore a margin call, so a later restore that liquidates again starts with
+/// none outstanding, and sends its own.
+#[test]
+fn a_restore_without_a_liquidation_drops_the_margin_call() {
+    let called = || {
+        liquidation("1.1", "0.02")
+            .with_margin_call(d("1.3"))
+            .unwrap()
+    };
+    let mut venue = short_one_btc(called());
+    assert_eq!(
+        notices(&tick(&mut venue, "15500", 2)),
+        [NoticeKind::MarginCall]
+    );
+
+    let config = config_from_balances(
+        vec![funded(base(), Decimal::ZERO), funded(quote(), d("10000"))],
+        FeeModelConfig::default(),
+    )
+    .with_spot_margin(SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow).unwrap());
+    let unliquidated =
+        SimulatedVenue::from_snapshot(&config, spot_instruments(), venue.snapshot()).unwrap();
+
+    let mut again = restore_short(&unliquidated, called());
+    assert_eq!(
+        notices(&tick(&mut again, "15600", 3)),
+        [NoticeKind::MarginCall]
+    );
+}
+
 #[test]
 fn a_debt_the_account_cannot_cover_is_left_owed_and_the_liquidation_continues_without_a_notice() {
     let mut venue = short_one_btc(liquidation("1.1", "0.02"));
@@ -1643,4 +1699,83 @@ fn collateral_worth_no_more_than_its_ticket_is_not_sold() {
         );
         assert_eq!(balance_now(&venue, base()).total, d(held));
     }
+}
+
+/// `best_bid` or `best_ask` alone, after a trade at `last`: a book with one side.
+fn one_sided(best_bid: Option<&str>, best_ask: Option<&str>, last: &str) -> MarketSnapshot {
+    MarketSnapshot {
+        best_bid: best_bid.map(d),
+        best_ask: best_ask.map(d),
+        last_price: Some(d(last)),
+    }
+}
+
+/// A buy-back takes from the offers. A pair whose book quotes bids and no offers has no one to buy
+/// from, so the leg waits for a later observation rather than trading at the last price.
+#[test]
+fn a_buy_back_waits_while_the_book_quotes_no_offer() {
+    let mut venue = short_one_btc(liquidation("1.1", "0.02"));
+
+    let first = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(one_sided(Some("18200"), None, "18200")),
+        time(2),
+    );
+    assert_eq!(notices(&first), [NoticeKind::Liquidation]);
+    assert!(trades(&first).is_empty(), "{:?}", shape(&first));
+    assert_eq!(balance_now(&venue, base()).margin.unwrap().borrowed, d("1"));
+
+    let second = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("18150", "18250")),
+        time(3),
+    );
+    assert!(notices(&second).is_empty());
+    let bought = trades(&second);
+    assert!(
+        bought
+            .iter()
+            .all(|trade| trade.side == Side::Buy && trade.price == d("18250")),
+        "{bought:?}"
+    );
+    assert_eq!(
+        balance_now(&venue, base()).margin.unwrap(),
+        MarginDetails::default()
+    );
+}
+
+/// A sale takes from the bids. A pair whose book quotes offers and no bids has no one to sell to,
+/// so the liquidation raises nothing there until a bid appears.
+#[test]
+fn a_sale_waits_while_the_book_quotes_no_bid() {
+    let mut venue = long_two_btc(liquidation("1.1", "0.02"));
+
+    let first = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(one_sided(None, Some("5500"), "5500")),
+        time(2),
+    );
+    assert_eq!(notices(&first), [NoticeKind::Liquidation]);
+    assert!(trades(&first).is_empty(), "{:?}", shape(&first));
+    assert_eq!(
+        balance_now(&venue, quote()).margin.unwrap().borrowed,
+        d("10000")
+    );
+
+    let second = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("5450", "5550")),
+        time(3),
+    );
+    let sold = trades(&second);
+    assert!(!sold.is_empty());
+    assert!(
+        sold.iter()
+            .all(|trade| trade.side == Side::Sell && trade.price == d("5450")),
+        "{sold:?}"
+    );
+    assert_eq!(
+        balance_now(&venue, quote()).margin.unwrap(),
+        MarginDetails::default()
+    );
 }

@@ -230,7 +230,7 @@ impl From<MassiveError> for DataError {
 impl From<reqwest::Error> for MassiveError {
     fn from(err: reqwest::Error) -> Self {
         MassiveError::Http {
-            message: err.to_string(),
+            message: rustrade_integration::error::message_with_causes(&err),
         }
     }
 }

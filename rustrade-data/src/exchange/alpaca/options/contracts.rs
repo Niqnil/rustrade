@@ -26,6 +26,10 @@ const MAX_PAGES: usize = 100;
 /// Use builder methods to construct the query, then pass to
 /// [`AlpacaOptionsClient::fetch_contracts`].
 ///
+/// **Set an expiration bound to look past this week.** With neither
+/// [`expiration_gte`](Self::expiration_gte) nor [`expiration_lte`](Self::expiration_lte) set,
+/// Alpaca returns only the contracts that expire before the upcoming weekend, which can be none.
+///
 /// # Example
 ///
 /// ```
@@ -46,7 +50,8 @@ pub struct AlpacaOptionContractQuery {
     pub underlying_symbols: Vec<String>,
     /// Minimum expiration date (inclusive).
     pub expiration_date_gte: Option<Date>,
-    /// Maximum expiration date (inclusive).
+    /// Maximum expiration date (inclusive). With no minimum set either, Alpaca takes the upcoming
+    /// weekend.
     pub expiration_date_lte: Option<Date>,
     /// Minimum strike price (inclusive).
     pub strike_price_gte: Option<Decimal>,
@@ -279,7 +284,8 @@ impl AlpacaOptionsClient {
     ///
     /// # Returns
     ///
-    /// Vector of matching option contracts.
+    /// Vector of matching option contracts. A query with no expiration bound matches only those that
+    /// expire before the upcoming weekend: see [`AlpacaOptionContractQuery`].
     ///
     /// # Errors
     ///

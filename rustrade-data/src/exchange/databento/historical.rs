@@ -21,7 +21,8 @@
 //! let trades = client.fetch_trades(&params, ExchangeId::DatabentoGlbx, "ES").await?;
 //! ```
 
-use super::error::{DatabentoResultExt, decode_error};
+use super::dbn_file::DbnFile;
+use super::error::{DatabentoError, DatabentoErrorKind, DatabentoResultExt, decode_error};
 use super::transformer::{
     dbn_mbp1_to_quote, dbn_ohlcv_to_candle, dbn_trade_to_public_trade,
     ensure_databento_ohlcv_supports,
@@ -32,22 +33,44 @@ use crate::exchange::offset_date_time::offset_from_utc;
 use crate::subscription::candle::{Candle, CandleInterval};
 use crate::subscription::{quote::Quote, trade::PublicTrade};
 use databento::HistoricalClient;
-use databento::dbn::decode::DynDecoder;
-use databento::dbn::enums::VersionUpgradePolicy;
-use databento::dbn::{self, RType, Schema, decode::DecodeRecord};
+use databento::dbn::{self, RType, Schema};
 use databento::historical::timeseries::GetRangeParams;
 use futures::Stream;
 use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::path::Path;
 use tracing::{debug, info};
+
+/// The environment variable [`DatabentoHistorical::from_env`] reads the API key from.
+const API_KEY_ENV: &str = "DATABENTO_API_KEY";
 
 /// Historical data fetcher for Databento.
 ///
 /// Wraps [`HistoricalClient`] for fetching historical market data older than 24 hours.
-#[derive(Debug)]
+///
+/// # ⚠️ A response that is complete but holds cut-short data gives no error
+///
+/// A download whose connection drops part way is a [`DatabentoErrorKind::Network`] error. But if the
+/// server ends its response normally part way through a record or a compressed frame, the
+/// `databento` client reports that as the end of the data, and every `fetch_*` method gives the
+/// records before it as if they were all.
 pub struct DatabentoHistorical {
     client: HistoricalClient,
+    /// Kept so [`with_network`](Self::with_network) can build the client again: the SDK client
+    /// does not hand its key back. Left out of `Debug`.
+    key: String,
+    /// The Historical API base URL in place of the SDK's gateway, set only by tests.
+    base_url: Option<reqwest::Url>,
+}
+
+impl std::fmt::Debug for DatabentoHistorical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The SDK client's own `Debug` shows only the key's last characters.
+        f.debug_struct("DatabentoHistorical")
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DatabentoHistorical {
@@ -60,13 +83,12 @@ impl DatabentoHistorical {
     /// Returns error if `DATABENTO_API_KEY` is not set or client construction fails.
     pub fn from_env() -> Result<Self, DataError> {
         debug!("Creating Databento historical client from env");
-        let client = HistoricalClient::builder()
-            .key_from_env()
-            .with_context("reading API key from env")?
-            .build()
-            .with_context("building historical client")?;
-
-        Ok(Self { client })
+        let key = std::env::var(API_KEY_ENV).map_err(|e| DataError::Databento {
+            kind: DatabentoErrorKind::Authentication,
+            context: "reading API key from env".to_owned(),
+            message: format!("{API_KEY_ENV}: {e}"),
+        })?;
+        Self::build(key, None, &NetworkOptions::default())
     }
 
     /// Create a new historical client with an explicit API key.
@@ -76,13 +98,43 @@ impl DatabentoHistorical {
     /// Returns error if client construction fails.
     pub fn new(api_key: &str) -> Result<Self, DataError> {
         debug!("Creating Databento historical client");
-        let client = HistoricalClient::builder()
-            .key(api_key)
-            .with_context("setting API key")?
-            .build()
-            .with_context("building historical client")?;
+        Self::build(api_key.to_owned(), None, &NetworkOptions::default())
+    }
 
-        Ok(Self { client })
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request goes through the one HTTP client this replaces, so the options hold on all of
+    /// them. It follows the environment's proxy variables, so with one set the server sees the
+    /// proxy's address (see [`NetworkOptions`] § Proxies). The options replace any set before;
+    /// the API key is kept.
+    ///
+    /// # Errors
+    /// [`DataError::Databento`] if the client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, DataError> {
+        Self::build(self.key, self.base_url, &network)
+    }
+
+    /// The client for `key`, sending every request through an HTTP client that makes its
+    /// connections as `network` says.
+    fn build(
+        key: String,
+        base_url: Option<reqwest::Url>,
+        network: &NetworkOptions,
+    ) -> Result<Self, DataError> {
+        let builder = HistoricalClient::builder()
+            .key(&key)
+            .with_context("setting API key")?
+            .http_client_builder(network.apply_to_reqwest(reqwest::Client::builder()));
+        let builder = match &base_url {
+            Some(url) => builder.base_url(url.clone()),
+            None => builder,
+        };
+        let client = builder.build().with_context("building historical client")?;
+        Ok(Self {
+            client,
+            key,
+            base_url,
+        })
     }
 
     /// Fetch historical trades for the given parameters.
@@ -301,8 +353,9 @@ impl DatabentoHistorical {
     ///
     /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is unsupported, or
     /// [`DataError::Databento`] if the initial `get_range` request fails. Per-item
-    /// errors are yielded as `Err` items: a DBN decode failure (the decoder is then in an
-    /// unspecified state — drop the stream), an rtype/schema contract violation
+    /// errors are yielded as `Err` items: a download cut off part way
+    /// ([`DatabentoErrorKind::Network`]) or a DBN decode failure (either is the stream's last
+    /// item), an rtype/schema contract violation
     /// (`assert_ohlcv_rtype_matches`; the stream keeps polling but every record is likely to fail
     /// the same way — drop the stream), or a candle conversion failure (an `UNDEF_PRICE` sentinel
     /// or `close_time` overflow — surfaced, never skipped).
@@ -325,19 +378,21 @@ impl DatabentoHistorical {
             .await
             .with_context("fetching candles")?;
 
+        // `None` once decoding has failed, which ends the stream.
         Ok(futures::stream::unfold(
-            CandleStreamState {
+            Some(CandleStreamState {
                 decoder,
                 exchange,
                 instrument,
                 interval: params.interval,
                 schema,
-            },
-            |mut state| async move {
+            }),
+            |state| async move {
+                let mut state = state?;
                 match state.decoder.decode_record::<dbn::OhlcvMsg>().await {
                     Ok(Some(record)) => {
                         if let Err(e) = assert_ohlcv_rtype_matches(record.hd.rtype, state.schema) {
-                            return Some((Err(e), state));
+                            return Some((Err(e), Some(state)));
                         }
                         let event = dbn_ohlcv_to_candle(record, state.interval).map(
                             |(time_exchange, candle)| MarketEvent {
@@ -348,10 +403,13 @@ impl DatabentoHistorical {
                                 kind: candle,
                             },
                         );
-                        Some((event, state))
+                        Some((event, Some(state)))
                     }
                     Ok(None) => None,
-                    Err(e) => Some((Err(decode_error(e.to_string())), state)),
+                    Err(e) => Some((
+                        Err(DatabentoError::new("decoding DBN record", e).into()),
+                        None,
+                    )),
                 }
             },
         ))
@@ -374,10 +432,10 @@ impl DatabentoHistorical {
     /// `get_range` request fails (e.g. authentication, network, or invalid
     /// params).
     ///
-    /// Per-item errors are yielded as `Err` items on the stream and indicate
-    /// a DBN decode failure. After a decode error the underlying decoder is
-    /// in an unspecified state; callers should drop the stream rather than
-    /// continue polling for more records. Records that successfully decode
+    /// Per-item errors are yielded as `Err` items on the stream: a download
+    /// cut off part way ([`DatabentoErrorKind::Network`]) or a DBN decode
+    /// failure ([`DatabentoErrorKind::Decode`]). Either is the stream's last
+    /// item. Records that successfully decode
     /// but fail conversion to [`PublicTrade`] are logged at `debug` and
     /// skipped silently.
     pub async fn fetch_trades_stream<K: Clone + Send + 'static>(
@@ -398,13 +456,15 @@ impl DatabentoHistorical {
             .await
             .with_context("fetching trades")?;
 
+        // `None` once decoding has failed, which ends the stream.
         Ok(futures::stream::unfold(
-            TradeStreamState {
+            Some(TradeStreamState {
                 decoder,
                 exchange,
                 instrument,
-            },
-            |mut state| async move {
+            }),
+            |state| async move {
+                let mut state = state?;
                 loop {
                     match state.decoder.decode_record::<dbn::TradeMsg>().await {
                         Ok(Some(record)) => match dbn_trade_to_public_trade(record) {
@@ -416,7 +476,7 @@ impl DatabentoHistorical {
                                     instrument: state.instrument.clone(),
                                     kind: trade,
                                 };
-                                return Some((Ok(event), state));
+                                return Some((Ok(event), Some(state)));
                             }
                             Err(e) => {
                                 debug!(error = %e, "Skipping invalid trade record");
@@ -425,7 +485,10 @@ impl DatabentoHistorical {
                         },
                         Ok(None) => return None,
                         Err(e) => {
-                            return Some((Err(decode_error(e.to_string())), state));
+                            return Some((
+                                Err(DatabentoError::new("decoding DBN record", e).into()),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -450,10 +513,10 @@ impl DatabentoHistorical {
     /// `get_range` request fails (e.g. authentication, network, or invalid
     /// params).
     ///
-    /// Per-item errors are yielded as `Err` items on the stream and indicate
-    /// a DBN decode failure. After a decode error the underlying decoder is
-    /// in an unspecified state; callers should drop the stream rather than
-    /// continue polling for more records. Records that successfully decode
+    /// Per-item errors are yielded as `Err` items on the stream: a download
+    /// cut off part way ([`DatabentoErrorKind::Network`]) or a DBN decode
+    /// failure ([`DatabentoErrorKind::Decode`]). Either is the stream's last
+    /// item. Records that successfully decode
     /// but fail conversion to [`Quote`] are logged at `debug` and skipped
     /// silently.
     pub async fn fetch_quotes_stream<K: Clone + Send + 'static>(
@@ -472,13 +535,15 @@ impl DatabentoHistorical {
             .await
             .with_context("fetching quotes")?;
 
+        // `None` once decoding has failed, which ends the stream.
         Ok(futures::stream::unfold(
-            QuoteStreamState {
+            Some(QuoteStreamState {
                 decoder,
                 exchange,
                 instrument,
-            },
-            |mut state| async move {
+            }),
+            |state| async move {
+                let mut state = state?;
                 loop {
                     match state.decoder.decode_record::<dbn::Mbp1Msg>().await {
                         Ok(Some(record)) => match dbn_mbp1_to_quote(record) {
@@ -490,7 +555,7 @@ impl DatabentoHistorical {
                                     instrument: state.instrument.clone(),
                                     kind: quote,
                                 };
-                                return Some((Ok(event), state));
+                                return Some((Ok(event), Some(state)));
                             }
                             Err(e) => {
                                 debug!(error = %e, "Skipping invalid quote record");
@@ -499,7 +564,10 @@ impl DatabentoHistorical {
                         },
                         Ok(None) => return None,
                         Err(e) => {
-                            return Some((Err(decode_error(e.to_string())), state));
+                            return Some((
+                                Err(DatabentoError::new("decoding DBN record", e).into()),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -585,7 +653,7 @@ fn assert_ohlcv_rtype_matches(rtype: u8, schema: Schema) -> Result<(), DataError
 ///
 /// # Arguments
 ///
-/// * `path` - Path to `.dbn` or `.dbn.zst` file
+/// * `path` - Path to `.dbn` or `.dbn.zst` file. The older DBZ format is not read
 /// * `exchange` - ExchangeId to tag events with
 /// * `instrument` - Instrument key to tag events with (use `Arc<K>` for efficiency)
 ///
@@ -600,19 +668,28 @@ fn assert_ohlcv_rtype_matches(rtype: u8, schema: Schema) -> Result<(), DataError
 ///
 /// # Errors
 ///
-/// Returns [`DataError::Databento`] if the file cannot be opened or the DBN
-/// header is invalid.
+/// Returns [`DataError::Databento`] if the file cannot be opened or read
+/// ([`DatabentoErrorKind::Api`]) or its DBN header is damaged or cut short
+/// ([`DatabentoErrorKind::Decode`]).
+///
+/// The iterator's last item is the same error if the file cannot be read further, ends
+/// part way through a record or a compressed frame, or holds a damaged record. A record of
+/// another type, such as a symbol mapping in a file saved from a live session, is a
+/// [`DatabentoErrorKind::Decode`] item too, and the iterator goes on after it.
+///
+/// # ⚠️ An uncompressed file cut exactly between two records gives no error
+///
+/// Nothing in a DBN file says how many records it should hold, so it reads as a complete,
+/// shorter file. The same goes for a compressed file of several frames cut between two of
+/// them. Check that a download finished before loading it.
 pub fn load_trades_from_dbn<K: Clone>(
     path: &Path,
     exchange: ExchangeId,
     instrument: K,
 ) -> Result<impl Iterator<Item = Result<MarketEvent<K, PublicTrade>, DataError>> + use<K>, DataError>
 {
-    let decoder =
-        DynDecoder::from_file(path, VersionUpgradePolicy::AsIs).with_context("opening DBN file")?;
-
     Ok(DbnTradeIterator {
-        decoder,
+        file: DbnFile::open(path)?,
         exchange,
         instrument,
     })
@@ -625,7 +702,7 @@ pub fn load_trades_from_dbn<K: Clone>(
 ///
 /// # Arguments
 ///
-/// * `path` - Path to `.dbn` or `.dbn.zst` file
+/// * `path` - Path to `.dbn` or `.dbn.zst` file. The older DBZ format is not read
 /// * `exchange` - ExchangeId to tag events with
 /// * `instrument` - Instrument key to tag events with (use `Arc<K>` for efficiency)
 ///
@@ -640,18 +717,27 @@ pub fn load_trades_from_dbn<K: Clone>(
 ///
 /// # Errors
 ///
-/// Returns [`DataError::Databento`] if the file cannot be opened or the DBN
-/// header is invalid.
+/// Returns [`DataError::Databento`] if the file cannot be opened or read
+/// ([`DatabentoErrorKind::Api`]) or its DBN header is damaged or cut short
+/// ([`DatabentoErrorKind::Decode`]).
+///
+/// The iterator's last item is the same error if the file cannot be read further, ends
+/// part way through a record or a compressed frame, or holds a damaged record. A record of
+/// another type, such as a symbol mapping in a file saved from a live session, is a
+/// [`DatabentoErrorKind::Decode`] item too, and the iterator goes on after it.
+///
+/// # ⚠️ An uncompressed file cut exactly between two records gives no error
+///
+/// Nothing in a DBN file says how many records it should hold, so it reads as a complete,
+/// shorter file. The same goes for a compressed file of several frames cut between two of
+/// them. Check that a download finished before loading it.
 pub fn load_quotes_from_dbn<K: Clone>(
     path: &Path,
     exchange: ExchangeId,
     instrument: K,
 ) -> Result<impl Iterator<Item = Result<MarketEvent<K, Quote>, DataError>> + use<K>, DataError> {
-    let decoder =
-        DynDecoder::from_file(path, VersionUpgradePolicy::AsIs).with_context("opening DBN file")?;
-
     Ok(DbnQuoteIterator {
-        decoder,
+        file: DbnFile::open(path)?,
         exchange,
         instrument,
     })
@@ -679,7 +765,7 @@ struct QuoteStreamState<K, D> {
 }
 
 struct DbnTradeIterator<K> {
-    decoder: DynDecoder<'static, std::io::BufReader<std::fs::File>>,
+    file: DbnFile,
     exchange: ExchangeId,
     instrument: K,
 }
@@ -689,7 +775,7 @@ impl<K: Clone> Iterator for DbnTradeIterator<K> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            match self.decoder.decode_record::<dbn::TradeMsg>() {
+            match self.file.next_record::<dbn::TradeMsg>() {
                 Ok(Some(record)) => match dbn_trade_to_public_trade(record) {
                     Ok((time_exchange, trade)) => {
                         return Some(Ok(MarketEvent {
@@ -706,16 +792,14 @@ impl<K: Clone> Iterator for DbnTradeIterator<K> {
                     }
                 },
                 Ok(None) => return None,
-                Err(e) => {
-                    return Some(Err(decode_error(e.to_string())));
-                }
+                Err(e) => return Some(Err(e)),
             }
         }
     }
 }
 
 struct DbnQuoteIterator<K> {
-    decoder: DynDecoder<'static, std::io::BufReader<std::fs::File>>,
+    file: DbnFile,
     exchange: ExchangeId,
     instrument: K,
 }
@@ -725,7 +809,7 @@ impl<K: Clone> Iterator for DbnQuoteIterator<K> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            match self.decoder.decode_record::<dbn::Mbp1Msg>() {
+            match self.file.next_record::<dbn::Mbp1Msg>() {
                 Ok(Some(record)) => match dbn_mbp1_to_quote(record) {
                     Ok((time_exchange, quote)) => {
                         return Some(Ok(MarketEvent {
@@ -742,9 +826,7 @@ impl<K: Clone> Iterator for DbnQuoteIterator<K> {
                     }
                 },
                 Ok(None) => return None,
-                Err(e) => {
-                    return Some(Err(decode_error(e.to_string())));
-                }
+                Err(e) => return Some(Err(e)),
             }
         }
     }
@@ -768,6 +850,169 @@ mod tests {
         };
         assert!(trades.is_err());
         assert!(quotes.is_err());
+    }
+
+    /// The error [`load_trades_from_dbn`] gives for a file holding `contents`, or for no file.
+    fn load_error(contents: Option<&[u8]>) -> DataError {
+        let dir = tempfile::tempdir().unwrap();
+        // The path is part of the message, where this word would mean a network error.
+        let path = dir.path().join("network.dbn");
+        if let Some(contents) = contents {
+            std::fs::write(&path, contents).unwrap();
+        }
+        load_trades_from_dbn(&path, ExchangeId::DatabentoGlbx, "ES")
+            .map(|_| ())
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_missing_file_is_not_a_network_error() {
+        let error = load_error(None);
+        assert!(
+            matches!(
+                &error,
+                DataError::Databento {
+                    kind: DatabentoErrorKind::Api,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_cut_short_is_a_decode_error() {
+        // The start of a DBN header that promises 100 more bytes.
+        let error = load_error(Some(b"DBN\x03\x64\x00\x00\x00"));
+        assert!(
+            matches!(
+                &error,
+                DataError::Databento {
+                    kind: DatabentoErrorKind::Decode,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The URL of a server that answers every request with a response that ends before its declared
+    /// length, after a valid DBN header.
+    async fn server_cutting_downloads_off() -> String {
+        use databento::dbn::{Metadata, SType, encode::dbn::Encoder};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let metadata = Metadata::builder()
+            .dataset("GLBX.MDP3")
+            .schema(Some(Schema::Trades))
+            .start(0)
+            .stype_in(Some(SType::RawSymbol))
+            .stype_out(SType::InstrumentId)
+            .build();
+        let mut body = Vec::new();
+        drop(Encoder::with_zstd(&mut body, &metadata).unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                // Read the whole request: closing with some unread would reset the connection.
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                    body.len() + 1_000
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_download_cut_off_part_way_is_a_network_error() {
+        use futures::StreamExt;
+
+        // The context tells a cut-off download from a request that failed, also `Network`.
+        fn assert_network<T: std::fmt::Debug>(method: &str, result: Option<Result<T, DataError>>) {
+            assert!(
+                matches!(
+                    &result,
+                    Some(Err(DataError::Databento {
+                        kind: DatabentoErrorKind::Network,
+                        context,
+                        ..
+                    })) if context.starts_with("decoding")
+                ),
+                "{method}: {result:?}"
+            );
+        }
+
+        let url = server_cutting_downloads_off().await;
+        let mut client = DatabentoHistorical::build(
+            test_key(),
+            Some(url.parse().unwrap()),
+            &NetworkOptions::default(),
+        )
+        .unwrap();
+        let exchange = ExchangeId::DatabentoGlbx;
+        let params = |schema| {
+            GetRangeParams::builder()
+                .dataset("GLBX.MDP3")
+                .symbols("ESM5")
+                .schema(schema)
+                .date_time_range((
+                    time::macros::datetime!(2024-01-01 00:00 UTC),
+                    time::macros::datetime!(2024-01-02 00:00 UTC),
+                ))
+                .build()
+        };
+        let (trades, quotes) = (params(Schema::Trades), params(Schema::Mbp1));
+        let candles = DatabentoOhlcvParams {
+            dataset: "GLBX.MDP3".to_owned(),
+            symbols: vec!["ESM5".to_owned()],
+            time_range: (
+                "2024-01-01T00:00:00Z".parse().unwrap(),
+                "2024-01-02T00:00:00Z".parse().unwrap(),
+            ),
+            interval: CandleInterval::Min1,
+        };
+
+        let stream = client.fetch_trades_stream(&trades, exchange, "ES").await;
+        let mut stream = std::pin::pin!(stream.unwrap());
+        assert_network("fetch_trades_stream", stream.next().await);
+        assert!(stream.next().await.is_none(), "fetch_trades_stream went on");
+        let stream = client.fetch_quotes_stream(&quotes, exchange, "ES").await;
+        let mut stream = std::pin::pin!(stream.unwrap());
+        assert_network("fetch_quotes_stream", stream.next().await);
+        assert!(stream.next().await.is_none(), "fetch_quotes_stream went on");
+        let stream = client.fetch_candles_stream(&candles, exchange, "ES").await;
+        let mut stream = std::pin::pin!(stream.unwrap());
+        assert_network("fetch_candles_stream", stream.next().await);
+        assert!(
+            stream.next().await.is_none(),
+            "fetch_candles_stream went on"
+        );
+
+        let all = client.fetch_trades(&trades, exchange, "ES").await;
+        assert_network("fetch_trades", Some(all));
+        let all = client.fetch_quotes(&quotes, exchange, "ES").await;
+        assert_network("fetch_quotes", Some(all));
+        let all = client.fetch_candles(&candles, exchange, "ES").await;
+        assert_network("fetch_candles", Some(all));
     }
 
     #[test]
@@ -828,6 +1073,42 @@ mod tests {
             get_range.date_time_range.end,
             time::macros::datetime!(2300-01-01 00:00 UTC)
         );
+    }
+
+    /// A dummy API key of the length the SDK accepts, built at run time so the source holds
+    /// nothing a secret scanner reads as a key.
+    fn test_key() -> String {
+        format!("db-{}", "x".repeat(29))
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the key
+    /// and the base URL.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let base_url = Some(url.parse().unwrap());
+            let client =
+                DatabentoHistorical::build(test_key(), base_url, &NetworkOptions::default())
+                    .unwrap();
+            let mut client = client.with_network(from_loopback_2()).unwrap();
+            let _ = client.client.metadata().list_publishers().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    #[test]
+    fn debug_leaves_the_key_out() {
+        let client = DatabentoHistorical::new(&test_key()).unwrap();
+
+        let debug = format!("{client:?}");
+
+        assert!(debug.starts_with("DatabentoHistorical"), "{debug}");
+        assert!(!debug.contains(&test_key()), "{debug}");
     }
 
     #[test]

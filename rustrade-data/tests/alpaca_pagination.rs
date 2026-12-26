@@ -204,6 +204,18 @@ async fn option_snapshots_detects_page_token_cycle() {
     assert_cycle_detected("fetch_snapshots", result.err());
 }
 
+#[tokio::test]
+async fn option_chain_snapshots_detects_page_token_cycle() {
+    let server = MockServer::start().await;
+    mount_self_repeating_page(&server).await;
+
+    let client = options_client_for(&server);
+    let result =
+        await_bounded(client.fetch_chain_snapshots("AAPL", AlpacaOptionFeed::Indicative)).await;
+
+    assert_cycle_detected("fetch_chain_snapshots", result.err());
+}
+
 // ============================================================================
 // No-false-positive baselines (also prove each base-URL override is honored)
 // ============================================================================
@@ -304,5 +316,49 @@ async fn option_contracts_paginate_finite_chain_without_false_positive() {
         server.received_requests().await.unwrap().len(),
         2,
         "exactly two pages should have been fetched"
+    );
+}
+
+/// A chain is read from its own endpoint, which has no default expiration range, rather than from a
+/// contract lookup that has one. A `/` or `?` in the underlying stays inside its path segment, and
+/// every page is asked for at the size Alpaca allows.
+#[tokio::test]
+async fn option_chain_snapshots_read_the_chain_endpoint_to_its_last_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(Sequential::new(vec![
+            serde_json::json!({
+                "snapshots": { "AAPL240119C00150000": { "impliedVolatility": 0.2 } },
+                "next_page_token": "page-2",
+            }),
+            serde_json::json!({
+                "snapshots": { "AAPL261218C00150000": {} },
+                "next_page_token": serde_json::Value::Null,
+            }),
+        ]))
+        .mount(&server)
+        .await;
+
+    let client = options_client_for(&server);
+    let snapshots = await_bounded(client.fetch_chain_snapshots("A/B?", AlpacaOptionFeed::Opra))
+        .await
+        .expect("no error on a well-formed finite chain");
+
+    let symbols: Vec<_> = snapshots.iter().map(|s| s.symbol.as_str()).collect();
+    assert_eq!(symbols, ["AAPL240119C00150000", "AAPL261218C00150000"]);
+    assert_eq!(snapshots[0].implied_volatility, Some(0.2));
+
+    let requests = server.received_requests().await.unwrap();
+    let asked: Vec<_> = requests
+        .iter()
+        .map(|request| (request.url.path(), request.url.query().unwrap()))
+        .collect();
+    let path = "/v1beta1/options/snapshots/A%2FB%3F";
+    assert_eq!(
+        asked,
+        [
+            (path, "feed=opra&limit=1000"),
+            (path, "feed=opra&limit=1000&page_token=page-2"),
+        ]
     );
 }

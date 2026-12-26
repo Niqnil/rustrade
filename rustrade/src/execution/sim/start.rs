@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use rustrade_execution::{
     AccountSnapshot, InstrumentAccountSnapshot, UnindexedAccountSnapshot,
     balance::{AssetBalance, Balance, MarginDetails},
-    margin::SpotMarginConfig,
+    margin::SpotMarginRegime,
     position::{Position, PositionReport},
 };
 use rustrade_instrument::{
@@ -69,10 +69,12 @@ use thiserror::Error;
 ///   a spot position pairs with the valuation asset, in either direction, at that position's
 ///   entry price, if positive. An asset with no such price adds nothing to equity, as the venue
 ///   values an asset it has no market for, and a debt in one is refused, since it could be any
-///   size.
+///   size. A US stock margin account has no leverage limit: its equity, valued the same way, may
+///   not be below the maintenance requirement of its positions.
 ///
 ///   The check stops there. Once markets arrive, the venue values the account at them, and lends
-///   nothing more while the account is over its limit. It does not liquidate.
+///   nothing more while the account is over its limit. It liquidates only as its configuration
+///   says.
 ///
 /// # A reset is a rebuild
 /// There is no reset in place. To start an episode again, build the venue and the `Engine` again
@@ -272,6 +274,23 @@ pub enum SimStartError {
         max_leverage: Decimal,
         unvalued: Vec<AssetNameExchange>,
     },
+    /// The start's equity is below what a US stock margin account must keep against its positions,
+    /// both valued at the start's own prices — see [`SimStart`]'s [Margin](SimStart#margin).
+    /// `unvalued` lists the assets it holds but gives no price for, which add nothing to `equity`.
+    #[error(
+        "SimStart has an equity of {equity} {valuation_asset} against a maintenance requirement \
+         of {required}; held but valued at zero, for want of a price: {unvalued:?}"
+    )]
+    BelowMaintenance {
+        valuation_asset: AssetNameExchange,
+        equity: Decimal,
+        required: Decimal,
+        unvalued: Vec<AssetNameExchange>,
+    },
+    /// The venue's `MockExecutionConfig::spot_margin` is a regime a start cannot be checked
+    /// against.
+    #[error("SimStart cannot check a start against the venue's spot_margin regime")]
+    UnsupportedMarginRegime,
 }
 
 /// A spot instrument a [`SimStart`] seeds a position in, with that position's entry price: what
@@ -291,7 +310,7 @@ impl SimStart {
         self,
         exchange: ExchangeId,
         instruments: &FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
-        spot_margin: Option<&SpotMarginConfig>,
+        spot_margin: Option<&SpotMarginRegime>,
     ) -> Result<(UnindexedAccountSnapshot, Vec<PositionSeed>), SimStartError> {
         let lends = spot_margin.is_some();
 
@@ -500,17 +519,17 @@ impl SimStart {
     }
 }
 
-/// Refuses a start owing more than `config` lends against its equity, both valued at the start's
-/// own `prices` — see [`SimStart`]'s [Margin](SimStart#margin).
+/// Refuses a start owing more than `regime` lends against its equity, or with less equity than it
+/// requires, both valued at the start's own `prices` — see [`SimStart`]'s [Margin](SimStart#margin).
 ///
 /// Values as the venue's own lending limit does, so that a start it accepts is one the venue
 /// would have lent: equity is each asset's net holding, debt each asset's principal and interest.
 fn check_leverage(
-    config: &SpotMarginConfig,
+    regime: &SpotMarginRegime,
     balances: &FnvIndexMap<AssetNameExchange, (Decimal, MarginDetails)>,
     prices: &[StartPrice<'_>],
 ) -> Result<(), SimStartError> {
-    let valuation = config.valuation_asset();
+    let valuation = regime.valuation_asset();
     let mut equity = Decimal::ZERO;
     let mut debt = Decimal::ZERO;
     let mut unvalued = Vec::new();
@@ -533,16 +552,51 @@ fn check_leverage(
         debt += owed * price;
     }
 
-    let max_leverage = config.max_leverage();
-    if debt > (max_leverage - Decimal::ONE) * equity {
-        unvalued.sort();
-        return Err(SimStartError::OverLeveraged {
-            valuation_asset: valuation.clone(),
-            debt,
-            equity,
-            max_leverage,
-            unvalued,
-        });
+    unvalued.sort();
+    match regime {
+        SpotMarginRegime::Cross(config) => {
+            let max_leverage = config.max_leverage();
+            if debt > (max_leverage - Decimal::ONE) * equity {
+                return Err(SimStartError::OverLeveraged {
+                    valuation_asset: valuation.clone(),
+                    debt,
+                    equity,
+                    max_leverage,
+                    unvalued,
+                });
+            }
+        }
+        SpotMarginRegime::UsEquity(config) => {
+            let required = balances
+                .iter()
+                .filter(|(asset, _)| *asset != valuation)
+                .filter_map(|(stock, (total, loan))| {
+                    let net = *total - loan.borrowed - loan.interest;
+                    let side = match net < Decimal::ZERO {
+                        true => Side::Sell,
+                        false => Side::Buy,
+                    };
+                    let price = price_in(stock, valuation, prices)?;
+                    Some(
+                        config
+                            .maintenance_of(stock)
+                            .required(side, net.abs(), price),
+                    )
+                })
+                .sum();
+            if equity < required {
+                return Err(SimStartError::BelowMaintenance {
+                    valuation_asset: valuation.clone(),
+                    equity,
+                    required,
+                    unvalued,
+                });
+            }
+        }
+        // The enum is non-exhaustive outside its crate: a regime added there needs its rule here.
+        _ => {
+            return Err(SimStartError::UnsupportedMarginRegime);
+        }
     }
     Ok(())
 }
@@ -580,7 +634,10 @@ mod tests {
     use super::*;
     use crate::execution::builder::generate_mock_exchange_instruments;
     use rust_decimal_macros::dec;
-    use rustrade_execution::margin::MarginEffect;
+    use rustrade_execution::{
+        margin::{MarginEffect, SpotMarginConfig},
+        stock_margin::UsEquityMarginConfig,
+    };
     use rustrade_instrument::{
         index::IndexedInstruments,
         instrument::kind::{
@@ -636,13 +693,14 @@ mod tests {
     }
 
     /// Spot margin lending up to `max_leverage`, valued in USDT.
-    fn lends(max_leverage: Decimal) -> SpotMarginConfig {
+    fn lends(max_leverage: Decimal) -> SpotMarginRegime {
         SpotMarginConfig::new(
             AssetNameExchange::new("usdt"),
             max_leverage,
             MarginEffect::Borrow,
         )
         .unwrap()
+        .into()
     }
 
     /// The venue's instruments, plus BTC quoted in ETH.
@@ -1220,6 +1278,62 @@ mod tests {
         assert_eq!(
             resolve(dec!(39000)).unwrap_err(),
             over_leveraged(dec!(30000), dec!(9000), dec!(4), &["eth", "spx500"])
+        );
+    }
+
+    #[test]
+    fn a_stock_margin_start_must_meet_its_maintenance_requirement() {
+        let margin =
+            UsEquityMarginConfig::new(AssetNameExchange::new("usdt"), MarginEffect::Borrow).into();
+        let resolve =
+            |start: SimStart| start.resolve(EXCHANGE, &venue_instruments(), Some(&margin));
+        let below = |equity, required, unvalued: &[&str]| SimStartError::BelowMaintenance {
+            valuation_asset: asset("usdt"),
+            equity,
+            required,
+            unvalued: unvalued.iter().map(|name| asset(name)).collect(),
+        };
+
+        // 30,000 of stock short needs 9,000, long 7,500.
+        let short = |quote| SimStart::new(vec![usdt(quote)], vec![short_btc(dec!(1))]);
+        assert!(resolve(short(dec!(39000))).is_ok());
+        assert_eq!(
+            resolve(short(dec!(38999))).unwrap_err(),
+            below(dec!(8999), dec!(9000), &[])
+        );
+        // Interest is owed in stock too: 1.1 of it needs 9,900.
+        let owing = |quote| {
+            SimStart::new(
+                vec![
+                    usdt(quote),
+                    StartBalance::new(asset("btc"), dec!(0)).with_loan(dec!(1), dec!(0.1)),
+                ],
+                vec![short_btc(dec!(1))],
+            )
+        };
+        assert!(resolve(owing(dec!(42900))).is_ok());
+        assert_eq!(
+            resolve(owing(dec!(42899))).unwrap_err(),
+            below(dec!(9899), dec!(9900), &[])
+        );
+        let long = |loan| {
+            SimStart::new(
+                vec![
+                    usdt(dec!(0)).with_loan(loan, dec!(500)),
+                    StartBalance::new(asset("eth"), dec!(10)),
+                ],
+                vec![seed(
+                    "binance_spot-btc_usdt",
+                    Side::Buy,
+                    dec!(1),
+                    dec!(30000),
+                )],
+            )
+        };
+        assert!(resolve(long(dec!(22000))).is_ok());
+        assert_eq!(
+            resolve(long(dec!(22001))).unwrap_err(),
+            below(dec!(7499), dec!(7500), &["eth"])
         );
     }
 

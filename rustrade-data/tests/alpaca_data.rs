@@ -1041,7 +1041,7 @@ async fn test_sip_quote_stream_receives_data() {
 use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::alpaca::options::{
-    AlpacaOptionContractQuery, AlpacaOptionFeed, AlpacaOptionsClient,
+    AlpacaOptionContractQuery, AlpacaOptionFeed, AlpacaOptionSnapshot, AlpacaOptionsClient,
 };
 
 /// Test fetching AAPL option contracts.
@@ -1235,8 +1235,7 @@ async fn test_fetch_chain_snapshots_convenience() {
 
     let client = AlpacaOptionsClient::from_env().expect("Failed to create options client");
 
-    // SPY has a large active option chain (50k+ contracts) — a good stress test
-    // for pagination and the 100-symbol batch limit.
+    // SPY has a large option chain (over 12,000 contracts), so this pages many times.
     let snapshots = client
         .fetch_chain_snapshots("SPY", AlpacaOptionFeed::Indicative)
         .await
@@ -1244,8 +1243,36 @@ async fn test_fetch_chain_snapshots_convenience() {
 
     tracing::info!(count = snapshots.len(), "Fetched SPY chain snapshots");
 
-    // SPY has many options, we should get a substantial number
-    assert!(!snapshots.is_empty(), "No SPY chain snapshots received");
+    // SPY lists contracts years out. The date starts 15 characters from the end of an OCC symbol.
+    let expirations: std::collections::HashSet<_> = snapshots
+        .iter()
+        .filter_map(|snapshot| {
+            let start = snapshot.symbol.len().checked_sub(15)?;
+            snapshot.symbol.get(start..start + 6)
+        })
+        .collect();
+    assert!(
+        expirations.len() > 10,
+        "expected the whole SPY chain, got {} snapshots over {} expirations",
+        snapshots.len(),
+        expirations.len()
+    );
+
+    // Not every contract has traded or has an implied volatility, but across this chain some have.
+    // A field read under the wrong name is empty in all of them.
+    let count = |has: fn(&AlpacaOptionSnapshot) -> bool| {
+        snapshots.iter().filter(|snapshot| has(snapshot)).count()
+    };
+    let quotes = count(|snapshot| snapshot.latest_quote.is_some());
+    let trades = count(|snapshot| snapshot.latest_trade.is_some());
+    let implied_volatilities = count(|snapshot| snapshot.implied_volatility.is_some());
+    tracing::info!(quotes, trades, implied_volatilities, "SPY chain fields");
+    assert!(quotes > 0, "no snapshot has a quote");
+    assert!(trades > 0, "no snapshot has a trade");
+    assert!(
+        implied_volatilities > 0,
+        "no snapshot has an implied volatility"
+    );
 }
 
 // ============================================================================

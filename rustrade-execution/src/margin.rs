@@ -4,18 +4,20 @@
 //! [`MarginEffect`] is what an order does to a margin account's loans: borrow what it lacks, repay
 //! from what it receives, or neither. A live margin client sends it with each order, and the
 //! simulated venue applies it when [`SpotMarginConfig`] turns its spot margin on. A
-//! [`MarginInterestModel`] prices those loans over time; [`PeriodicMarginInterest`] is the
-//! built-in one. A margin client that learns what an order borrowed reports it as a
-//! [`MarginBorrow`], in a [`MarginPlacement`].
+//! [`MarginInterestModel`] prices those loans over time; [`PeriodicMarginInterest`] (a crypto
+//! venue's) and [`DailyMarginInterest`] (a stock broker's) are the built-in ones. A margin client
+//! that learns what an order borrowed reports it as a [`MarginBorrow`], in a [`MarginPlacement`].
 
 use crate::cash_flow::CashFlowLoan;
-use crate::holding_cost::{DayCount, RateSeries, next_whole_interval};
+use crate::holding_cost::{DailyAccrual, DayCount, RateSeries, next_whole_interval};
 use crate::order::{
     Order,
     state::{ActiveOrderState, InactiveOrderState, OrderState, UnindexedOrderState},
 };
+use crate::stock_margin::UsEquityMarginConfig;
 use derive_more::Constructor;
 use fnv::FnvHashMap;
+use itertools::Either;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -317,7 +319,9 @@ pub struct OrderLoan {
 ///   Binance values at an index over several venues. The borrow price window above stands in for
 ///   the window Binance takes over that index.
 /// - **The venue's lending pool.** The venue has whatever it lends: no shared pool runs short, as
-///   one can on a real venue whatever the account's own limits allow.
+///   one can on a real venue whatever the account's own limits allow. A
+///   [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) can say how much of an
+///   instrument's base there is to borrow for a short sale.
 /// - **Interest**, by this configuration alone. A venue given a [`MarginInterestModel`] charges
 ///   it; see that trait.
 ///
@@ -770,6 +774,107 @@ impl From<SpotMarginConfig> for SpotMarginRepr {
     }
 }
 
+/// The rules a simulated spot margin account follows: what it may borrow, and what it must keep.
+///
+/// Serialised under the regime's name: `{"cross": {..}}` or `{"us_equity": {..}}`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SpotMarginRegime {
+    /// A cross margin account as a crypto venue runs one: one leverage limit over the account's
+    /// equity.
+    Cross(SpotMarginConfig),
+    /// A US stock margin account as a broker runs one: a maintenance requirement on each position.
+    UsEquity(UsEquityMarginConfig),
+}
+
+impl From<SpotMarginConfig> for SpotMarginRegime {
+    fn from(config: SpotMarginConfig) -> Self {
+        Self::Cross(config)
+    }
+}
+
+impl From<UsEquityMarginConfig> for SpotMarginRegime {
+    fn from(config: UsEquityMarginConfig) -> Self {
+        Self::UsEquity(config)
+    }
+}
+
+impl SpotMarginRegime {
+    /// The configuration of a [`Cross`](Self::Cross) account, or `None` for any other.
+    pub fn cross(&self) -> Option<&SpotMarginConfig> {
+        match self {
+            Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// As [`cross`](Self::cross), by value.
+    pub fn into_cross(self) -> Option<SpotMarginConfig> {
+        match self {
+            Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// The configuration of a [`UsEquity`](Self::UsEquity) account, or `None` for any other.
+    pub fn us_equity(&self) -> Option<&UsEquityMarginConfig> {
+        match self {
+            Self::Cross(_) => None,
+            Self::UsEquity(config) => Some(config),
+        }
+    }
+
+    /// The asset equity and debt are valued in.
+    pub fn valuation_asset(&self) -> &AssetNameExchange {
+        match self {
+            Self::Cross(config) => config.valuation_asset(),
+            Self::UsEquity(config) => config.valuation_asset(),
+        }
+    }
+
+    /// The effect of an order whose request carries none.
+    pub fn margin_effect(&self) -> MarginEffect {
+        match self {
+            Self::Cross(config) => config.margin_effect(),
+            Self::UsEquity(config) => config.margin_effect(),
+        }
+    }
+
+    /// Whether a loan its order no longer needs is repaid. See
+    /// [`SpotMarginConfig::with_auto_repay_at_cancel`].
+    pub fn auto_repay_at_cancel(&self) -> bool {
+        match self {
+            Self::Cross(config) => config.auto_repay_at_cancel(),
+            Self::UsEquity(config) => config.auto_repay_at_cancel(),
+        }
+    }
+
+    /// The least of `asset` one loan may be, or zero for no minimum.
+    pub fn min_borrow(&self, asset: &AssetNameExchange) -> Decimal {
+        match self {
+            Self::Cross(config) => config.min_borrow(asset),
+            Self::UsEquity(_) => Decimal::ZERO,
+        }
+    }
+
+    /// The most of `asset` the account may owe, or `None` for no cap.
+    pub fn max_borrow(&self, asset: &AssetNameExchange) -> Option<Decimal> {
+        match self {
+            Self::Cross(config) => config.max_borrow(asset),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// Every asset this regime names, possibly more than once.
+    pub(crate) fn assets(&self) -> impl Iterator<Item = &AssetNameExchange> {
+        match self {
+            Self::Cross(config) => Either::Left(config.assets()),
+            Self::UsEquity(config) => Either::Right(config.assets()),
+        }
+    }
+}
+
 /// Why a [`SpotMarginConfig`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -1034,8 +1139,8 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
     }
 }
 
-/// Charges interest on a simulated margin loan: once when the loan is taken, and at boundaries in
-/// time while it stays open.
+/// Charges interest on a simulated margin loan: when the loan is taken, at boundaries in time while
+/// it stays open, or both.
 ///
 /// The simulated venue asks for a charge on each loan its spot margin takes
 /// ([`InterestDue::Borrow`], on the amount just lent), and, through
@@ -1051,6 +1156,10 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
 /// - `next_boundary` must return an instant strictly after `after`, or `None` when the model
 ///   never charges the asset at a boundary. A boundary at or before `after` would charge one
 ///   instant forever, so the venue **panics** on one.
+/// - Boundaries are a fixed schedule, whatever instant they are asked from: where
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` until
+///   `b`, and a later one at `b`. One counted from `after`, such as `after` plus an hour, moves
+///   each time the clock does, and may never be charged.
 /// - A charge's [`interest`](InterestCharge::interest) must not be negative: interest is owed,
 ///   never paid out. The venue **panics** on a negative one.
 /// - Both methods must be pure functions of their arguments: the venue may ask for the same
@@ -1101,8 +1210,8 @@ pub struct InterestCharge {
     /// The interest owed, in the borrowed asset. Never negative; zero charges nothing.
     pub interest: Decimal,
     /// The rate it was charged at, reported as the cash flow's `rate` and used for nothing else,
-    /// so a model may quote it annualised or per its own period. [`PeriodicMarginInterest`]
-    /// reports the annualised rate.
+    /// so a model may quote it annualised or per its own period. The built-in models report the
+    /// annualised rate.
     pub rate: Option<Decimal>,
 }
 
@@ -1151,13 +1260,66 @@ pub struct PeriodicMarginInterest {
     period: SignedDuration,
     day_count: DayCount,
     schedule: InterestSchedule,
+    terms: LoanTerms,
+}
+
+/// The unit an interest model rounds an asset's charge up to unless told otherwise: one satoshi,
+/// the unit crypto venues book interest in.
+const DEFAULT_INTEREST_UNIT: Decimal = Decimal::from_parts(1, 0, 0, false, 8);
+
+/// Each asset's annualised borrow rates, and the unit its charges round up to: what the built-in
+/// interest models have in common.
+#[derive(Debug, Clone, Default)]
+struct LoanTerms {
     rates: FnvHashMap<AssetNameExchange, RateSeries>,
     units: FnvHashMap<AssetNameExchange, Decimal>,
 }
 
-/// The unit a [`PeriodicMarginInterest`] rounds an asset's charge up to unless told otherwise: one
-/// satoshi, the unit crypto venues book interest in.
-const DEFAULT_INTEREST_UNIT: Decimal = Decimal::from_parts(1, 0, 0, false, 8);
+impl LoanTerms {
+    /// # Panics
+    /// If any rate in `rates` is negative.
+    fn set_rates(&mut self, asset: AssetNameExchange, rates: RateSeries) {
+        if let Some(rate) = rates.rates().find(|rate| *rate < Decimal::ZERO) {
+            panic!("margin interest rate for {asset} must not be negative, got {rate}");
+        }
+        self.rates.insert(asset, rates);
+    }
+
+    /// # Panics
+    /// If `unit` is not positive.
+    fn set_unit(&mut self, asset: AssetNameExchange, unit: Decimal) {
+        assert!(
+            unit > Decimal::ZERO,
+            "margin interest unit for {asset} must be positive, got {unit}"
+        );
+        self.units.insert(asset, unit);
+    }
+
+    fn has_rates(&self, asset: &AssetNameExchange) -> bool {
+        self.rates.contains_key(asset)
+    }
+
+    /// The charge on a loan of `principal` of `asset` at `time`: what `accrue` makes of a whole
+    /// year's interest, rounded up to the asset's unit. `None` where the asset has no rate then.
+    fn charge(
+        &self,
+        asset: &AssetNameExchange,
+        principal: Decimal,
+        time: Timestamp,
+        accrue: impl FnOnce(Decimal) -> Decimal,
+    ) -> Option<InterestCharge> {
+        let rate = self.rates.get(asset)?.at(time)?;
+        let unit = self
+            .units
+            .get(asset)
+            .copied()
+            .unwrap_or(DEFAULT_INTEREST_UNIT);
+        Some(InterestCharge::new(
+            (accrue(principal * rate) / unit).ceil() * unit,
+            Some(rate),
+        ))
+    }
+}
 
 impl PeriodicMarginInterest {
     /// Interest charged every `period` on the `day_count` basis, at borrow and each boundary, with
@@ -1174,8 +1336,7 @@ impl PeriodicMarginInterest {
             period,
             day_count,
             schedule: InterestSchedule::default(),
-            rates: FnvHashMap::default(),
-            units: FnvHashMap::default(),
+            terms: LoanTerms::default(),
         }
     }
 
@@ -1186,10 +1347,7 @@ impl PeriodicMarginInterest {
     /// a fault in the data, refused here rather than when the venue first charges it.
     #[must_use]
     pub fn with_rates(mut self, asset: AssetNameExchange, rates: RateSeries) -> Self {
-        if let Some(rate) = rates.rates().find(|rate| *rate < Decimal::ZERO) {
-            panic!("PeriodicMarginInterest rate for {asset} must not be negative, got {rate}");
-        }
-        self.rates.insert(asset, rates);
+        self.terms.set_rates(asset, rates);
         self
     }
 
@@ -1199,11 +1357,7 @@ impl PeriodicMarginInterest {
     /// If `unit` is not positive.
     #[must_use]
     pub fn with_unit(mut self, asset: AssetNameExchange, unit: Decimal) -> Self {
-        assert!(
-            unit > Decimal::ZERO,
-            "PeriodicMarginInterest unit for {asset} must be positive, got {unit}"
-        );
-        self.units.insert(asset, unit);
+        self.terms.set_unit(asset, unit);
         self
     }
 
@@ -1219,7 +1373,7 @@ impl MarginInterestModel for PeriodicMarginInterest {
     fn next_boundary(&self, asset: &AssetNameExchange, after: Timestamp) -> Option<Timestamp> {
         match self.schedule {
             InterestSchedule::AtBorrowOnly => None,
-            InterestSchedule::AtBorrowAndEachBoundary if !self.rates.contains_key(asset) => None,
+            InterestSchedule::AtBorrowAndEachBoundary if !self.terms.has_rates(asset) => None,
             InterestSchedule::AtBorrowAndEachBoundary => next_whole_interval(self.period, after),
         }
     }
@@ -1230,18 +1384,120 @@ impl MarginInterestModel for PeriodicMarginInterest {
         principal: Decimal,
         due: InterestDue,
     ) -> Option<InterestCharge> {
-        let rate = self.rates.get(asset)?.at(due.time())?;
-        let unit = self
-            .units
-            .get(asset)
-            .copied()
-            .unwrap_or(DEFAULT_INTEREST_UNIT);
-        let exact = self.day_count.accrue_span(principal * rate, self.period);
+        self.terms.charge(asset, principal, due.time(), |annual| {
+            self.day_count.accrue_span(annual, self.period)
+        })
+    }
+}
 
-        Some(InterestCharge::new(
-            (exact / unit).ceil() * unit,
-            Some(rate),
-        ))
+/// Margin interest charged in arrears once a day, on what is owed across a cutoff: a stock
+/// broker's interest on a margin account's debit balance.
+///
+/// - **When.** At each cutoff of the [`DailyAccrual`], on the principal owed there. Nothing is
+///   charged when a loan is taken, so one repaid before the next cutoff costs nothing. The cutoff
+///   must be the instant the market's trade date ends: see `# The cutoff`.
+/// - **How many days.** What the accrual says each cutoff covers. A broker that charges the
+///   *settled* debit every calendar day is reproduced by [`AccrualDays::Settlement`] with the
+///   market's settlement lag. The venue books a loan on its trade date, and a loan held from one
+///   cutoff to the next is owed, once settled, for the days between the two settlements: at T+1,
+///   a debit held across Thursday's cutoff alone pays three days, Friday to Monday.
+///   [`AccrualDays::Calendar`] charges the trade-date debit one day at a time.
+/// - **How much.** `principal × rate × days / basis`, where the rate is annualised, read from the
+///   asset's [`RateSeries`] at the cutoff. Each charge is rounded **up** to the asset's unit,
+///   `1e-8` unless set by [`with_unit`](Self::with_unit).
+/// - **Which assets.** Only those given rates, usually the account's cash. A loan of any other
+///   asset, or a cutoff before its series begins, is charged nothing. A venue books a short sale as
+///   a loan of the shares sold, which a stock broker charges no interest on but may charge a
+///   borrow fee for, so give shares no rates here: see
+///   [`StockBorrowFee`](crate::stock_borrow::StockBorrowFee).
+///
+/// # The cutoff
+/// Give the accrual the time the market's *trade date* ends, not the time its regular session
+/// closes. For US stocks that is 20:00 New York time, since a trade in extended hours keeps that
+/// day's trade date. With a 16:00 cutoff, a purchase at 17:00 would first be charged at the next
+/// day's cutoff, as if it settled a day later than it does, and a sale at 17:00 would be charged
+/// for days its proceeds had already settled the debit.
+///
+/// # What it does not model
+/// - **Posting.** Brokers accrue interest daily and debit it once a month. Here each charge is owed
+///   at its cutoff, so equity falls as interest accrues. Interest never earns interest, where a
+///   broker charges it on a debit that includes the months already posted.
+/// - **Short sale proceeds.** The venue adds them to free cash, so a purchase they pay for borrows
+///   nothing. A broker holds them as collateral for the short and charges interest on the purchase.
+/// - **Netting.** Interest is charged on the loan, not on the loan less the account's free cash. A
+///   broker nets the two, so sell with [`MarginEffect::Repay`]: the proceeds of any other order
+///   leave the loan owed, and charged.
+/// - **Tiered rates.** An asset has one rate at a time, whatever the size of the debit.
+/// - **Trading days that do not settle.** The accrual has one calendar for its cutoffs and for
+///   settlement. A loan taken or repaid on a day the market trades but does not settle, such as a
+///   US bank holiday on which the stock exchanges open, can be charged for a day or so more or less
+///   than a broker charges. One held across that day is not affected.
+///
+/// # Panics
+/// When the venue asks for a cutoff or a charge, if the accrual's settlement calendar never
+/// settles: see [`DailyAccrual::next_boundary`].
+///
+/// [`AccrualDays::Settlement`]: crate::holding_cost::AccrualDays::Settlement
+/// [`AccrualDays::Calendar`]: crate::holding_cost::AccrualDays::Calendar
+#[derive(Debug, Clone)]
+pub struct DailyMarginInterest {
+    accrual: DailyAccrual,
+    terms: LoanTerms,
+}
+
+impl DailyMarginInterest {
+    /// Interest charged at each of `accrual`'s cutoffs, with no asset's rates yet. The cutoff must
+    /// be the time the market's trade date ends, such as 20:00 New York time for US stocks.
+    pub fn new(accrual: DailyAccrual) -> Self {
+        Self {
+            accrual,
+            terms: LoanTerms::default(),
+        }
+    }
+
+    /// Charges a loan of `asset` at the annualised rates in `rates`.
+    ///
+    /// # Panics
+    /// If any rate in `rates` is negative: a borrower is never paid interest, so a negative rate is
+    /// a fault in the data, refused here rather than when the venue first charges it.
+    #[must_use]
+    pub fn with_rates(mut self, asset: AssetNameExchange, rates: RateSeries) -> Self {
+        self.terms.set_rates(asset, rates);
+        self
+    }
+
+    /// Rounds each charge on `asset` up to a multiple of `unit` instead of `1e-8`.
+    ///
+    /// # Panics
+    /// If `unit` is not positive.
+    #[must_use]
+    pub fn with_unit(mut self, asset: AssetNameExchange, unit: Decimal) -> Self {
+        self.terms.set_unit(asset, unit);
+        self
+    }
+}
+
+impl MarginInterestModel for DailyMarginInterest {
+    fn next_boundary(&self, asset: &AssetNameExchange, after: Timestamp) -> Option<Timestamp> {
+        self.terms
+            .has_rates(asset)
+            .then(|| self.accrual.next_boundary(after))
+    }
+
+    fn charge(
+        &self,
+        asset: &AssetNameExchange,
+        principal: Decimal,
+        due: InterestDue,
+    ) -> Option<InterestCharge> {
+        match due {
+            InterestDue::Borrow(_) => None,
+            InterestDue::Boundary(cutoff) => {
+                self.terms.charge(asset, principal, cutoff, |annual| {
+                    self.accrual.accrue(annual, cutoff)
+                })
+            }
+        }
     }
 }
 
@@ -1249,7 +1505,33 @@ impl MarginInterestModel for PeriodicMarginInterest {
 #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
+    use crate::holding_cost::{AccrualDays, HolidayCalendar};
+    use jiff::civil::{date, time};
     use rust_decimal_macros::dec;
+    use rustrade_instrument::zone::new_york;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_regime_is_serialised_under_its_name() {
+        let config = SpotMarginConfig::new(
+            AssetNameExchange::new("usdt"),
+            Decimal::from(3),
+            MarginEffect::Borrow,
+        )
+        .unwrap();
+        let regime = SpotMarginRegime::from(config.clone());
+        let json = serde_json::to_value(&regime).unwrap();
+        assert_eq!(json["cross"], serde_json::to_value(&config).unwrap());
+        assert_eq!(
+            serde_json::from_value::<SpotMarginRegime>(json).unwrap(),
+            regime
+        );
+        assert!(
+            serde_json::from_value::<SpotMarginRegime>(serde_json::to_value(&config).unwrap())
+                .is_err(),
+            "a configuration without its regime's name is refused"
+        );
+    }
 
     /// A placement's loan is its order's, at its state's time, when the answer reports a loan and
     /// the state names a venue order id, and none otherwise.
@@ -2013,6 +2295,124 @@ mod tests {
                 .charge(&btc(), dec!(1), InterestDue::Borrow(start))
                 .is_some()
         );
+    }
+
+    fn usd() -> AssetNameExchange {
+        AssetNameExchange::new("usd")
+    }
+
+    /// Interest on USD at 7.2% a year on Act360, which is 0.02% a day, charged at 20:00 New York
+    /// time, when a US stock's trade date ends, on the days `days` says.
+    fn daily_usd(days: AccrualDays) -> DailyMarginInterest {
+        DailyMarginInterest::new(DailyAccrual::new(
+            time(20, 0, 0, 0),
+            new_york().clone(),
+            days,
+            DayCount::Act360,
+        ))
+        .with_rates(usd(), RateSeries::constant(dec!(0.072)))
+    }
+
+    /// US settlement at T+1, closed on Monday 2026-09-07 (Labor Day).
+    fn settled() -> AccrualDays {
+        AccrualDays::Settlement {
+            calendar: Arc::new(HolidayCalendar::new([date(2026, 9, 7)])),
+            lag: 1,
+        }
+    }
+
+    #[test]
+    fn a_daily_debit_is_charged_at_the_cutoff_and_never_when_borrowed() {
+        let model = daily_usd(AccrualDays::Calendar);
+        let borrowed = utc("2026-10-14T14:30:00Z");
+        // 20:00 in New York, on daylight time and then on standard time.
+        let cutoff = utc("2026-10-15T00:00:00Z");
+
+        assert_eq!(
+            model.charge(&usd(), dec!(10000), InterestDue::Borrow(borrowed)),
+            None
+        );
+        assert_eq!(model.next_boundary(&usd(), borrowed), Some(cutoff));
+        assert_eq!(
+            model.charge(&usd(), dec!(10000), InterestDue::Boundary(cutoff)),
+            Some(InterestCharge::new(dec!(2), Some(dec!(0.072))))
+        );
+        assert_eq!(
+            model.next_boundary(&usd(), utc("2026-12-14T14:30:00Z")),
+            Some(utc("2026-12-15T01:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn a_settled_debit_pays_for_the_days_between_settlements() {
+        let model = daily_usd(settled());
+        let charged = |cutoff: &str| {
+            model
+                .charge(&usd(), dec!(10000), InterestDue::Boundary(utc(cutoff)))
+                .unwrap()
+                .interest
+        };
+
+        // Wednesday settles Thursday, and Thursday's trades Friday: one day.
+        assert_eq!(charged("2026-10-15T00:00:00Z"), dec!(2));
+        // Thursday settles Friday, and Friday's trades Monday: three days.
+        assert_eq!(charged("2026-10-16T00:00:00Z"), dec!(6));
+        // Friday settles Monday, and Monday's trades Tuesday: one day, and no weekend cutoff.
+        assert_eq!(charged("2026-10-17T00:00:00Z"), dec!(2));
+        assert_eq!(
+            model.next_boundary(&usd(), utc("2026-10-17T00:00:00Z")),
+            Some(utc("2026-10-20T00:00:00Z"))
+        );
+        // Thursday before Labor Day settles Friday, and Friday's trades Tuesday: four days.
+        assert_eq!(charged("2026-09-04T00:00:00Z"), dec!(8));
+    }
+
+    #[test]
+    fn a_daily_debit_uses_the_rate_at_the_cutoff_and_its_unit() {
+        let changes = utc("2026-10-15T00:00:00Z");
+        let rates = RateSeries::new(vec![(changes, dec!(0.072))]).unwrap();
+        let model = DailyMarginInterest::new(DailyAccrual::new(
+            time(20, 0, 0, 0),
+            new_york().clone(),
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        ))
+        .with_rates(usd(), rates)
+        .with_unit(usd(), dec!(0.01));
+        let day = SignedDuration::from_hours(24);
+
+        // No rate yet at the cutoff the day before.
+        assert_eq!(
+            model.charge(&usd(), dec!(10001), InterestDue::Boundary(changes - day)),
+            None
+        );
+        // 0.02% of 10,001 is 2.0002, rounded up to the cent.
+        assert_eq!(
+            model
+                .charge(&usd(), dec!(10001), InterestDue::Boundary(changes))
+                .unwrap()
+                .interest,
+            dec!(2.01)
+        );
+        // An asset with no rates, such as shares sold short, is never charged.
+        assert_eq!(model.next_boundary(&btc(), changes), None);
+        assert_eq!(
+            model.charge(&btc(), dec!(1), InterestDue::Boundary(changes)),
+            None
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "rate for usd must not be negative, got -0.01")]
+    fn a_negative_daily_rate_panics() {
+        let _ =
+            daily_usd(AccrualDays::Calendar).with_rates(usd(), RateSeries::constant(dec!(-0.01)));
+    }
+
+    #[test]
+    #[should_panic(expected = "unit for usd must be positive")]
+    fn a_daily_unit_that_is_not_positive_panics() {
+        let _ = daily_usd(AccrualDays::Calendar).with_unit(usd(), Decimal::ZERO);
     }
 
     #[test]

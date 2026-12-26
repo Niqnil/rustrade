@@ -5,7 +5,8 @@
 //! # Endpoints
 //!
 //! - [`AlpacaOptionsClient::fetch_contracts`]: `GET /v2/options/contracts` — discover available contracts
-//! - [`AlpacaOptionsClient::fetch_snapshots`]: `GET /v1beta1/options/snapshots` — chain snapshots with Greeks
+//! - [`AlpacaOptionsClient::fetch_snapshots`]: `GET /v1beta1/options/snapshots` — snapshots with Greeks of named contracts
+//! - [`AlpacaOptionsClient::fetch_chain_snapshots`]: `GET /v1beta1/options/snapshots/{underlying_symbol}` — snapshots with Greeks of a whole chain
 //!
 //! # Authentication
 //!
@@ -40,9 +41,9 @@
 //!
 //! # Testing Status
 //!
-//! **Tested locally, CI planned (free tier — paper trading allowed):**
+//! **Tested in CI against the real endpoints (free tier):**
 //! - Contract discovery via `fetch_contracts()`
-//! - Indicative feed (15-min delayed) via `fetch_snapshots()`
+//! - Indicative feed (15-min delayed) via `fetch_snapshots()` and `fetch_chain_snapshots()`
 //!
 //! **NOT tested (requires OPRA subscription via Algo Trader Plus):**
 //! - OPRA real-time feed — implemented but unverified against real endpoints
@@ -60,6 +61,7 @@ pub use contracts::{AlpacaOptionContract, AlpacaOptionContractQuery};
 pub use snapshots::{AlpacaOptionFeed, AlpacaOptionQuote, AlpacaOptionSnapshot, AlpacaOptionTrade};
 
 use super::rest::AlpacaRestClient;
+use rustrade_integration::protocol::network::NetworkOptions;
 
 /// Errors from Alpaca options API operations.
 ///
@@ -118,6 +120,17 @@ impl AlpacaOptionsClient {
         })
     }
 
+    /// The same client making its connections as `network` says; see
+    /// [`AlpacaRestClient::with_network`].
+    ///
+    /// # Errors
+    /// [`AlpacaOptionsError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, AlpacaOptionsError> {
+        Ok(Self {
+            rest: self.rest.with_network(network)?,
+        })
+    }
+
     /// Override both API base URLs (broker and data) on the underlying transport.
     ///
     /// See [`AlpacaRestClient::with_base_urls`] — points the client at API-compatible
@@ -147,5 +160,28 @@ mod tests {
 
         assert!(!debug_str.contains("test-key-id"));
         assert!(!debug_str.contains("test-secret-value"));
+    }
+
+    /// The options reach the transport every request goes through.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = AlpacaOptionsClient::new("test-key-id", "test-secret-value", true)
+                .unwrap()
+                .with_base_urls(&url, &url)
+                .with_network(from_loopback_2())
+                .unwrap();
+            let request = client.rest.get(&format!("{url}/v1beta1/options/snapshots"));
+            let _ = client
+                .rest
+                .request_with_retry::<serde_json::Value>(request)
+                .await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
     }
 }

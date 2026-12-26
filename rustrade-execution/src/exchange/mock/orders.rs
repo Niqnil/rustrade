@@ -22,6 +22,42 @@ use thiserror::Error;
 /// An open order held by a simulated venue.
 pub type OpenOrder = Order<ExchangeId, InstrumentNameExchange, Open>;
 
+/// Shares of a stock a venue located for an account to borrow, which count until their locate
+/// lapses. See [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel)'s `# Locates`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+pub struct LocatedShares {
+    /// How many.
+    pub shares: Decimal,
+    /// The first instant they no longer count.
+    pub until: Timestamp,
+}
+
+impl LocatedShares {
+    /// `located`, or `None` if it has lapsed at `now` or is of no shares.
+    pub(super) fn live(located: Option<Self>, now: Timestamp) -> Option<Self> {
+        located.filter(|located| now < located.until && located.shares > Decimal::ZERO)
+    }
+
+    /// Both, less what has lapsed at `now`, taken to lapse when the first of them does.
+    pub(super) fn join(a: Option<Self>, b: Option<Self>, now: Timestamp) -> Option<Self> {
+        match (Self::live(a, now), Self::live(b, now)) {
+            (Some(a), Some(b)) => Some(Self {
+                shares: a.shares + b.shares,
+                until: a.until.min(b.until),
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// No more than `shares` of them.
+    pub(super) fn at_most(self, shares: Decimal) -> Self {
+        Self {
+            shares: self.shares.min(shares),
+            ..self
+        }
+    }
+}
+
 /// The balance a venue is holding against one resting order.
 ///
 /// Recorded so the venue settles on a fill, and releases on a cancel, **exactly** what it took when
@@ -54,9 +90,9 @@ pub struct Reservation {
     /// default at placement, so that a resting order's later fill borrows or repays as it
     /// was placed to.
     pub effect: MarginEffect,
-    /// The interest a margin account charged on [`borrowed`](Self::borrowed) when it lent it, not
-    /// yet reported. Empty unless the order borrowed when it rested or was held and has traded
-    /// nothing since: the interest on a loan a fill takes is reported after that fill.
+    /// What a margin account charged for [`borrowed`](Self::borrowed) when it lent it, interest and
+    /// any locate fee, not yet reported. Empty unless the order borrowed when it rested or was held
+    /// and has traded nothing since: the charge on a loan a fill takes is reported after that fill.
     ///
     /// The balance restated when the order rested already includes the charge. Its cash flow is
     /// held back because nothing has traded: no position exists yet for it to belong to. The
@@ -67,6 +103,11 @@ pub struct Reservation {
     /// An order still open when a run stops has reported neither. Its balance includes the charge,
     /// but no cash flow reports it until the order is cancelled or expires.
     pub unreported_interest: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
+    /// The shares it [`borrowed`](Self::borrowed) that a stock borrow model located, until their
+    /// locate lapses, or `None` if they needed none. Those repaid before then are still located,
+    /// for the account's next short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located: Option<LocatedShares>,
 }
 
 impl Reservation {
@@ -845,6 +886,15 @@ impl OpenOrders {
         self.by_id.values().map(|resting| &resting.order)
     }
 
+    /// Every open order the venue holds nothing against, in no particular order: see
+    /// [`RestingOrder::reservation`].
+    pub fn iter_unreserved(&self) -> impl Iterator<Item = &OpenOrder> + '_ {
+        self.by_id
+            .values()
+            .filter(|resting| resting.reservation.is_none())
+            .map(|resting| &resting.order)
+    }
+
     /// One instrument's resting orders on one side, **best price first** and earliest first within
     /// a price.
     ///
@@ -1252,6 +1302,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located: None,
         };
 
         let Err(AlreadyResting(refused)) = open.insert(RestingOrder::new(
@@ -1515,6 +1566,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located: None,
         }
     }
 

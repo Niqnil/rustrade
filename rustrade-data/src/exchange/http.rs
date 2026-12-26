@@ -35,13 +35,66 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 #[cfg(feature = "_paced-rest")]
 pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// A `reqwest` client builder with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`], for each client to
-/// add its own User-Agent, redirect policy and any total timeout.
+/// A `reqwest` client builder with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`], then `network`
+/// applied (so its connect timeout replaces [`CONNECT_TIMEOUT`]), for each client to add its own
+/// User-Agent, redirect policy and any total timeout.
 #[cfg(feature = "_paced-rest")]
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
+pub(crate) fn client_builder(
+    network: &rustrade_integration::protocol::network::NetworkOptions,
+) -> reqwest::ClientBuilder {
+    network.apply_to_reqwest(
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT),
+    )
+}
+
+/// Where the HTTP client of a client that also takes one from the caller (`with_client`) came
+/// from: built by the client with these network options, or supplied by the caller, who set up its
+/// connections. The two do not combine, in either order: options cannot reach a supplied client,
+/// and building a client for them would drop the supplied one.
+#[derive(Debug, Clone)]
+pub(crate) enum HttpClientSource {
+    /// Built by the client, with these options.
+    Built(rustrade_integration::protocol::network::NetworkOptions),
+    /// Supplied by the caller.
+    Supplied,
+}
+
+/// How [`HttpClientSource`] names a supplied client in an `UnsupportedNetworkOption`.
+const SUPPLIED_CLIENT: &str = "an HTTP client supplied with `with_client`";
+
+impl HttpClientSource {
+    /// Record that the caller supplied the client.
+    ///
+    /// # Errors
+    /// The first option set on the client built before, which the supplied client would drop.
+    pub(crate) fn supply(
+        &mut self,
+    ) -> Result<(), rustrade_integration::protocol::network::UnsupportedNetworkOption> {
+        if let Self::Built(network) = self {
+            network.ensure_supported(&[], SUPPLIED_CLIENT)?;
+        }
+        *self = Self::Supplied;
+        Ok(())
+    }
+
+    /// Whether to build a client for `network`: not when the caller supplied the client and
+    /// `network` sets nothing, so the supplied client stays.
+    ///
+    /// # Errors
+    /// The first option `network` sets when the caller supplied the client: it cannot reach it.
+    pub(crate) fn builds_for(
+        &self,
+        network: &rustrade_integration::protocol::network::NetworkOptions,
+    ) -> Result<bool, rustrade_integration::protocol::network::UnsupportedNetworkOption> {
+        match self {
+            Self::Built(_) => Ok(true),
+            Self::Supplied => network
+                .ensure_supported(&[], SUPPLIED_CLIENT)
+                .map(|()| false),
+        }
+    }
 }
 
 /// The time between requests at `rate` requests per `period`, for a
@@ -101,9 +154,9 @@ pub(crate) async fn read_body_capped(
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
-/// Fetching a whole file (CSV or JSON) for the file-reading clients, and classifying every other
-/// answer.
-#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+/// Fetching a whole file (CSV or JSON) or web page for the clients that read them, and
+/// classifying every other answer.
+#[cfg(any(feature = "us-treasury", feature = "cboe", feature = "federal-reserve"))]
 pub(crate) mod file;
 
 #[cfg(test)]
@@ -137,10 +190,110 @@ mod truncate_str_tests {
     }
 }
 
+/// Test support for the clients that flatten a request's error into a message.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test support: a panic is the failure report
+pub(crate) mod refused_test {
+    use std::net::{Ipv4Addr, TcpStream};
+    use tokio::net::TcpSocket;
+
+    /// A socket holding a port that refuses connections, a base URL there, and the system's own
+    /// words for the refusal: the innermost cause of a request there, which a `reqwest::Error`'s
+    /// own message leaves out.
+    ///
+    /// The socket is bound and never listens, so Linux refuses a connection to the port while the
+    /// socket lives; another system may leave it unanswered instead. Keep the socket until the
+    /// request has failed: once it is dropped, another test's server may take the port.
+    pub(crate) fn refusing_server() -> (TcpSocket, String, String) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let refusal = TcpStream::connect(address).unwrap_err().to_string();
+        (socket, format!("http://{address}"), refusal)
+    }
+}
+
+/// Test support for the clients' network options: where a client's request comes from. Linux
+/// only, as its callers: other systems do not route all of 127.0.0.0/8 to the loopback. The Binance
+/// historical client, always built, is one of them.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // Test support: a panic is the failure report
+pub(crate) mod network_test {
+    use rustrade_integration::protocol::network::NetworkOptions;
+    use std::{
+        future::Future,
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+    use tokio::net::TcpListener;
+
+    /// 127.0.0.2: Linux routes all of 127.0.0.0/8 to the loopback, so a client can connect from
+    /// it to a listener on 127.0.0.1.
+    pub(crate) const LOOPBACK_2: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+    /// Options connecting from [`LOOPBACK_2`].
+    pub(crate) fn from_loopback_2() -> NetworkOptions {
+        NetworkOptions::default().with_local_address(LOOPBACK_2)
+    }
+
+    /// The address the request `send` makes comes from. `send` is given the base URL
+    /// (`http://127.0.0.1:<port>`) of a listener that accepts one connection and closes it
+    /// unanswered, so the request fails at once; its result is not looked at.
+    ///
+    /// The clients follow the proxy environment variables, so on a host that sets one without
+    /// listing `127.0.0.1` in `NO_PROXY`, the listener sees the proxy, or nothing.
+    pub(crate) async fn peer_of<Send, Sent>(send: Send) -> IpAddr
+    where
+        Send: FnOnce(String) -> Sent,
+        Sent: Future,
+    {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+
+        let _ = tokio::time::timeout(Duration::from_secs(10), send(url)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .expect("nothing connected")
+            .unwrap()
+            .ip()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Tests should panic on unexpected values.
 mod tests {
     use super::*;
+
+    /// The options' connect timeout replaces [`CONNECT_TIMEOUT`], here on a connection whose TLS
+    /// handshake never completes (the listener accepts and says nothing).
+    #[cfg(feature = "_paced-rest")]
+    #[tokio::test]
+    async fn the_network_options_connect_timeout_replaces_the_default() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _held = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let network = rustrade_integration::protocol::network::NetworkOptions::default()
+            .with_connect_timeout(std::time::Duration::from_millis(200));
+        let client = client_builder(&network).no_proxy().build().unwrap();
+        let started = std::time::Instant::now();
+
+        let error = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(error.is_connect() && error.is_timeout(), "{error:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

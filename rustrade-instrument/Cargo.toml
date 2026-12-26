@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-instrument"
-version = "0.25.0"
+version = "0.26.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -26,10 +26,13 @@ test-utils = ["dep:tracing", "dep:tracing-subscriber"]
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
 serde_json = { workspace = true }
+# Times IndexedInstruments' lookups and build, and the internal name constructors
+# (benches/index_lookup).
+criterion = { workspace = true }
 
 [dependencies]
 # IBKR (optional, behind "ibkr" feature)
-ibapi = { version = "=5.8.0", optional = true, default-features = false, features = ["sync"] }
+ibapi = { version = "=6.2.0", optional = true, default-features = false, features = ["sync"] }
 fnv = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 # Log capture for tests (optional, behind "test-utils")
@@ -56,3 +59,8 @@ thiserror = { workspace = true }
 [[test]]
 name = "log_capture"
 required-features = ["test-utils"]
+
+[[bench]]
+name = "index_lookup"
+path = "benches/index_lookup/mod.rs"
+harness = false

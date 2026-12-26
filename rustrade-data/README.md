@@ -6,8 +6,8 @@ Integration library for streaming public market data from exchanges and data pro
 
 Binance, Bitfinex, Bitmex, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The other
 exchanges and the data providers are each behind a Cargo feature, none enabled by default:
-`alpaca`, `alpha-vantage`, `cboe`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet` adds
-Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
+`alpaca`, `alpha-vantage`, `cboe`, `databento`, `federal-reserve`, `hyperliquid`, `ibkr`, `lse`
+(`lse-parquet` adds Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 
 | Exchange | Constructor | InstrumentKinds | SubscriptionKinds |
 |:--------:|:-----------:|:---------------:|:-----------------:|
@@ -77,6 +77,7 @@ Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 | **SEC EDGAR** | `SecEdgarClient::new(user_agent)` | Spot (Equities) | Earnings releases (past; REST, not a subscription) |
 | **Cboe** (public files) | `CboeClient::new()` | Indices, Future (VX) | VIX-family index history, VX expiries and daily settlements (REST, not a subscription) |
 | **US Treasury** (public files) | `UsTreasuryClient::new()` | — | Daily par yield curve, from 1990 (REST, not a subscription) |
+| **Federal Reserve** (public pages) | `FederalReserveClient::new()` | — | FOMC meeting calendar and statement release times (REST, not a subscription) |
 | **ThetaData** (REST, via a running Theta Terminal) | `ThetaDataClient::new()` | Option, Spot (Equities), indices | Quotes, Candles, open interest, end-of-day, snapshots (historical; not a subscription) |
 
 > **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**

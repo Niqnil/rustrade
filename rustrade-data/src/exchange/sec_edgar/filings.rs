@@ -2,11 +2,7 @@
 //! releases in it.
 
 use super::error::SecEdgarError;
-use crate::earnings::ReleaseTiming;
-use jiff::{
-    Timestamp,
-    civil::{Date, Time},
-};
+use jiff::{Timestamp, civil::Date};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -20,9 +16,12 @@ const FOREIGN_FORMS: [&str; 3] = ["20-F", "40-F", "6-K"];
 /// Item 2.02 of Form 8-K, "Results of Operations and Financial Condition".
 const RESULTS_ITEM: &str = "2.02";
 
-/// The regular session of the US equity exchanges, New York time.
-const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
-const SESSION_CLOSE: Time = jiff::civil::time(16, 0, 0, 0);
+/// Quarterly and annual reports on forms SEC has retired, such as small-business filers' (to 2009).
+const LEGACY_PERIODIC_FORMS: [&str; 5] = ["10-KSB", "10-QSB", "10-KSB40", "10-K405", "10-KT405"];
+
+/// The notices a successor registrant files when it takes over its predecessor's registration,
+/// as a new holding company does: under Exchange Act Rule 12b-2 (8-K12B) or 12g-3 (8-K12G3).
+const SUCCESSION_FORMS: [&str; 2] = ["8-K12B", "8-K12G3"];
 
 /// The submissions document of one company (`/submissions/CIK##########.json`), reduced to what
 /// this integration reads.
@@ -155,7 +154,9 @@ pub(crate) enum Releases<'a> {
 ///   figures, or preliminary results. The full release comes last, by the time the report is
 ///   filed.
 /// - **No later than the next period end**, so a report filed late cannot claim the next
-///   period's release.
+///   period's release. Among `filings` of registrants whose periods end on different dates, that
+///   next period can be another registrant's, and a release filed after it ends is lost to its own
+///   period.
 /// - **A period whose report is not filed yet has no release here**: until then, nothing in the
 ///   index says which Item 2.02 filing is its release.
 /// - 8-K/A amendments are left out; an amended release keeps its original date.
@@ -173,10 +174,7 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
         }
     }
     if periods.is_empty() {
-        let foreign = filings
-            .iter()
-            .any(|f| FOREIGN_FORMS.contains(&f.form.trim_end_matches("/A")));
-        return if foreign {
+        return if files_foreign_reports(filings) {
             Releases::ForeignPrivateIssuer
         } else {
             Releases::Paired(Vec::new())
@@ -212,6 +210,47 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
     Releases::Paired(paired)
 }
 
+/// Whether `filings` hold a foreign private issuer's reports (20-F, 40-F, 6-K, or an amendment).
+pub(crate) fn files_foreign_reports(filings: &[Filing]) -> bool {
+    filings
+        .iter()
+        .any(|f| FOREIGN_FORMS.contains(&f.form.trim_end_matches("/A")))
+}
+
+/// The filing date of the earliest quarterly or annual report among `filings`: where a company's
+/// reporting history in them starts. The small-business and pre-2003 forms count here, though no
+/// release is paired with them.
+pub(crate) fn first_report_filed<'a>(
+    filings: impl IntoIterator<Item = &'a Filing>,
+) -> Option<Date> {
+    filings
+        .into_iter()
+        .filter(|f| {
+            let form = f.form.as_str();
+            PERIODIC_FORMS.contains(&form) || LEGACY_PERIODIC_FORMS.contains(&form)
+        })
+        .map(|f| f.filed)
+        .min()
+}
+
+/// The earliest succession notice in `own`, one company's filings, that is filed after `from`
+/// with no quarterly or annual report filed before it: `first_report_filed` is the first report
+/// among every company read for the same entity.
+///
+/// Such a notice starts a successor's reporting history, which a range starting before it does
+/// not cover. A company that keeps its registration through a reorganisation can file a notice
+/// too, but its earlier reports precede it.
+pub(crate) fn uncovered_succession(
+    own: &[Filing],
+    first_report_filed: Option<Date>,
+    from: Date,
+) -> Option<&Filing> {
+    own.iter()
+        .filter(|f| SUCCESSION_FORMS.contains(&f.form.as_str()) && f.filed > from)
+        .filter(|f| first_report_filed.is_none_or(|first| first >= f.filed))
+        .min_by(|a, b| (a.filed, &a.acceptance).cmp(&(b.filed, &b.acceptance)))
+}
+
 /// The instant `filing` was accepted, from the index's `acceptanceDateTime`
 /// (`2026-01-28T21:30:05.000Z`, UTC).
 pub(crate) fn acceptance(filing: &Filing) -> Result<Timestamp, SecEdgarError> {
@@ -221,19 +260,6 @@ pub(crate) fn acceptance(filing: &Filing) -> Result<Timestamp, SecEdgarError> {
             filing.acceptance, filing.accession_number
         ))
     })
-}
-
-/// Where a New York time of day falls against the regular session, 09:30 to 16:00. Early closes
-/// are not known here: a release after an early close but before 16:00 reads as during the
-/// session.
-pub(crate) fn timing(local: Time) -> ReleaseTiming {
-    if local < SESSION_OPEN {
-        ReleaseTiming::BeforeOpen
-    } else if local < SESSION_CLOSE {
-        ReleaseTiming::DuringSession
-    } else {
-        ReleaseTiming::AfterClose
-    }
 }
 
 #[cfg(test)]
@@ -593,13 +619,211 @@ mod tests {
     }
 
     #[test]
-    fn the_session_bounds_split_the_day() {
-        let at = |h, m, s| jiff::civil::time(h, m, s, 0);
-        assert_eq!(timing(at(0, 0, 0)), ReleaseTiming::BeforeOpen);
-        assert_eq!(timing(at(9, 29, 59)), ReleaseTiming::BeforeOpen);
-        assert_eq!(timing(at(9, 30, 0)), ReleaseTiming::DuringSession);
-        assert_eq!(timing(at(15, 59, 59)), ReleaseTiming::DuringSession);
-        assert_eq!(timing(at(16, 0, 0)), ReleaseTiming::AfterClose);
-        assert_eq!(timing(at(23, 59, 59)), ReleaseTiming::AfterClose);
+    fn the_first_report_is_the_earliest_quarterly_or_annual_one() {
+        let filings = [
+            filing("q", "10-Q", "2026-04-24", "2026-03-31", ""),
+            filing("k", "10-K", "2026-02-10", "2025-12-31", ""),
+            filing("results", "8-K", "2026-01-28", "2026-01-28", "2.02"),
+        ];
+        assert_eq!(first_report_filed(&filings), Some(date("2026-02-10")));
+        assert_eq!(first_report_filed(&filings[2..]), None);
+        let small_business = [filing("ksb", "10-KSB", "2008-03-01", "2007-12-31", "")];
+        assert_eq!(
+            first_report_filed(&small_business),
+            Some(date("2008-03-01"))
+        );
+    }
+
+    #[test]
+    fn a_succession_notice_is_uncovered_only_after_the_range_start_and_before_any_report() {
+        let notices = [
+            filing("later", "8-K12G3", "2026-06-01", "2026-06-01", "3.03"),
+            filing("first", "8-K12B", "2026-04-23", "2026-04-23", "3.03"),
+            filing("other", "8-K", "2026-03-01", "2026-03-01", "3.03"),
+        ];
+        let notice = |first_report: Option<&str>, from: &str| {
+            uncovered_succession(&notices, first_report.map(date), date(from))
+                .map(|f| f.accession_number.as_str())
+        };
+        // The earliest notice after the range start, with no report or one filed on its day.
+        assert_eq!(notice(None, "2026-01-01"), Some("first"));
+        assert_eq!(notice(Some("2026-04-23"), "2026-01-01"), Some("first"));
+        // A report filed before a notice covers it: the first one stays uncovered while the
+        // report falls between the two, and none once the report precedes both.
+        assert_eq!(notice(Some("2026-05-01"), "2026-01-01"), Some("first"));
+        assert_eq!(notice(Some("2026-04-22"), "2026-01-01"), None);
+        // A range starting on the notice's day misses nothing before it.
+        assert_eq!(notice(None, "2026-04-23"), Some("later"));
+        assert_eq!(notice(None, "2026-06-01"), None);
+    }
+}
+
+/// Properties of the release pairing over generated filing indices.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod properties {
+    use super::*;
+    use proptest::{collection::vec, option, prelude::*, sample::select};
+    use std::collections::BTreeSet;
+
+    /// Days are counted from here.
+    fn day(offset: i64) -> Date {
+        Date::constant(2024, 1, 1)
+            .checked_add(jiff::Span::new().days(offset))
+            .unwrap()
+    }
+
+    /// Any filing the index can hold: each date unrelated to the others, so that late, early and
+    /// same-day filings all occur, over a range short enough that the windows of its periods touch.
+    /// Only a periodic report's date is one of a few, so that an index
+    /// often holds a period twice, and several filings in one window.
+    fn any_filing() -> impl Strategy<Value = Filing> {
+        let periodic = (
+            select(vec!["10-Q", "10-K", "10-QT", "10-KT", "10-Q/A"]),
+            option::weighted(0.9, select(vec![0_i64, 30, 60, 90])),
+        );
+        let current = (
+            select(vec!["8-K", "8-K", "8-K", "8-K/A", "6-K"]),
+            option::weighted(0.9, 0_i64..120),
+        );
+        (
+            prop_oneof![periodic, current],
+            0_i64..120,
+            0_u8..24,
+            select(vec!["2.02", "2.02,9.01", "9.01, 2.02", "5.02", "12.02", ""]),
+        )
+            .prop_map(|((form, report), filed, hour, items)| Filing {
+                accession_number: String::new(),
+                form: form.into(),
+                filed: day(filed),
+                report_date: report.map(day),
+                acceptance: format!("{}T{hour:02}:00:00.000Z", day(filed)),
+                items: items.into(),
+            })
+    }
+
+    /// A filing index, each filing with an accession number of its own.
+    fn any_index() -> impl Strategy<Value = Vec<Filing>> {
+        vec(any_filing(), 0..20).prop_map(numbered)
+    }
+
+    fn numbered(mut filings: Vec<Filing>) -> Vec<Filing> {
+        for (number, filing) in filings.iter_mut().enumerate() {
+            filing.accession_number = number.to_string();
+        }
+        filings
+    }
+
+    fn pairs(filings: &[Filing]) -> Vec<(Date, &Filing)> {
+        match releases(filings) {
+            Releases::Paired(pairs) => pairs,
+            Releases::ForeignPrivateIssuer => Vec::new(),
+        }
+    }
+
+    proptest! {
+        // A failure prints its shrunk input, not a seed, and saves no file in the source tree. To
+        // keep a case, copy that input into an example test.
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 2_000,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_period_has_at_most_one_release_and_a_release_one_period(index in any_index()) {
+            let pairs = pairs(&index);
+            prop_assert!(pairs.is_sorted_by(|(a, _), (b, _)| a < b), "{pairs:?}");
+            let filings: BTreeSet<_> = pairs.iter().map(|(_, f)| &f.accession_number).collect();
+            prop_assert_eq!(filings.len(), pairs.len());
+        }
+
+        #[test]
+        fn a_release_is_a_results_8k_filed_after_its_period_and_by_the_next(index in any_index()) {
+            let periods: BTreeSet<Date> = index
+                .iter()
+                .filter(|f| ["10-Q", "10-K", "10-QT", "10-KT"].contains(&f.form.as_str()))
+                .filter_map(|f| f.report_date)
+                .collect();
+            for (period_end, release) in pairs(&index) {
+                prop_assert!(periods.contains(&period_end));
+                prop_assert_eq!(release.form.as_str(), "8-K");
+                prop_assert!(release.items.split(',').any(|item| item.trim() == "2.02"));
+                prop_assert!(release.filed > period_end);
+                let next = periods.range(period_end..).nth(1);
+                prop_assert!(next.is_none_or(|next| release.filed <= *next));
+            }
+        }
+
+        #[test]
+        fn the_order_of_the_index_does_not_matter(
+            (index, shuffled) in any_index()
+                .prop_flat_map(|index| (Just(index.clone()), Just(index).prop_shuffle()))
+        ) {
+            // Two filings accepted at the same instant are interchangeable.
+            let key = |pairs: Vec<(Date, &Filing)>| -> Vec<_> {
+                pairs.into_iter().map(|(end, f)| (end, f.filed, f.acceptance.clone())).collect()
+            };
+            prop_assert_eq!(key(pairs(&index)), key(pairs(&shuffled)));
+        }
+
+        // The pairing is not told who filed what, so this also covers a registrant merged with its
+        // successor on the same calendar, each quarter filed by one of them. On different calendars
+        // a release can be lost: see the test below.
+        #[test]
+        fn every_quarter_on_one_fiscal_calendar_gets_its_own_release(
+            calendar in 0_i64..90, quarters in quarters()
+        ) {
+            let index = company(calendar, &quarters);
+            let expected: Vec<(Date, &Filing)> = index
+                .chunks(2)
+                .map(|quarter| (quarter[1].report_date.unwrap(), &quarter[0]))
+                .collect();
+            prop_assert_eq!(pairs(&index), expected);
+        }
+    }
+
+    /// The limit the module docs state for registrants whose fiscal periods end on different dates.
+    #[test]
+    fn a_period_ending_before_another_registrants_release_displaces_it() {
+        let a = company(0, &[(true, 25, 5)]);
+        let b = company(20, &[(true, 40, 5)]);
+        assert_eq!(pairs(&a), [(day(0), &a[0])]);
+        let merged: Vec<Filing> = a.iter().chain(&b).cloned().collect();
+        assert_eq!(pairs(&merged), [(day(20), &b[0])]);
+    }
+
+    /// For each quarter: whether the company files for it, the days from the period's end to its
+    /// release, and from the release to its report.
+    type Quarters = Vec<(bool, i64, i64)>;
+
+    fn quarters() -> impl Strategy<Value = Quarters> {
+        vec((any::<bool>(), 10_i64..45, 0_i64..15), 1..5)
+    }
+
+    /// The index of a company whose quarters end `calendar` days into each 91-day quarter: the
+    /// release and then the report of each quarter it files for.
+    fn company(calendar: i64, quarters: &[(bool, i64, i64)]) -> Vec<Filing> {
+        let filing = |number: usize, form: &str, filed: i64, report: i64, items: &str| Filing {
+            accession_number: format!("{form}-{number}"),
+            form: form.into(),
+            filed: day(filed),
+            report_date: Some(day(report)),
+            acceptance: format!("{}T21:00:00.000Z", day(filed)),
+            items: items.into(),
+        };
+        quarters
+            .iter()
+            .enumerate()
+            .filter(|(_, (files, ..))| *files)
+            .flat_map(|(number, &(_, release, report))| {
+                let end = calendar + 91 * i64::try_from(number).unwrap();
+                let released = end + release;
+                [
+                    filing(number, "8-K", released, released, "2.02,9.01"),
+                    filing(number, "10-Q", released + report, end, ""),
+                ]
+            })
+            .collect()
     }
 }

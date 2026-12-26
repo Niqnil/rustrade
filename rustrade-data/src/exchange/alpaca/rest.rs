@@ -19,6 +19,7 @@
 //! [`AlpacaRestError::Api`] carrying the 3xx status.
 
 use reqwest::header::{HeaderMap, HeaderValue};
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::{env, time::Duration};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -111,14 +112,17 @@ pub enum AlpacaRestError {
 #[derive(Clone)]
 pub struct AlpacaRestClient {
     http: reqwest::Client,
+    /// The credential headers, kept so [`with_network`](Self::with_network) can build the HTTP
+    /// client again. Marked sensitive, and left out of `Debug`.
+    headers: HeaderMap,
     broker_base: String,
     data_base: String,
 }
 
 impl std::fmt::Debug for AlpacaRestClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Deliberately omits the `reqwest::Client` (and therefore its auth headers) so credentials
-        // never leak through `Debug`.
+        // Deliberately omits the `reqwest::Client` and the credential headers, so credentials never
+        // leak through `Debug`.
         f.debug_struct("AlpacaRestClient")
             .field("broker_base", &self.broker_base)
             .field("data_base", &self.data_base)
@@ -140,28 +144,18 @@ impl AlpacaRestClient {
     /// Returns an error if the HTTP client cannot be built (e.g. non-ASCII credentials that cannot
     /// be encoded as header values).
     pub fn new(api_key: &str, api_secret: &str, paper: bool) -> Result<Self, AlpacaRestError> {
+        let credential = |value: &str, what: &str| {
+            let mut value = HeaderValue::from_str(value).map_err(|e| {
+                AlpacaRestError::InvalidCredential(format!("invalid API {what}: {e}"))
+            })?;
+            value.set_sensitive(true);
+            Ok::<_, AlpacaRestError>(value)
+        };
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "APCA-API-KEY-ID",
-            HeaderValue::from_str(api_key)
-                .map_err(|e| AlpacaRestError::InvalidCredential(format!("invalid API key: {e}")))?,
-        );
-        headers.insert(
-            "APCA-API-SECRET-KEY",
-            HeaderValue::from_str(api_secret).map_err(|e| {
-                AlpacaRestError::InvalidCredential(format!("invalid API secret: {e}"))
-            })?,
-        );
+        headers.insert("APCA-API-KEY-ID", credential(api_key, "key")?);
+        headers.insert("APCA-API-SECRET-KEY", credential(api_secret, "secret")?);
 
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            // reqwest's default follows up to 10 redirects, and on one to another host strips
-            // only the standard credential headers (`Authorization`, `Cookie`, ...): the key and
-            // secret above are custom headers and would survive the hop. A 3xx is therefore
-            // returned unfollowed, and the request helper reports it as `Api`.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = Self::build_http(&headers, &NetworkOptions::default())?;
 
         let broker_base = if paper {
             PAPER_API_BASE.to_string()
@@ -171,6 +165,7 @@ impl AlpacaRestClient {
 
         Ok(Self {
             http,
+            headers,
             broker_base,
             data_base: DATA_API_BASE.to_string(),
         })
@@ -197,6 +192,40 @@ impl AlpacaRestClient {
             .unwrap_or(false);
 
         Self::new(&api_key, &api_secret, paper)
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request, to the broker and the data API alike, goes through the one HTTP client this
+    /// replaces, so the options hold on all of them. It follows the environment's proxy
+    /// variables, so with one set the server sees the proxy's address (see [`NetworkOptions`]
+    /// § Proxies). The options replace any set before; the credentials and base URLs are kept.
+    /// Clones made before this call keep their own connections.
+    ///
+    /// # Errors
+    /// [`AlpacaRestError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, AlpacaRestError> {
+        Ok(Self {
+            http: Self::build_http(&self.headers, &network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, sending `headers` and making its connections
+    /// as `network` says.
+    fn build_http(
+        headers: &HeaderMap,
+        network: &NetworkOptions,
+    ) -> Result<reqwest::Client, AlpacaRestError> {
+        let builder = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            // reqwest's default follows up to 10 redirects, and on one to another host strips
+            // only the standard credential headers (`Authorization`, `Cookie`, ...): the key and
+            // secret in `headers` are custom headers and would survive the hop. A 3xx is therefore
+            // returned unfollowed, and the request helper reports it as `Api`.
+            .redirect(reqwest::redirect::Policy::none());
+        Ok(network.apply_to_reqwest(builder).build()?)
     }
 
     /// Override both API base URLs (broker and data).
@@ -391,6 +420,52 @@ mod tests {
         }
     }
 
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URLs set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = AlpacaRestClient::new("test-key-id", "test-secret-value", true)
+                .unwrap()
+                .with_base_urls(&url, &url)
+                .with_network(from_loopback_2())
+                .unwrap();
+            let request = client.get(&format!("{}/v2", client.data_base()));
+            let _ = client
+                .request_with_retry::<serde_json::Value>(request)
+                .await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// The client built again for the options still sends the credentials.
+    #[tokio::test]
+    async fn setting_network_options_keeps_the_credentials() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+        let server = MockServer::start().await;
+        Mock::given(matchers::header("APCA-API-KEY-ID", "test-key-id"))
+            .and(matchers::header("APCA-API-SECRET-KEY", "test-secret-value"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let client = AlpacaRestClient::new("test-key-id", "test-secret-value", true)
+            .unwrap()
+            .with_network(NetworkOptions::default())
+            .unwrap();
+        let request = client.get(&format!("{}/v2", server.uri()));
+        let result = client
+            .request_with_retry::<serde_json::Value>(request)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     #[test]
     fn client_debug_hides_credentials() {
         let client = AlpacaRestClient::new("test-key-id", "test-secret-value", true)
@@ -399,6 +474,12 @@ mod tests {
 
         assert!(!debug_str.contains("test-key-id"));
         assert!(!debug_str.contains("test-secret-value"));
+        assert!(
+            client
+                .headers
+                .values()
+                .all(reqwest::header::HeaderValue::is_sensitive)
+        );
     }
 
     /// A redirect is not followed, so the credential headers never reach the host it names: the

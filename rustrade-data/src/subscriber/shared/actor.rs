@@ -5,11 +5,15 @@ use super::{
     RELEASE_TIMEOUT,
     registry::{Discarded, Registry},
 };
+use crate::subscriber::connect_options;
 use fnv::FnvHashSet;
 use futures::{SinkExt, StreamExt};
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage},
+    },
 };
 use std::{future, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
@@ -63,6 +67,7 @@ impl Limit {
 
 pub(super) struct Actor<P: Protocol> {
     credentials: P::Credentials,
+    network: NetworkOptions,
     commands: mpsc::UnboundedReceiver<Command<P>>,
     /// Handed to each attachment for its detach. Weak, so the task stops once every subscriber
     /// clone and every attachment is gone.
@@ -99,11 +104,13 @@ enum Refusal {
 impl<P: Protocol> Actor<P> {
     pub(super) fn new(
         credentials: P::Credentials,
+        network: NetworkOptions,
         commands: mpsc::UnboundedReceiver<Command<P>>,
         detach: mpsc::WeakUnboundedSender<Command<P>>,
     ) -> Self {
         Self {
             credentials,
+            network,
             commands,
             detach,
             socket: None,
@@ -442,7 +449,7 @@ impl<P: Protocol> Actor<P> {
         match self.handshake(&mut handshake, limit).await {
             Ok(()) => debug!(count = slots.len(), "{} subscriptions released", P::NAME),
             Err(Refusal::Refused(error) | Refusal::Failed(error)) => warn!(
-                %error,
+                error = %error.message_with_causes(),
                 "{} did not confirm releasing subscriptions no stream holds any longer; they may \
                  still count against the connection's subscription cap",
                 P::NAME,
@@ -450,8 +457,11 @@ impl<P: Protocol> Actor<P> {
         }
     }
 
+    /// Open the socket to `url` with the subscriber's network options, bounded by their connect
+    /// timeout or, if they set none, by `connect_timeout`.
     async fn connect(&mut self, url: &Url, connect_timeout: Duration) -> Result<(), SocketError> {
-        let (websocket, session) = P::connect(&self.credentials, url, connect_timeout).await?;
+        let network = connect_options(&self.network, connect_timeout);
+        let (websocket, session) = P::connect(&self.credentials, url, &network).await?;
 
         self.endpoint = Some(url.clone());
         self.socket = Some(Socket {
@@ -640,7 +650,7 @@ fn report_unawaited<P: Protocol>(answer: Result<P::Answer, SocketError>) {
     match answer {
         Ok(answer) => debug!(?answer, "{} answer outside a handshake", P::NAME),
         Err(error) => warn!(
-            %error,
+            error = %error.message_with_causes(),
             "{} reported an error outside a subscribe; the error need not name a subscription, so \
              check whether a stream on this connection has gone quiet",
             P::NAME,
@@ -671,9 +681,7 @@ mod tests {
     use crate::subscriber::shared::{Connections, Frame};
     use futures::FutureExt;
     use rustrade_instrument::exchange::ExchangeId;
-    use rustrade_integration::{
-        protocol::websocket::connect_with_timeout, subscription::SubscriptionId,
-    };
+    use rustrade_integration::{protocol::websocket::connect_with, subscription::SubscriptionId};
     use tokio::net::TcpListener;
     use tokio_tungstenite::WebSocketStream;
 
@@ -777,12 +785,9 @@ mod tests {
         async fn connect(
             _: &(),
             url: &Url,
-            connect_timeout: Duration,
+            network: &NetworkOptions,
         ) -> Result<(WebSocket, ()), SocketError> {
-            Ok((
-                connect_with_timeout(url.clone(), connect_timeout).await?,
-                (),
-            ))
+            Ok((connect_with(url.clone(), network).await?, ()))
         }
 
         fn subscribe(
@@ -818,6 +823,50 @@ mod tests {
         }
     }
 
+    /// A log written by a test's own subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An error no handshake was waiting for is logged with its cause, which the error's own
+    /// message leaves out.
+    #[test]
+    fn an_unawaited_error_is_logged_with_its_cause() {
+        let error = serde_json::from_str::<u8>("nonsense").unwrap_err();
+        let cause = error.to_string();
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            report_unawaited::<Pinged>(Err(SocketError::Deserialise {
+                error,
+                payload: "nonsense".to_owned(),
+            }));
+        });
+
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("Pinged reported an error outside a subscribe"),
+            "{logged}"
+        );
+        assert!(logged.contains(&cause), "{logged}");
+    }
+
     /// A local endpoint that accepts TCP connections and never completes an upgrade, counting the
     /// connections it accepted.
     async fn stalling_endpoint() -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -839,12 +888,50 @@ mod tests {
         (url, accepted)
     }
 
+    /// The subscriber's connect timeout replaces the connector's.
+    #[tokio::test]
+    async fn the_network_options_connect_timeout_replaces_the_requests() {
+        const CONNECT: Duration = Duration::from_millis(200);
+        let (url, _accepted) = stalling_endpoint().await;
+        let connections =
+            Connections::<Pinged>::new((), NetworkOptions::default().with_connect_timeout(CONNECT));
+
+        let result = connections.attach(request::<Pinged>(url)).await;
+
+        assert!(
+            matches!(result, Err(SocketError::ConnectTimeout { timeout }) if timeout == CONNECT),
+            "{result:?}"
+        );
+    }
+
+    /// The subscriber's local address reaches the connection.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_connection_comes_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Keep the socket open until the client goes.
+            tokio::spawn(async move { while let Some(Ok(_)) = websocket.next().await {} });
+            peer.ip()
+        });
+        let connections = Connections::<Pinged>::new((), from_loopback_2());
+
+        let _attachment = connections.attach(request::<Pinged>(url)).await.unwrap();
+
+        assert_eq!(peer.await.unwrap(), LOOPBACK_2);
+    }
+
     #[tokio::test]
     async fn a_stalled_connect_times_out_and_an_attach_abandoned_meanwhile_is_skipped() {
         use std::sync::atomic::Ordering;
         const CONNECT: Duration = Duration::from_millis(300);
         let (url, accepted) = stalling_endpoint().await;
-        let connections = Connections::<Pinged>::new(());
+        let connections = Connections::<Pinged>::new((), NetworkOptions::default());
         let stalled = AttachRequest {
             connect_timeout: CONNECT,
             ..request::<Pinged>(url.clone())
@@ -880,7 +967,7 @@ mod tests {
             )
             .await;
 
-        let connections = Connections::<Pinged>::new(());
+        let connections = Connections::<Pinged>::new((), NetworkOptions::default());
         let mut attachment = connections.attach(request(url)).await.unwrap();
 
         let ended = tokio::time::timeout(KEEPALIVE * 6, attachment.next()).await;
@@ -904,7 +991,7 @@ mod tests {
         })
         .await;
 
-        let connections = Connections::<TextPinged>::new(());
+        let connections = Connections::<TextPinged>::new((), NetworkOptions::default());
         let mut attachment = connections.attach(request(url)).await.unwrap();
 
         tokio::time::timeout(KEEPALIVE * 4, ping_seen)
@@ -924,7 +1011,7 @@ mod tests {
         })
         .await;
 
-        let connections = Connections::<Pinged>::new(());
+        let connections = Connections::<Pinged>::new((), NetworkOptions::default());
         let mut attachment = connections.attach(request(url)).await.unwrap();
 
         // Lost at the second ping at the latest, after two intervals.
@@ -949,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ping_that_cannot_be_written_loses_the_socket() {
-        let connections = Connections::<BulkyPing>::new(());
+        let connections = Connections::<BulkyPing>::new((), NetworkOptions::default());
         let mut attachment = connections.attach(request(unread().await)).await.unwrap();
 
         // The first ping goes out after one interval and is given one more to be written.
@@ -985,7 +1072,7 @@ mod tests {
     #[tokio::test]
     async fn a_detach_releases_what_only_it_held_and_the_last_closes_the_socket() {
         let (url, mut seen) = recording().await;
-        let connections = Connections::<Pinged>::new(());
+        let connections = Connections::<Pinged>::new((), NetworkOptions::default());
         let first = connections.attach(request(url.clone())).await.unwrap();
         let second = connections
             .attach(AttachRequest {
@@ -1007,7 +1094,7 @@ mod tests {
     #[tokio::test]
     async fn a_subscribe_that_cannot_be_written_fails_within_its_timeout() {
         const TIMEOUT: Duration = Duration::from_millis(300);
-        let connections = Connections::<BulkySubscribe>::new(());
+        let connections = Connections::<BulkySubscribe>::new((), NetworkOptions::default());
         let request = AttachRequest {
             timeout: TIMEOUT,
             ..request::<BulkySubscribe>(unread().await)
@@ -1047,7 +1134,7 @@ mod tests {
             {}
         })
         .await;
-        let connections = Connections::<BulkySubscribe>::new(());
+        let connections = Connections::<BulkySubscribe>::new((), NetworkOptions::default());
         let request = AttachRequest {
             timeout: TIMEOUT,
             ..request::<BulkySubscribe>(url)
@@ -1126,12 +1213,9 @@ mod tests {
         async fn connect(
             _: &(),
             url: &Url,
-            connect_timeout: Duration,
+            network: &NetworkOptions,
         ) -> Result<(WebSocket, ()), SocketError> {
-            Ok((
-                connect_with_timeout(url.clone(), connect_timeout).await?,
-                (),
-            ))
+            Ok((connect_with(url.clone(), network).await?, ()))
         }
 
         fn subscribe(
@@ -1181,7 +1265,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_ahead_of_the_confirmations_in_its_frame_counts_them() {
-        let connections = Connections::<Answered>::new(());
+        let connections = Connections::<Answered>::new((), NetworkOptions::default());
 
         let error = connections
             .attach(request(answering("ny").await))
@@ -1196,7 +1280,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_sharing_a_frame_with_the_settling_answer_is_not_lost() {
-        let connections = Connections::<Answered>::new(());
+        let connections = Connections::<Answered>::new((), NetworkOptions::default());
 
         let error = connections
             .attach(request(answering("yyn").await))
@@ -1231,7 +1315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_timeout_names_what_the_handshake_did_not_confirm() {
-        let connections = Connections::<Answered>::new(());
+        let connections = Connections::<Answered>::new((), NetworkOptions::default());
         let mut request = request(answering("y").await);
         request.timeout = Duration::from_millis(200);
 
@@ -1247,7 +1331,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lost_connection_names_what_the_handshake_did_not_confirm() {
-        let connections = Connections::<Answered>::new(());
+        let connections = Connections::<Answered>::new((), NetworkOptions::default());
 
         let error = connections
             .attach(request(answering_then_closing("y").await))
@@ -1264,7 +1348,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirmations_alone_settle_the_handshake() {
-        let connections = Connections::<Answered>::new(());
+        let connections = Connections::<Answered>::new((), NetworkOptions::default());
 
         let mut attachment = connections
             .attach(request(answering("yy").await))

@@ -1,6 +1,8 @@
 //! Errors from the SEC EDGAR integration.
 
 use super::Cik;
+use jiff::{Timestamp, civil::Date};
+use rustrade_instrument::calendar::CalendarError;
 
 /// Byte cap on a response body or a decode snippet carried in an error. SEC answers an error with
 /// an HTML page; the cap keeps it from flooding a log line.
@@ -53,11 +55,50 @@ pub enum SecEdgarError {
     /// reports to pair a release with, so its earnings releases cannot be read from EDGAR.
     #[error("CIK {cik} files foreign private issuer reports (20-F, 40-F, 6-K), not 10-Q/10-K/8-K")]
     ForeignPrivateIssuer { cik: Cik },
+
+    /// The range starts before `cik` filed a succession notice (form 8-K12B or 8-K12G3), and no
+    /// CIK passed has a quarterly or annual report filed before it. A company that reorganises
+    /// under a new holding company usually moves to a new CIK, whose filing history starts at the
+    /// succession, and the releases before it stay under the predecessor's CIK. The result would
+    /// miss them, so none is returned.
+    ///
+    /// `notice` is the notice's accession number and `notice_filed_on` its filing date. Retry
+    /// with the predecessor's CIK added, or with the range starting on `notice_filed_on` to accept
+    /// the history from the notice on. The notice can be filed days after the succession, so a
+    /// release the successor filed in between is left out of that shorter range. The predecessor
+    /// is named only in the notice's text; EDGAR's index does not link the two.
+    #[error(
+        "CIK {cik} filed a succession notice ({notice}) on {notice_filed_on}: releases before it \
+         are under its predecessor's CIK, which was not passed"
+    )]
+    SuccessionGap {
+        cik: Cik,
+        notice_filed_on: Date,
+        notice: String,
+    },
+
+    /// The session calendar set with
+    /// [`with_session_calendar`](super::SecEdgarClient::with_session_calendar) could not say what
+    /// session the day of a release in the range has, such as a day outside the dates it knows.
+    /// No release is returned, since that one could not be timed. Extend the calendar, or narrow
+    /// the range. Transient only if the calendar could not be consulted
+    /// ([`CalendarError::Unavailable`]).
+    #[error(
+        "the session calendar cannot time the release {accession_number}, accepted {released_at}"
+    )]
+    SessionCalendar {
+        /// The accession number of the release's 8-K.
+        accession_number: String,
+        /// When SEC accepted it.
+        released_at: Timestamp,
+        /// The calendar's error.
+        source: CalendarError,
+    },
 }
 
 impl SecEdgarError {
-    /// Whether retrying the same request later may succeed: throttled, a transport failure, or a
-    /// server error (HTTP 500, 502, 503 or 504).
+    /// Whether retrying the same request later may succeed: throttled, a transport failure, a
+    /// server error (HTTP 500, 502, 503 or 504), or a session calendar that could not be consulted.
     ///
     /// A refusal is not: SEC gives the same answer to a User-Agent it does not accept, which no
     /// retry cures, as to a client over the rate, whose block lifts only after a pause far longer
@@ -70,7 +111,11 @@ impl SecEdgarError {
             | Self::NotFound { .. }
             | Self::Decode { .. }
             | Self::InvalidInput { .. }
-            | Self::ForeignPrivateIssuer { .. } => false,
+            | Self::ForeignPrivateIssuer { .. }
+            | Self::SuccessionGap { .. } => false,
+            Self::SessionCalendar { source, .. } => {
+                matches!(source, CalendarError::Unavailable { .. })
+            }
         }
     }
 
@@ -182,6 +227,21 @@ mod tests {
         );
         assert!(!SecEdgarError::decode("bad").is_transient());
         assert!(!SecEdgarError::invalid_input("bad").is_transient());
+        let calendar = |source| SecEdgarError::SessionCalendar {
+            accession_number: "0000001234-26-000008".to_owned(),
+            released_at: Timestamp::UNIX_EPOCH,
+            source,
+        };
+        assert!(calendar(CalendarError::unavailable("down")).is_transient());
+        assert!(!calendar(CalendarError::out_of_range(Date::MAX)).is_transient());
         assert!(!SecEdgarError::ForeignPrivateIssuer { cik: Cik::new(1) }.is_transient());
+        assert!(
+            !SecEdgarError::SuccessionGap {
+                cik: Cik::new(1),
+                notice_filed_on: jiff::civil::date(2026, 7, 1),
+                notice: "0000000001-26-000001".to_owned(),
+            }
+            .is_transient()
+        );
     }
 }

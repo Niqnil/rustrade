@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-execution"
-version = "0.25.0"
+version = "0.26.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -28,6 +28,7 @@ alpaca = [
 ]
 binance = [
     "dep:binance-sdk",
+    "rustrade-integration/rate-limit",
     "dep:serde_json",
     "serde_json/raw_value", # RawValue borrow for zero-copy WS user-data frame parsing
     "dep:anyhow",
@@ -116,7 +117,7 @@ reqwest = { workspace = true, optional = true } # HTTP client for Alpaca REST AP
 # `HttpAgent` replaces it, and reqwest's provider-less rustls panics on that without a process
 # default provider. `rustls-tls-aws-lc-rs` installs aws-lc-rs as that default when none is set,
 # and is the SDK's fallback TLS when `client::binance::tls` cannot build its own.
-binance-sdk = { version = "=81.2.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
+binance-sdk = { version = "=83.1.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
 # The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
 # on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.
@@ -126,7 +127,7 @@ reqwest012 = { package = "reqwest", version = "0.12", default-features = false, 
 # The TLS handed to binance-sdk (see `client::binance::tls`). `aws_lc_rs` for its post-quantum
 # key exchange; no default features, so `logging` stays off for the whole graph, and so does
 # `prefer-post-quantum` on a lock before 0.23.48 (a no-op from 0.23.48). The group order is set
-# in code, for those earlier locks.
+# in code: the hybrid group first for those earlier locks, and X25519 second for 0.23.49 and later.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 # The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
@@ -141,7 +142,7 @@ lru = { workspace = true }         # Event deduplication cache for reconnect res
 parking_lot = { workspace = true } # Lighter mutex for dedup cache (no poisoning, no OS thread park)
 
 # IBKR (optional, behind "ibkr" feature)
-ibapi = { version = "=5.8.0", optional = true, default-features = false, features = [
+ibapi = { version = "=6.2.0", optional = true, default-features = false, features = [
     "sync",
 ] }
 # Only for `TimeZone::name` on the gateway's zone (`ibapi`'s `Client::time_zone`), a `time-tz`
@@ -173,6 +174,10 @@ serde_json = { workspace = true }
 temp-env = { workspace = true }
 # Serial test execution for integration tests that share exchange state
 serial_test = { workspace = true }
+# A TLS configuration to hand a client that refuses one (the IBKR and Hyperliquid network options
+# tests), without the `binance` feature that makes `rustls` a normal dependency. Same version and
+# features.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 
 # Integration tests whose contents are entirely feature-gated. Without `required-features`, the
 # target still builds with the feature off and libtest reports "0 passed" -- a green run that
@@ -216,6 +221,10 @@ required-features = ["hyperliquid"]
 
 [[test]]
 name = "ibkr_execution"
+required-features = ["ibkr"]
+
+[[test]]
+name = "ibkr_paper_flat"
 required-features = ["ibkr"]
 
 # Examples that depend on optional features. Without `required-features`,

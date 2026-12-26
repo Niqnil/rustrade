@@ -19,7 +19,9 @@ use std::time::Duration;
 /// like. Each [`FillModel`](crate::fill::FillModel) implementation documents which fields it reads
 /// and what it falls back to, and returns `None` when it cannot price the order at all — see
 /// [`MockExchange`](crate::exchange::mock::MockExchange), which turns that `None` into a rejection
-/// naming the instrument rather than a panic.
+/// naming the instrument rather than a panic. Before any model is asked, the venue gives a taker on
+/// the side a book with one side lacks no price (see
+/// [`lacks_counterparty`](Self::lacks_counterparty)).
 ///
 /// # This is a snapshot, not a book
 ///
@@ -30,10 +32,12 @@ use std::time::Duration;
     Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Default, Deserialize, Serialize,
 )]
 pub struct MarketSnapshot {
-    /// Best bid price, if the instrument's feed supplies a book.
+    /// Best bid price, if the instrument's feed supplies a book, or gives a bar's spread around
+    /// its close (see [`from_price_and_spread`](Self::from_price_and_spread)).
     pub best_bid: Option<Decimal>,
 
-    /// Best ask price, if the instrument's feed supplies a book.
+    /// Best ask price, if the instrument's feed supplies a book, or gives a bar's spread around
+    /// its close (see [`from_price_and_spread`](Self::from_price_and_spread)).
     pub best_ask: Option<Decimal>,
 
     /// Most recent trade price, if one has been seen.
@@ -66,6 +70,42 @@ impl MarketSnapshot {
         }
     }
 
+    /// The market at `price` with a bid/ask `spread` wide around it: bid `price − spread/2`, ask
+    /// `price + spread/2`, and `price` as the last price.
+    ///
+    /// How a feed that has bars but no book states the market at a bar's close: the close, and
+    /// the spread the feed or its caller gives for it (see [`MarketBar::spread`]). The spread is
+    /// the whole width, ask minus bid, so a taker crossing it pays half.
+    ///
+    /// With no spread, or one [`quoted_around`](Self::quoted_around) cannot quote (below zero,
+    /// which describes no market, or too wide for `Decimal`), this is
+    /// [`from_last_price`](Self::from_last_price): a price and no claim about either side of a
+    /// book. A zero spread gives a book with both sides at `price`.
+    pub fn from_price_and_spread(price: Decimal, spread: Option<Decimal>) -> Self {
+        spread
+            .and_then(|spread| Self::quoted_around(price, spread))
+            .unwrap_or_else(|| Self::from_last_price(Some(price)))
+    }
+
+    /// The market at `price` with a bid/ask `spread` wide around it, as
+    /// [`from_price_and_spread`](Self::from_price_and_spread) gives it, or `None` for a spread
+    /// below zero, which describes no market, or one so wide that a side overflows `Decimal`.
+    ///
+    /// The sides are not floored: a spread wider than twice `price` gives a bid below zero. That
+    /// is a market only for an instrument that trades below zero, so for any other the caller
+    /// keeps the spread narrower.
+    pub fn quoted_around(price: Decimal, spread: Decimal) -> Option<Self> {
+        if spread.is_sign_negative() && !spread.is_zero() {
+            return None;
+        }
+        let half = spread / Decimal::TWO;
+        Some(Self {
+            best_bid: Some(price.checked_sub(half)?),
+            best_ask: Some(price.checked_add(half)?),
+            last_price: Some(price),
+        })
+    }
+
     /// Whether this snapshot carries no price at all.
     ///
     /// True for an instrument that has received no market data yet — distinct from no snapshot
@@ -80,6 +120,32 @@ impl MarketSnapshot {
         match (self.best_bid, self.best_ask) {
             (Some(bid), Some(ask)) => Some((bid + ask) / Decimal::TWO),
             _ => None,
+        }
+    }
+
+    /// Whether this snapshot quotes a book: either side of it, or both.
+    ///
+    /// A snapshot with neither side is a feed with no book, such as trades alone or bars without
+    /// a spread, whose last price is all it knows of the market.
+    pub fn has_book(&self) -> bool {
+        self.best_bid.is_some() || self.best_ask.is_some()
+    }
+
+    /// Whether the book quotes nothing for a taker on `taker` to trade against: the book shows a
+    /// side, but not the one that order takes from (the ask for a buy, the bid for a sell).
+    ///
+    /// A one-sided book is information: a book with offers and no bids has no one to sell to, and
+    /// the last price says what traded before, not what anyone will pay now. So the simulated venue
+    /// gives such an order no price, whatever its fill model: a market order is refused, a limit
+    /// order does not cross, and a resting order is not reached by the last price (a print can
+    /// still reach it where the queue is modelled). A snapshot with no book at all lacks nothing
+    /// here, since its last price is all there is to trade at. One whose sides come from a bar's
+    /// spread has both, unless it is an option's and the spread puts the bid at or below zero, which
+    /// the venue takes for no bid.
+    pub fn lacks_counterparty(&self, taker: Side) -> bool {
+        match taker {
+            Side::Buy => self.best_ask.is_none() && self.best_bid.is_some(),
+            Side::Sell => self.best_bid.is_none() && self.best_ask.is_some(),
         }
     }
 }
@@ -144,6 +210,28 @@ pub struct MarketBar {
     /// warns: see [`RestingLiquidity`](crate::fill::RestingLiquidity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<Decimal>,
+    /// The full bid/ask spread at the bar's close, in price units, if the feed or its caller
+    /// says: ask minus bid, not the half a taker pays on one side.
+    ///
+    /// The market a bar describes is carried by the observation's
+    /// [`snapshot`](MarketObservation::snapshot), which a driver builds with the spread already
+    /// applied (see [`MarketSnapshot::from_price_and_spread`]). A venue reads this field only
+    /// where it prices from the bar alone: a market order it holds for the next bar is priced
+    /// from a market this wide around the bar's reference price (see
+    /// [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar)). That price may
+    /// be the bar's open or an extreme, while the spread was measured at its close, so it stands
+    /// in for the spread at that moment.
+    ///
+    /// `None` is "the feed does not say", and a held order is then priced from the bare
+    /// reference price. A spread below zero describes no market and counts as `None`. One wider
+    /// than twice the reference price quotes a bid below zero (see
+    /// [`MarketSnapshot::quoted_around`]), and a held sell can fill there. Except on an option,
+    /// whose price is never below zero: a bid at or below zero is no bid, so a held market sell is
+    /// cancelled as [`Unpriceable`](crate::order::state::EndReason::Unpriceable), and a held buy
+    /// meets a book with only an ask, so [`MidpointFillModel`](crate::fill::MidpointFillModel)
+    /// fills it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<Decimal>,
 }
 
 impl MarketBar {
@@ -156,6 +244,7 @@ impl MarketBar {
             close,
             period: None,
             volume: None,
+            spread: None,
         }
     }
 
@@ -174,6 +263,13 @@ impl MarketBar {
     #[must_use]
     pub fn with_volume(self, volume: Option<Decimal>) -> Self {
         Self { volume, ..self }
+    }
+
+    /// This bar, whose full bid/ask spread at the close was `spread`, or unknown for `None`. See
+    /// [`spread`](Self::spread).
+    #[must_use]
+    pub fn with_spread(self, spread: Option<Decimal>) -> Self {
+        Self { spread, ..self }
     }
 }
 
@@ -629,6 +725,60 @@ mod tests {
     }
 
     #[test]
+    fn a_spread_quotes_half_of_it_on_each_side_of_the_price() {
+        assert_eq!(
+            MarketSnapshot::from_price_and_spread(dec!(100), Some(dec!(0.01))),
+            MarketSnapshot::new(Some(dec!(99.995)), Some(dec!(100.005)), Some(dec!(100)))
+        );
+        assert_eq!(
+            MarketSnapshot::quoted_around(dec!(100), Decimal::ZERO),
+            Some(MarketSnapshot::new(
+                Some(dec!(100)),
+                Some(dec!(100)),
+                Some(dec!(100))
+            )),
+            "a zero spread is a book at the price"
+        );
+        assert_eq!(
+            MarketSnapshot::quoted_around(dec!(100), -Decimal::ZERO),
+            MarketSnapshot::quoted_around(dec!(100), Decimal::ZERO),
+            "a negative zero is zero"
+        );
+    }
+
+    #[test]
+    fn no_spread_or_one_below_zero_gives_the_price_alone() {
+        assert_eq!(MarketSnapshot::quoted_around(dec!(100), dec!(-0.01)), None);
+        for spread in [None, Some(dec!(-0.01))] {
+            assert_eq!(
+                MarketSnapshot::from_price_and_spread(dec!(100), spread),
+                MarketSnapshot::from_last_price(Some(dec!(100))),
+                "{spread:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spread_too_wide_for_decimal_quotes_no_market_rather_than_panicking() {
+        // The ask overflows above the price, and the bid below it.
+        assert_eq!(MarketSnapshot::quoted_around(Decimal::MAX, dec!(2)), None);
+        assert_eq!(MarketSnapshot::quoted_around(Decimal::MIN, dec!(2)), None);
+        assert_eq!(
+            MarketSnapshot::from_price_and_spread(Decimal::MAX, Some(dec!(2))),
+            MarketSnapshot::from_last_price(Some(Decimal::MAX))
+        );
+    }
+
+    #[test]
+    fn a_spread_wider_than_twice_the_price_quotes_a_bid_below_zero() {
+        // Not floored: an instrument that trades below zero quotes such a bid.
+        assert_eq!(
+            MarketSnapshot::quoted_around(dec!(1), dec!(4)).and_then(|market| market.best_bid),
+            Some(dec!(-1))
+        );
+    }
+
+    #[test]
     fn mid_price_requires_both_sides() {
         assert_eq!(
             MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), None).mid_price(),
@@ -642,5 +792,33 @@ mod tests {
             MarketSnapshot::new(None, Some(dec!(101)), None).mid_price(),
             None
         );
+    }
+
+    #[test]
+    fn a_book_is_either_side_and_a_last_price_alone_is_none() {
+        assert!(MarketSnapshot::new(Some(dec!(99)), None, None).has_book());
+        assert!(MarketSnapshot::new(None, Some(dec!(101)), None).has_book());
+        assert!(MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), None).has_book());
+        assert!(!MarketSnapshot::new(None, None, Some(dec!(100))).has_book());
+    }
+
+    /// Only a book that quotes the other side lacks a counterparty: one with the side the taker
+    /// needs has it, and a market with no book has only its last price, which it lacks nothing for.
+    #[test]
+    fn a_taker_lacks_a_counterparty_only_where_the_book_quotes_the_other_side_alone() {
+        let last = Some(dec!(100));
+        let bid_only = MarketSnapshot::new(Some(dec!(99)), None, last);
+        let ask_only = MarketSnapshot::new(None, Some(dec!(101)), last);
+        let both = MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), last);
+        let unbooked = MarketSnapshot::new(None, None, last);
+
+        assert!(bid_only.lacks_counterparty(Side::Buy));
+        assert!(!bid_only.lacks_counterparty(Side::Sell));
+        assert!(ask_only.lacks_counterparty(Side::Sell));
+        assert!(!ask_only.lacks_counterparty(Side::Buy));
+        for side in [Side::Buy, Side::Sell] {
+            assert!(!both.lacks_counterparty(side), "{side:?}");
+            assert!(!unbooked.lacks_counterparty(side), "{side:?}");
+        }
     }
 }

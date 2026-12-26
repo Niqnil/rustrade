@@ -59,6 +59,11 @@ jobs:
         github.event_name == 'push' ||
         github.event.pull_request.head.repo.full_name == github.repository
       )
+    env:
+      # Line tables, as CI's `test` job: a smaller build and cache. `alpaca-weekly.yml` restores
+      # this job's cache, and rust-cache hashes every `CARGO*` and `RUST*` variable into its key, so
+      # its test job must set the same.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -71,9 +76,14 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+      # Its own cache, not CI's: this job builds two packages with one feature, and CI's
+      # `--all-features` cache would leave it rebuilding the dependencies whose features differ.
+      # Saved only by a push to `develop` or `main`, so there is one entry per branch; a PR run
+      # restores its base branch's.
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
         with:
-          shared-key: "rustrade-ci-test"
+          shared-key: "rustrade-alpaca"
+          save-if: ${{ github.event_name == 'push' }}
 
       # A push or PR runs at any hour, so tests that need the US regular session are skipped here;
       # `alpaca-weekly.yml` runs them in session.

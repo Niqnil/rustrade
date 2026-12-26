@@ -6,8 +6,8 @@ use crate::{
     client::mock::TimeInForceRules,
     expiry::LongOptionExpiry,
     fee::PerContractFeeModel,
-    fill::{BarShare, RestingLiquidity},
-    market::MarketTrade,
+    fill::{BarShare, LastPriceFillModel, MidpointFillModel, RestingLiquidity},
+    market::{MarketDepth, MarketTrade},
     order::{
         TimeInForceKind,
         request::{RequestCancel, RequestOpen},
@@ -566,8 +566,11 @@ fn an_exercised_put_without_the_shares_takes_the_underlying_below_zero() {
 #[test]
 fn an_exercised_put_without_the_shares_on_a_margin_venue_borrows_them() {
     let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
-        config.spot_margin =
-            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
     });
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "1");
@@ -587,6 +590,29 @@ fn an_exercised_put_without_the_shares_on_a_margin_venue_borrows_them() {
         balance(&venue, usd()).total,
         d("10000") - d("150") + d("10000")
     );
+}
+
+/// A delivery cannot be refused, so it borrows shares the lender says nobody can short.
+#[test]
+fn an_exercised_put_borrows_shares_that_are_not_shortable() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        config.spot_margin = Some(
+            SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .into(),
+        );
+    })
+    .with_shortability(Arc::new(ShortabilityTable::new(
+        Shortability::new().with_shortable(false),
+    )));
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "1");
+    feed(&mut venue, "80", "20", time(50));
+
+    let events = venue.advance_time(expiry());
+
+    assert_eq!(trades(&events).len(), 2, "{events:?}");
+    assert_eq!(venue.account.borrowed(&spy()), d("100"));
 }
 
 #[test]
@@ -716,7 +742,7 @@ fn an_option_position_is_never_charged_a_holding_cost() {
     struct EverySecond;
     impl HoldingCostModel for EverySecond {
         fn next_boundary(&self, _: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp> {
-            Some(after + SignedDuration::from_secs(1))
+            Some(Timestamp::from_second(after.as_second() + 1).unwrap())
         }
         fn charge(
             &self,
@@ -1202,6 +1228,127 @@ fn a_lapsing_option_expired_before_the_clock_first_moves_lapses_without_a_price(
 // Secured shorts: collateral held while a short is open, released on buyback, spent or released
 // at expiry.
 // -------------------------------------------------------------------------------------------
+
+/// A bar's spread is measured at its close, so around the open, which prices a held order, it can
+/// put the bid at or below zero. For an option that is no bid, so a held sell has no one to sell to
+/// and is cancelled, whichever model prices it, rather than filled below zero or at the bare open.
+#[test]
+fn a_held_option_sell_is_cancelled_where_the_bars_spread_leaves_no_positive_bid() {
+    let models = [
+        SimFillConfig::BidAsk(BidAskFillModel),
+        SimFillConfig::LastPrice(LastPriceFillModel),
+        SimFillConfig::Midpoint(MidpointFillModel),
+    ];
+    for model in models {
+        for spread in ["0.40", "0.10"] {
+            let (mut venue, bar) = venue_long_an_option(model, Some(spread));
+            let outcome = venue.open_order(option_request(Side::Sell, "1", None));
+            assert!(venue.account.orders().holds(&option_name()), "{outcome:?}");
+            let before = totals(&venue, usd());
+
+            let events = venue.apply_market(&option_name(), bar, time(4));
+
+            let case = format!("{model:?} with spread {spread}");
+            assert!(trades(&events).is_empty(), "{case}: {events:?}");
+            match &order_of(events.last().unwrap()).state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    assert_eq!(cancelled.reason, Some(EndReason::Unpriceable), "{case}");
+                }
+                other => panic!("{case}: expected a cancel, got: {other:?}"),
+            }
+            assert_eq!(totals(&venue, usd()), before, "{case}");
+            assert_eq!(option_position(&venue), Some(d("1")), "{case}");
+        }
+    }
+}
+
+/// What a held option order still trades at beside the case above: a bid above zero, the open where
+/// the bar has no spread, and for a buy where there is no bid, the ask, or the open under the model
+/// that reads the last price.
+#[test]
+fn a_held_option_order_fills_where_the_bar_gives_its_side_a_price() {
+    let bid_ask = SimFillConfig::BidAsk(BidAskFillModel);
+    let midpoint = SimFillConfig::Midpoint(MidpointFillModel);
+    let last_price = SimFillConfig::LastPrice(LastPriceFillModel);
+    for (model, side, spread, expected) in [
+        (bid_ask, Side::Sell, Some("0.08"), "0.01"),
+        (bid_ask, Side::Sell, None, "0.05"),
+        (bid_ask, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.08"), "0.05"),
+        (last_price, Side::Buy, Some("0.40"), "0.05"),
+    ] {
+        let (mut venue, bar) = venue_long_an_option(model, spread);
+        let _ = venue.open_order(option_request(side, "1", None));
+
+        let events = venue.apply_market(&option_name(), bar, time(4));
+
+        let trades = trades(&events);
+        assert_eq!(
+            trades.len(),
+            1,
+            "a {side:?} under {model:?} with spread {spread:?}: {events:?}"
+        );
+        assert_eq!(
+            trades[0].price,
+            d(expected),
+            "a {side:?} under {model:?} with spread {spread:?}"
+        );
+    }
+}
+
+/// A limit order held on a stale market meets the same market: with no bid there is no midpoint, so
+/// a buy fills at the ask.
+#[test]
+fn a_held_option_limit_buy_fills_at_the_ask_where_the_bars_spread_leaves_no_positive_bid() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.fill_model = SimFillConfig::Midpoint(MidpointFillModel);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
+    let _ = venue.apply_market(&option_name(), plain, time(2));
+    advance(&mut venue, time(13));
+    let _ = venue.open_order(limit(option_name(), Side::Buy, "0.30", "1", "waiting"));
+    assert!(venue.account.orders().holds(&option_name()));
+
+    let spread = Some(d("0.40"));
+    let fresh = MarketObservation::new(MarketSnapshot::from_price_and_spread(d("0.20"), spread))
+        .with_bar(Some(bar.with_spread(spread)));
+    let events = venue.apply_market(&option_name(), fresh, time(14));
+
+    let trades = trades(&events);
+    assert_eq!(trades.len(), 1, "{events:?}");
+    assert_eq!(trades[0].price, d("0.25"));
+}
+
+/// A venue that holds market orders for the next bar and is long one option at `time(3)`, and the
+/// next bar to feed it: open 0.05, close 0.20, with `spread` at its close.
+fn venue_long_an_option(
+    model: SimFillConfig,
+    spread: Option<&str>,
+) -> (SimulatedVenue, MarketObservation) {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.fill_model = model;
+    });
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let _ = venue.apply_market(&option_name(), plain, time(2));
+    buy(&mut venue, "1");
+    let _ = venue.apply_market(&option_name(), plain, time(3));
+    assert_eq!(option_position(&venue), Some(d("1")));
+
+    // The snapshot a driver sends beside the bar: the close, with the spread around it.
+    let spread = spread.map(d);
+    let next = MarketObservation::new(MarketSnapshot::from_price_and_spread(d("0.20"), spread))
+        .with_bar(Some(bar.with_spread(spread)));
+    (venue, next)
+}
 
 /// Sets the account's opening balances to `usd` and `spy`.
 pub(super) fn funds(usd_balance: &str, spy_balance: &str) -> impl FnOnce(&mut MockExecutionConfig) {
@@ -2361,7 +2508,8 @@ fn an_exercised_call_without_the_cash_on_a_margin_venue_borrows_it_and_charges_i
             SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
                 .unwrap()
                 .with_max_borrow(usd(), d("1"))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     })
     .with_margin_interest(Arc::new(super::FlatAtBorrow));
@@ -2463,17 +2611,244 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
     let position = venue.net_position(&terms, &option_name());
     assert_eq!(position.quantity, d("2"));
 
-    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, None);
-    let behind_others = venue.behind_resting(
-        &terms,
-        &option_name(),
-        Side::Sell,
-        position,
-        Some(&ClientOrderId::new("ask")),
-    );
+    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |_| false);
+    let behind_others = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |cid| {
+        *cid == ClientOrderId::new("ask")
+    });
 
     assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
     assert_eq!(behind_others.quantity, d("2"), "and left out");
+}
+
+/// What is left of a part-filled sale is costed without counting itself: it closes the rest of the
+/// long, so it holds no shares as the short it would otherwise seem to open does.
+#[test]
+fn the_rest_of_a_part_filled_sale_that_closes_the_long_holds_no_shares() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        config.resting_liquidity = RestingLiquidity::Capped {
+            bar_share: BarShare::new(d("0.1")).unwrap(),
+        };
+    });
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "2");
+    let rested = venue.open_order(limit(option_name(), Side::Sell, "2", "2", "ask"));
+    assert!(rested.response.state.is_accepted());
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+
+    let trade = MarketTrade::new(d("2.1")).with_size(Some(d("1")));
+    let print = MarketObservation::new(traded("2.1")).with_trade(Some(trade));
+    let _ = venue.apply_market(&option_name(), print, time(3));
+
+    assert_eq!(option_position(&venue), Some(d("1")), "one of the two sold");
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+}
+
+/// A held sale that rests at its release is costed behind the sales already resting: one closes the
+/// long, so this one opens a short and keeps holding the shares.
+#[test]
+fn a_held_sale_released_to_rest_behind_one_that_closes_the_long_holds_the_shares() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "1");
+    let closing = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "ask"));
+    assert!(closing.response.state.is_accepted());
+    assert!(!venue.account.orders().holds(&option_name()));
+    advance(&mut venue, time(13));
+    let opening = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "waiting"));
+    assert!(opening.response.state.is_accepted());
+    assert!(venue.account.orders().holds(&option_name()));
+
+    feed(&mut venue, "100", "1.6", time(14));
+
+    assert!(!venue.account.orders().holds(&option_name()), "released");
+    assert_eq!(venue.account.orders_open().count(), 2, "and both rest");
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+}
+
+/// Holds an order placed on a market older than 10 seconds until the next observation.
+fn waits(config: &mut MockExecutionConfig) {
+    config.stale_market = StaleMarketPolicy::Wait {
+        max_age: Duration::from_secs(10),
+    };
+}
+
+/// Places a limit order on the option, asserting it is accepted and held.
+fn hold(venue: &mut SimulatedVenue, side: Side, price: &str, quantity: &str, cid: &str) {
+    let held = venue.open_order(limit(option_name(), side, price, quantity, cid));
+    assert!(
+        held.response.state.is_accepted(),
+        "{:?}",
+        held.response.state
+    );
+    assert!(venue.account.orders().holds(&option_name()));
+}
+
+/// Two held sales released by one observation are costed in turn: the first closes the long and
+/// holds nothing, and the second, behind it, keeps holding the strike.
+#[test]
+fn of_two_held_sales_released_to_rest_the_first_still_closes_the_long() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10200", "0")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "1");
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Sell, "6", "1", "closing");
+    hold(&mut venue, Side::Sell, "6", "1", "opening");
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("10100"), d("100")),
+        "the second holds the strike"
+    );
+
+    feed(&mut venue, "100", "1", time(14));
+
+    assert!(!venue.account.orders().holds(&option_name()), "released");
+    assert_eq!(venue.account.orders_open().count(), 2, "and both rest");
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("100")));
+}
+
+/// As for two sales against a long: the first of two held buys closes the short, paying out of the
+/// strike it releases, and the second pays for the long it would open.
+#[test]
+fn of_two_held_buys_released_to_rest_the_first_still_closes_the_short() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, waits);
+    feed(&mut venue, "100", "1.5", time(2));
+    sell(&mut venue, "1");
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Buy, "1", "1", "closing");
+    hold(&mut venue, Side::Buy, "1", "1", "opening");
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("10150"), d("50")),
+        "only the second pays its 100"
+    );
+
+    feed(&mut venue, "100", "1.5", time(14));
+
+    assert!(!venue.account.orders().holds(&option_name()), "released");
+    assert_eq!(venue.account.orders_open().count(), 2, "and both rest");
+    assert_eq!(totals(&venue, usd()), (d("10150"), d("50")));
+}
+
+/// The rest of a held sale that trades in part at its release still closes what is left of the
+/// long, ahead of the sale released after it.
+#[test]
+fn the_rest_of_a_held_sale_part_filled_at_its_release_still_closes_the_long() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10200", "0")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "2");
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Sell, "6", "2", "closing");
+    hold(&mut venue, Side::Sell, "6", "1", "opening");
+    assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO));
+
+    let observation = MarketObservation::new(book("7", "7.1"))
+        .with_depth(MarketDepth::new(Some(d("1")), Some(d("1"))));
+    let events = venue.apply_market(&option_name(), observation, time(14));
+
+    assert_eq!(trades(&events).len(), 1, "{events:?}");
+    assert_eq!(option_position(&venue), Some(d("1")), "one of the two sold");
+    assert_eq!(venue.account.orders_open().count(), 2, "and both rest");
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("10700"), d("700")),
+        "only the second holds the strike"
+    );
+}
+
+/// Two held sales that both trade at their release: the first closes the long, and the second
+/// opens a short that posts the strike.
+#[test]
+fn of_two_held_sales_that_trade_at_their_release_the_second_opens_the_short() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10200", "0")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "1");
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Sell, "6", "1", "closing");
+    hold(&mut venue, Side::Sell, "6", "1", "opening");
+
+    feed(&mut venue, "100", "7", time(14));
+
+    assert_eq!(venue.account.orders_open().count(), 0, "both traded");
+    assert_eq!(option_position(&venue), Some(d("-1")));
+    assert_eq!(totals(&venue, usd()), (d("11500"), d("1500")));
+}
+
+/// The first of two held sales is cancelled at its release, so the second closes the long and lets
+/// go of the strike it held as the one that opens a short.
+#[test]
+fn a_held_sale_behind_one_cancelled_at_its_release_closes_the_long() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        funds("10200", "0")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    buy(&mut venue, "1");
+    advance(&mut venue, time(13));
+    let mut post_only = limit(option_name(), Side::Sell, "6", "1", "post-only");
+    post_only.state.time_in_force = TimeInForce::GoodUntilCancelled { post_only: true };
+    assert!(venue.open_order(post_only).response.state.is_accepted());
+    hold(&mut venue, Side::Sell, "8", "1", "second");
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("100")));
+
+    feed(&mut venue, "100", "7", time(14));
+
+    let resting: Vec<_> = venue
+        .account
+        .orders_open()
+        .map(|order| order.key.cid.clone())
+        .collect();
+    assert_eq!(resting, [ClientOrderId::new("second")]);
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(totals(&venue, usd()), (d("10100"), d("10100")));
+}
+
+/// A sale that trades past one resting to close the long changes nothing the resting one holds,
+/// whether both were held for the observation or arrived on a fresh market.
+#[test]
+fn a_sale_trading_past_one_that_rests_leaves_its_hold_as_on_a_fresh_market() {
+    for held in [true, false] {
+        let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+            funds("20200", "0")(config);
+            waits(config);
+        });
+        feed(&mut venue, "100", "1", time(2));
+        buy(&mut venue, "1");
+        advance(&mut venue, time(13));
+        if !held {
+            feed(&mut venue, "100", "7", time(14));
+        }
+        for (price, cid) in [("8", "rests"), ("6", "trades")] {
+            let placed = venue.open_order(limit(option_name(), Side::Sell, price, "1", cid));
+            assert!(placed.response.state.is_accepted(), "held: {held}, {cid}");
+        }
+        if held {
+            feed(&mut venue, "100", "7", time(14));
+        }
+
+        assert_eq!(venue.account.orders_open().count(), 1, "held: {held}");
+        assert_eq!(option_position(&venue), None, "held: {held}");
+        assert_eq!(
+            totals(&venue, usd()),
+            (d("20800"), d("20800")),
+            "held: {held}"
+        );
+    }
 }
 
 /// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the

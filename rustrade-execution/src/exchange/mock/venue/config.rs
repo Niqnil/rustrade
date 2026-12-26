@@ -5,6 +5,8 @@ use crate::{
     client::mock::MockExecutionConfig,
     exchange::mock::account::DuplicateSeededOrder,
     expiry::ExpiryAnchorError,
+    fee::SpotFeeAsset,
+    margin::SpotMarginRegime,
     rules::{OrderRules, OrderRulesField},
 };
 use fnv::FnvHashMap;
@@ -107,6 +109,84 @@ pub enum VenueConfigError {
     /// An entry of [`MockExecutionConfig::order_rules`] cannot be enforced as given.
     #[error(transparent)]
     OrderRules(#[from] InvalidOrderRules),
+
+    /// An instrument is not quoted in the cash of a US stock margin account.
+    #[error(transparent)]
+    NotQuotedInCash(#[from] NotQuotedInCash),
+
+    /// A US stock margin account would be charged fees in shares.
+    #[error(transparent)]
+    StockFeesInShares(#[from] StockFeesInShares),
+}
+
+/// An instrument quoted in another asset than the
+/// [`valuation_asset`](crate::stock_margin::UsEquityMarginConfig::valuation_asset) of the US stock
+/// margin account trading it, which would take the quote asset for a stock. The first by name is
+/// reported.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "{instrument} is quoted in {quote}, but the US stock margin account holds its cash in {cash}"
+)]
+#[non_exhaustive]
+pub struct NotQuotedInCash {
+    /// The instrument.
+    pub instrument: InstrumentNameExchange,
+    /// What it is quoted in.
+    pub quote: AssetNameExchange,
+    /// The account's cash.
+    pub cash: AssetNameExchange,
+}
+
+/// A US stock margin account under [`SpotFeeAsset::Received`], which takes a buy's fee out of the
+/// shares it receives. A US stock broker charges in cash, and an account charged in shares could
+/// never close a short exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "the US stock margin account pays its fees in cash, but spot_fee_asset takes a buy's fee out \
+     of the shares it receives"
+)]
+#[non_exhaustive]
+pub struct StockFeesInShares;
+
+/// Refuses a US stock margin account charged its fees in the shares it buys.
+pub(super) fn check_stock_fees_in_cash(
+    config: &MockExecutionConfig,
+) -> Result<(), StockFeesInShares> {
+    let stocks = config
+        .spot_margin
+        .as_ref()
+        .and_then(SpotMarginRegime::us_equity)
+        .is_some();
+    match stocks && config.spot_fee_asset == SpotFeeAsset::Received {
+        true => Err(StockFeesInShares),
+        false => Ok(()),
+    }
+}
+
+/// Refuses a US stock margin account that trades an instrument not quoted in its cash.
+pub(super) fn check_stocks_quoted_in_cash(
+    config: &MockExecutionConfig,
+    instruments: &FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
+) -> Result<(), NotQuotedInCash> {
+    let Some(margin) = config
+        .spot_margin
+        .as_ref()
+        .and_then(SpotMarginRegime::us_equity)
+    else {
+        return Ok(());
+    };
+    let cash = margin.valuation_asset();
+    instruments
+        .iter()
+        .filter(|(_, instrument)| instrument.underlying.quote != *cash)
+        .min_by_key(|(name, _)| *name)
+        .map_or(Ok(()), |(name, instrument)| {
+            Err(NotQuotedInCash {
+                instrument: name.clone(),
+                quote: instrument.underlying.quote.clone(),
+                cash: cash.clone(),
+            })
+        })
 }
 
 /// Why a [`SimulatedVenue`](super::SimulatedVenue) cannot enforce an entry of

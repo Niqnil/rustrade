@@ -3,7 +3,9 @@ use crate::{
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin},
 };
 use fnv::{FnvHashMap, FnvHashSet};
-use ibapi::orders::{CommissionReport, Execution, ExecutionData, ExecutionFilter, ExecutionSide};
+use ibapi::orders::{
+    CommissionAndFeesReport, Execution, ExecutionData, ExecutionFilter, ExecutionSide,
+};
 use jiff::{
     Timestamp,
     civil::{self, Date, Time},
@@ -33,7 +35,7 @@ thread_local! {
 
 /// Buffers IB executions until their commission reports arrive.
 ///
-/// IB sends `ExecutionData` and `CommissionReport` as separate events.
+/// IB sends `ExecutionData` and `CommissionAndFeesReport` as separate events.
 /// This buffer holds executions until we can match them with commissions
 /// to produce complete `Trade` events.
 #[derive(Debug, Clone)]
@@ -75,7 +77,7 @@ impl ExecutionScope {
     /// reported.
     pub(super) fn classify(self, execution: &Execution) -> Option<(OrderId, TradeOrigin)> {
         let own = execution.client_id == self.api_client_id;
-        let liquidation = execution.liquidation != 0;
+        let liquidation = execution.is_liquidation;
         if !own && !liquidation && !self.other_clients {
             return None;
         }
@@ -140,7 +142,7 @@ impl ExecutionBuffer {
     /// Returns the completed Trade if the matching execution was buffered.
     pub fn complete_with_commission(
         &self,
-        report: &CommissionReport,
+        report: &CommissionAndFeesReport,
     ) -> Option<Trade<AssetNameExchange, InstrumentNameExchange>> {
         let pending = {
             let mut inner = self.inner.lock();
@@ -363,9 +365,9 @@ pub(super) fn foreign_order_id(execution: &Execution) -> OrderId {
 /// Build a rustrade Trade from IB execution + commission data.
 fn build_trade(
     pending: PendingExecution,
-    commission: &CommissionReport,
+    commission: &CommissionAndFeesReport,
 ) -> Trade<AssetNameExchange, InstrumentNameExchange> {
-    let commission_amount = parse_decimal_or_warn(commission.commission, "commission");
+    let commission_amount = parse_decimal_or_warn(commission.commission_and_fees, "commission");
     let fees = AssetFees {
         asset: AssetNameExchange::from(commission.currency.as_str()),
         fees: commission_amount,
@@ -428,8 +430,8 @@ fn trade_with_fees(
         position_side: None,
         // The order reference: this client places each order with its client order id there.
         // Another client's order carries whatever reference that client gave it, if any.
-        client_order_id: (!exec.order_reference.is_empty())
-            .then(|| ClientOrderId::new(exec.order_reference.as_str())),
+        client_order_id: (!exec.order_ref.is_empty())
+            .then(|| ClientOrderId::new(exec.order_ref.as_str())),
         time_source,
     }
 }
@@ -799,7 +801,7 @@ mod tests {
                 ExecutionData {
                     execution: ibapi::orders::Execution {
                         execution_id: exec_id.to_string(),
-                        order_reference: reference.to_string(),
+                        order_ref: reference.to_string(),
                         ..Default::default()
                     },
                     ..Default::default()

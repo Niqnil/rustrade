@@ -73,6 +73,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "error")]
 pub mod error;
 
+// A loopback address that refuses connections, for the tests of a failed connect.
+#[cfg(all(test, feature = "error"))]
+#[allow(clippy::unwrap_used)] // Test code: a panic is the failure report
+mod test_refusing;
+
 /// Contains `StreamParser` implementations for transforming communication protocol specific
 /// messages into a generic output data structure.
 #[cfg(feature = "protocol")]
@@ -81,6 +86,9 @@ pub mod protocol;
 /// Contains the flexible `Metric` type used for representing real-time metrics generically.
 #[cfg(feature = "metric")]
 pub mod metric;
+
+#[cfg(feature = "rate-limit")]
+pub mod rate_limit;
 
 /// Defines a [`SubscriptionId`](subscription::SubscriptionId) new type representing a unique
 /// `SmolStr` identifier for a data stream (market data, account data) that has been

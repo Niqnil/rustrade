@@ -15,7 +15,7 @@ use crate::{
         BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
         QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
-    margin::SpotMarginConfig,
+    margin::SpotMarginRegime,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::{AmendAllowed, AmendPriority, AmendSupport},
@@ -96,7 +96,10 @@ pub struct MockExecutionConfig {
     /// Fill model used by the mock exchange to compute execution prices.
     ///
     /// Defaults to [`SimFillConfig::LastPrice`], which fills at the snapshot's `last_price`,
-    /// falling back to the side of the book a taker would cross to. Switch to
+    /// falling back to the side of the book a taker would cross to. Whatever the model, a taker
+    /// on the side a book with one side lacks gets no price (see
+    /// [`MarketSnapshot::lacks_counterparty`](crate::market::MarketSnapshot::lacks_counterparty)).
+    /// Switch to
     /// [`SimFillConfig::BidAsk`] or [`SimFillConfig::Midpoint`] for more realistic spread-cost
     /// simulation when market prices are injected alongside orders.
     #[serde(default)]
@@ -177,6 +180,16 @@ pub struct MockExecutionConfig {
     /// post-only order take liquidity is refused under both: see [`PostOnlyCrossing`].
     #[serde(default)]
     pub post_only_crossing: PostOnlyCrossing,
+    /// What the mock exchange does with an order carrying
+    /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options), such as
+    /// an IB algo. See [`VenueOptionsPolicy`].
+    ///
+    /// Defaults to [`VenueOptionsPolicy::Refused`]: it refuses the order with
+    /// [`OrderError::UnsupportedVenueOptions`],
+    /// since it cannot work the order as the options ask.
+    /// [`VenueOptionsPolicy::FilledAsBase`] places the order as if it carried none.
+    #[serde(default)]
+    pub venue_order_options: VenueOptionsPolicy,
     /// What trade price the mock exchange takes as having filled a resting limit order: a print
     /// on a feed with no book, and a bar's low or high.
     ///
@@ -211,11 +224,11 @@ pub struct MockExecutionConfig {
     /// does.
     ///
     /// Defaults to `None`: a cash account, whose spot orders are paid for with what it holds, and
-    /// whose balances report no loans. A [`SpotMarginConfig`] makes it a cross margin account that
-    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), up to a
-    /// leverage limit.
+    /// whose balances report no loans. A [`SpotMarginRegime`] makes it a margin account that
+    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), as far as that
+    /// regime allows: under [`SpotMarginRegime::Cross`], up to a leverage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot_margin: Option<SpotMarginConfig>,
+    pub spot_margin: Option<SpotMarginRegime>,
     /// A third asset the mock exchange charges spot fees in, at a discount, while the account
     /// holds enough of it, as Binance's "pay fees with BNB" does.
     ///
@@ -386,6 +399,42 @@ pub struct MockExecutionConfig {
     pub order_rules: BTreeMap<InstrumentNameExchange, OrderRules>,
 }
 
+/// What a simulated venue does with an order carrying
+/// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options), as
+/// [`MockExecutionConfig::venue_order_options`] selects. Defaults to [`Refused`](Self::Refused).
+///
+/// Venue options ask the venue to work the order its own way, such as IB's Adaptive algo, which
+/// works a limit or market order between the bid and the ask. A simulated venue models none of
+/// them, so it cannot fill such an order as the live venue would.
+///
+/// `#[non_exhaustive]`: other ways of standing in for an option may be added.
+///
+/// Serialised as the variant's name (`"Refused"`, `"FilledAsBase"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum VenueOptionsPolicy {
+    /// Refuse the order unsent with
+    /// [`OrderError::UnsupportedVenueOptions`],
+    /// so a backtest never fills an order the way its live venue would not.
+    #[default]
+    Refused,
+
+    /// Ignore the options and place the order beneath them, as if it carried none.
+    ///
+    /// # Known gap
+    /// The fill is the base order's, not the live venue's: an algo such as IB's Adaptive may fill
+    /// later and at a better price than the base order (inside the spread for a market order), or
+    /// not at all where the base order would. It also skips the live venue's rules for the
+    /// options: IB works Adaptive in regular trading hours only, and refuses it on an order routed
+    /// to a named exchange, neither of which this checks. Use it where those differences do not
+    /// matter to the result.
+    FilledAsBase,
+}
+
 /// How long a request takes to reach a simulated venue, and how long the venue's answer takes to
 /// come back: the two legs of a round trip, set separately.
 ///
@@ -492,6 +541,7 @@ impl MockExecutionConfig {
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
             post_only_crossing: PostOnlyCrossing::default(),
+            venue_order_options: VenueOptionsPolicy::default(),
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
@@ -596,6 +646,16 @@ impl MockExecutionConfig {
         }
     }
 
+    /// This config with its [`venue_order_options`](Self::venue_order_options) policy set to
+    /// `policy`.
+    #[must_use]
+    pub fn with_venue_order_options(self, policy: VenueOptionsPolicy) -> Self {
+        Self {
+            venue_order_options: policy,
+            ..self
+        }
+    }
+
     /// This config with its [`resting_fill`](Self::resting_fill) set to `resting_fill`.
     #[must_use]
     pub fn with_resting_fill(self, resting_fill: RestingFill) -> Self {
@@ -624,12 +684,13 @@ impl MockExecutionConfig {
         }
     }
 
-    /// This config as a cross margin account that lends spot orders what the account lacks, under
-    /// `spot_margin`: see [`spot_margin`](Self::spot_margin).
+    /// This config as a margin account that lends spot orders what the account lacks, under
+    /// `spot_margin`, a [`SpotMarginConfig`](crate::margin::SpotMarginConfig) or a regime: see
+    /// [`spot_margin`](Self::spot_margin).
     #[must_use]
-    pub fn with_spot_margin(self, spot_margin: SpotMarginConfig) -> Self {
+    pub fn with_spot_margin(self, spot_margin: impl Into<SpotMarginRegime>) -> Self {
         Self {
-            spot_margin: Some(spot_margin),
+            spot_margin: Some(spot_margin.into()),
             ..self
         }
     }
@@ -964,8 +1025,9 @@ impl SessionCalendarConfig {
 /// A venue that cannot place the session for an instant (its calendar answers an error) trades as
 /// if open, and logs a warning the first time for each instrument.
 ///
-/// Margin liquidation is not held: it trades at the market the venue holds, whatever the hour, as
-/// during a halt.
+/// A cross margin account's liquidation is not held: it trades at the market the venue holds,
+/// whatever the hour, as during a halt. A US stock margin account's waits for the stock to trade:
+/// see [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig).
 #[non_exhaustive]
 #[derive(
     Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
@@ -1793,7 +1855,7 @@ where
 /// Answered by the simulated venue from its own ledger and the markets it holds: see
 /// [`SimulatedVenue::borrow_capacity`](crate::exchange::mock::venue::SimulatedVenue::borrow_capacity)
 /// for how it values the account, and when it answers `None` or an error. A venue without a
-/// [`SpotMarginConfig`] lends against no instrument, so answers
+/// [`SpotMarginRegime`] lends against no instrument, so answers
 /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for every one.
 impl<FnTime> BorrowCapacityClient for MockExecution<FnTime>
 where
@@ -2114,6 +2176,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_config_without_a_venue_options_policy_refuses() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        assert_eq!(config.venue_order_options, VenueOptionsPolicy::Refused);
+
+        let config = config.with_venue_order_options(VenueOptionsPolicy::FilledAsBase);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["venue_order_options"],
+            serde_json::json!("FilledAsBase")
+        );
+        let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::FilledAsBase);
+
+        json.as_object_mut().unwrap().remove("venue_order_options");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::Refused);
+    }
+
+    #[test]
     fn a_stored_config_without_a_resting_fill_trades_through() {
         let config = MockExecutionConfig::new(
             ExchangeId::Simulated,
@@ -2314,7 +2403,7 @@ mod tests {
         let stale_market = StaleMarketPolicy::Wait {
             max_age: Duration::from_secs(5),
         };
-        let spot_margin = SpotMarginConfig::new(
+        let spot_margin = crate::margin::SpotMarginConfig::new(
             AssetNameExchange::new("usdt"),
             dec!(3),
             MarginEffect::Borrow,
@@ -2398,7 +2487,7 @@ mod tests {
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);
         assert_eq!(config.post_only_crossing, PostOnlyCrossing::Cancelled);
-        assert_eq!(config.spot_margin, Some(spot_margin));
+        assert_eq!(config.spot_margin, Some(spot_margin.into()));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);
         assert_eq!(

@@ -35,6 +35,13 @@ pub enum LseError {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// The network options and an HTTP client supplied with
+    /// [`LseClient::with_client`](super::client::LseClient::with_client) were both set: the
+    /// options cannot reach the supplied client, and a client built for them would drop it.
+    /// Refused when the client is set up, before any request.
+    #[error("network options: {0}")]
+    Network(#[from] rustrade_integration::protocol::network::UnsupportedNetworkOption),
+
     /// The API returned a non-success status, or a success response this integration cannot use.
     ///
     /// `code` is the provider's machine-readable refusal code where it sent one (`symbol-unknown`,
@@ -501,10 +508,13 @@ impl LseError {
             Self::Api { .. } => LseErrorKind::Api,
             Self::Io { .. } => LseErrorKind::Io,
 
-            // The caller's request or registry, not the provider's answer.
+            // The caller's request or registry, not the provider's answer. `Network` holds network
+            // options the client was set up with and cannot honour: the caller's configuration,
+            // refused before any request, unlike the transient `LseErrorKind::Network`.
             Self::InvalidInput { .. }
             | Self::UnsupportedInterval { .. }
             | Self::UnknownMarket(_)
+            | Self::Network(_)
             | Self::UnknownQuoteAsset { .. }
             | Self::UnknownInstrument { .. }
             | Self::AmbiguousInstrument { .. }

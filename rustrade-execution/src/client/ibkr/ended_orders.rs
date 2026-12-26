@@ -11,7 +11,7 @@ use super::{
     LISTING_STALL_TIMEOUT, ListingLock, StatusSeen, cancelled_at_expiry,
     clock::OrderClock,
     execution::{self, EXECUTIONS_COVER, ExecutionRevision, try_decimal_or_warn},
-    order::{self, OrderContext, OrderIdMap, PendingCancels, Registration},
+    order::{self, IbAlgoFields, OrderContext, OrderIdMap, PendingCancels, Registration},
     read_error, read_listing,
 };
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
 use fnv::FnvHashMap;
 use ibapi::{
     client::blocking::Client,
-    orders::{Executions, OrderData, OrderStatusKind, Orders},
+    orders::{CompletedOrder as IbCompletedOrder, Executions, OrderStatusKind},
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use lru::LruCache;
@@ -79,7 +79,7 @@ const REJECTED_PREFIX: &str = "Rejected";
 /// One of the account's completed orders.
 #[derive(Debug, Clone)]
 pub(super) struct CompletedOrder {
-    data: OrderData,
+    data: IbCompletedOrder,
     /// When IB says it completed, or `None` when that does not parse.
     time: Option<Timestamp>,
     /// The gateway's zone, in which a time the order's listing gives without one is read.
@@ -98,7 +98,10 @@ pub(super) struct CompletedOrders(FnvHashMap<SmolStr, CompletedOrder>);
 
 impl CompletedOrders {
     #[cfg(test)]
-    fn from_listing(listing: impl IntoIterator<Item = Orders>, api_client_id: i32) -> Self {
+    fn from_listing(
+        listing: impl IntoIterator<Item = IbCompletedOrder>,
+        api_client_id: i32,
+    ) -> Self {
         let mut orders = Self::default();
         for item in listing {
             orders.push(item, api_client_id, None);
@@ -110,13 +113,10 @@ impl CompletedOrders {
     /// names no zone is read in `session_zone`, the gateway's.
     pub(super) fn push(
         &mut self,
-        item: Orders,
+        data: IbCompletedOrder,
         api_client_id: i32,
         session_zone: Option<&TimeZone>,
     ) {
-        let Orders::OrderData(data) = item else {
-            return;
-        };
         let client_id = data.order.client_id;
         if (client_id != api_client_id && client_id != 0) || data.order.order_ref.is_empty() {
             return;
@@ -170,7 +170,7 @@ impl ExecutedQuantities {
         };
         let execution = &data.execution;
         if (execution.client_id != api_client_id && execution.client_id != 0)
-            || execution.order_reference.is_empty()
+            || execution.order_ref.is_empty()
         {
             return;
         }
@@ -184,11 +184,11 @@ impl ExecutedQuantities {
             .map_or((execution.execution_id.as_str(), 0), |revision| {
                 (revision.execution, revision.revision)
             });
-        let revisions = match self.0.get_mut(execution.order_reference.as_str()) {
+        let revisions = match self.0.get_mut(execution.order_ref.as_str()) {
             Some(revisions) => revisions,
             None => self
                 .0
-                .entry(SmolStr::new(&execution.order_reference))
+                .entry(SmolStr::new(&execution.order_ref))
                 .or_default(),
         };
         match revisions.get(id) {
@@ -306,19 +306,22 @@ pub(super) fn ended_order<E>(
         Some(tracked) => tracked.context.clone(),
         None => match order::order_shape_from_ib(&data.order, completed.session_zone.as_ref()) {
             Ok(shape) => {
-                // IB lists a filled order with a total quantity of zero.
-                let quantity = if data.order.total_quantity > 0.0 {
-                    data.order.total_quantity
-                } else {
-                    data.order.filled_quantity
-                };
+                // On a completed order IB's total quantity is the part left unfilled, zero for a
+                // filled order, so the size ordered is that plus the quantity filled.
+                let quantity =
+                    execution::parse_decimal_or_warn(data.order.total_quantity, "total_quantity")
+                        + execution::parse_decimal_or_warn(
+                            data.order.filled_quantity,
+                            "filled_quantity",
+                        );
                 OrderContext {
                     instrument: key.instrument.clone(),
                     side: order::action_to_side(&data.order.action),
                     price: shape.price,
-                    quantity: execution::parse_decimal_or_warn(quantity, "total_quantity"),
+                    quantity,
                     kind: shape.kind,
                     time_in_force: shape.time_in_force,
+                    algo: IbAlgoFields::of_ib_order(&data.order),
                 }
             }
             Err(reason) => {
@@ -569,17 +572,18 @@ mod tests {
         status: OrderStatusKind,
         completed_time: &str,
         completed_status: &str,
-    ) -> Orders {
-        Orders::OrderData(OrderData {
-            order_id: -1,
+    ) -> IbCompletedOrder {
+        IbCompletedOrder {
             order: ibapi::orders::Order {
                 client_id,
                 order_ref: order_ref.to_owned(),
                 perm_id: 818545845,
                 action: ibapi::orders::Action::Buy,
-                order_type: "LMT".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::Limit),
                 limit_price: Some(150.0),
-                total_quantity: 10.0,
+                // IB reports a completed order's unfilled part as its total: a 10-share order,
+                // 4 filled, as `tracked` describes it.
+                total_quantity: 6.0,
                 filled_quantity: 4.0,
                 tif: ibapi::orders::TimeInForce::GoodTillCanceled,
                 ..ibapi::orders::Order::default()
@@ -590,11 +594,11 @@ mod tests {
                 completed_status: completed_status.to_owned(),
                 ..IbOrderState::default()
             },
-            ..OrderData::default()
-        })
+            ..IbCompletedOrder::default()
+        }
     }
 
-    fn one(order: Orders) -> CompletedOrder {
+    fn one(order: IbCompletedOrder) -> CompletedOrder {
         let orders = CompletedOrders::from_listing([order], API_CLIENT);
         orders.0.into_values().next().unwrap()
     }
@@ -609,6 +613,7 @@ mod tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force,
+                algo: IbAlgoFields::default(),
             },
             registration: Registration {
                 age: Duration::from_secs(age_days * 24 * 60 * 60),
@@ -675,7 +680,7 @@ mod tests {
             Executions::ExecutionData(ExecutionData {
                 execution: Execution {
                     client_id,
-                    order_reference: order_ref.to_owned(),
+                    order_ref: order_ref.to_owned(),
                     execution_id: id.to_owned(),
                     shares,
                     ..Execution::default()
@@ -703,17 +708,15 @@ mod tests {
     /// and an untracked one carries IB's permanent id and the shape IB lists.
     #[test]
     fn a_filled_order_is_fully_filled() {
-        let Orders::OrderData(mut data) = completed(
+        let mut data = completed(
             0,
             "a",
             OrderStatusKind::Filled,
             "20261007 03:57:32 US/Eastern",
             "Filled Size: 4",
-        ) else {
-            unreachable!()
-        };
+        );
         data.order.total_quantity = 0.0;
-        let order = one(Orders::OrderData(data));
+        let order = one(data);
 
         let found = ended(
             ended_order(
@@ -740,6 +743,55 @@ mod tests {
             filled.time_exchange,
             "2026-10-07T07:57:32Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    /// IB lists a completed order's total quantity as the part left unfilled, so an untracked
+    /// order's size is that plus what filled: a filled order, one cancelled part filled, and one
+    /// cancelled unfilled.
+    #[test]
+    fn an_untracked_completed_orders_size_is_its_unfilled_and_filled_parts() {
+        for (status, completed_status, total, filled, size) in [
+            (OrderStatusKind::Filled, "Filled Size: 1", 0.0, 1.0, dec!(1)),
+            (
+                OrderStatusKind::Cancelled,
+                "Cancelled by Trader",
+                400.0,
+                600.0,
+                dec!(1000),
+            ),
+            (
+                OrderStatusKind::Cancelled,
+                "Cancelled by Trader",
+                1000.0,
+                0.0,
+                dec!(1000),
+            ),
+        ] {
+            let mut data = completed(
+                0,
+                "a",
+                status,
+                "20261007 03:57:32 US/Eastern",
+                completed_status,
+            );
+            data.order.total_quantity = total;
+            data.order.filled_quantity = filled;
+            let order = one(data);
+
+            let found = ended(
+                ended_order(
+                    &key("a"),
+                    &order,
+                    None,
+                    &EarlierCompletions::new(),
+                    &OrderClock::default(),
+                    || -> Result<_, ()> { Ok(None) },
+                )
+                .unwrap(),
+            );
+
+            assert_eq!(found.quantity, size, "total {total}, filled {filled}");
+        }
     }
 
     /// IB lists a placement it accepted and then rejected as cancelled, saying so in its
@@ -815,20 +867,18 @@ mod tests {
     /// in the session's zone, as its completion time is.
     #[test]
     fn an_untracked_orders_good_till_date_without_a_zone_is_read_in_the_sessions() {
-        let Orders::OrderData(mut data) = completed(
+        let mut data = completed(
             API_CLIENT,
             "a",
             OrderStatusKind::Cancelled,
             "20261009 17:00:00",
             "",
-        ) else {
-            unreachable!()
-        };
+        );
         data.order.tif = ibapi::orders::TimeInForce::GoodTillDate;
         data.order.good_till_date = "20261009 16:00:00".to_owned();
         let mut orders = CompletedOrders::default();
         orders.push(
-            Orders::OrderData(data),
+            data,
             API_CLIENT,
             Some(&zone::get("Asia/Singapore").unwrap()),
         );
@@ -1086,13 +1136,9 @@ mod tests {
             OrderLookup::NotEnded
         ));
 
-        let Orders::OrderData(mut data) =
-            completed(API_CLIENT, "a", OrderStatusKind::Filled, "", "")
-        else {
-            unreachable!()
-        };
-        data.order.order_type = "REL".to_owned();
-        let unreadable = one(Orders::OrderData(data));
+        let mut data = completed(API_CLIENT, "a", OrderStatusKind::Filled, "", "");
+        data.order.order_type = Some(ibapi::orders::OrderType::Relative);
+        let unreadable = one(data);
         assert!(matches!(
             ended_order(
                 &key("a"),

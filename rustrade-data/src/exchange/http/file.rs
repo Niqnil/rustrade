@@ -1,5 +1,5 @@
-//! Fetching a whole file (CSV or JSON) for the file-reading clients: the body read up to a limit,
-//! and every other answer classified for the caller to map onto its own error type.
+//! Fetching a whole file (CSV or JSON) or web page for the clients that read them: the body read up
+//! to a limit, and every other answer classified for the caller to map onto its own error type.
 
 use super::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
 
@@ -42,10 +42,10 @@ async fn read_body_limited(
     Ok(body)
 }
 
-/// The User-Agent the file-reading clients send: this crate and its version.
+/// The User-Agent the file- and page-reading clients send: this crate and its version.
 pub(crate) const USER_AGENT: &str = concat!("rustrade-data/", env!("CARGO_PKG_VERSION"));
 
-/// Why [`get_file`] returned no file.
+/// Why a file or page was not returned.
 #[derive(Debug)]
 pub(crate) enum FileError {
     /// The request failed in transport, or the body was cut off midway.
@@ -72,6 +72,7 @@ pub(crate) enum FileError {
     },
     /// A success whose answer is a page (an error or verification page), not the file: its
     /// content type is HTML, or its body opens like markup (`content_type` is then `text/html`).
+    /// Only [`get_file`] answers it.
     Page { content_type: String },
     /// A success body longer than the limit.
     TooLarge,
@@ -81,10 +82,47 @@ pub(crate) enum FileError {
 ///
 /// Classifies every other answer as a [`FileError`] for the caller to map onto its own error type:
 /// what a status means (a missing file, a refusal) differs by provider.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) async fn get_file(
     http: &reqwest::Client,
     url: &str,
     limit: usize,
+) -> Result<Vec<u8>, FileError> {
+    get(http, url, limit, Expect::File).await
+}
+
+/// The whole body of a successful `GET` of `url`: a web page, read up to `limit` bytes.
+///
+/// As `get_file`, except that an HTML answer is what is asked for, so it is never a
+/// [`FileError::Page`].
+#[cfg(feature = "federal-reserve")]
+pub(crate) async fn get_page(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, FileError> {
+    get(http, url, limit, Expect::Page).await
+}
+
+/// What a request asks for, which decides whether an HTML answer is the one wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// A file: an HTML answer is a [`FileError::Page`].
+    File,
+    /// A web page.
+    #[cfg_attr(
+        not(feature = "federal-reserve"),
+        expect(dead_code, reason = "only the Federal Reserve client asks for a page")
+    )]
+    Page,
+}
+
+/// The body of a successful `GET` of `url`, read up to `limit` bytes, as `expect` asks.
+async fn get(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+    expect: Expect,
 ) -> Result<Vec<u8>, FileError> {
     use reqwest::header;
     let response = http.get(url).send().await.map_err(FileError::Transport)?;
@@ -116,7 +154,7 @@ pub(crate) async fn get_file(
             body,
         });
     }
-    if is_html(&content_type) {
+    if expect == Expect::File && is_html(&content_type) {
         return Err(FileError::Page { content_type });
     }
     let body = read_body_limited(response, limit)
@@ -125,7 +163,7 @@ pub(crate) async fn get_file(
             LimitedBodyError::TooLarge => FileError::TooLarge,
             LimitedBodyError::Transport(e) => FileError::Transport(e),
         })?;
-    if starts_like_markup(&body) {
+    if expect == Expect::File && starts_like_markup(&body) {
         return Err(FileError::Page {
             content_type: "text/html".to_owned(),
         });

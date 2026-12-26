@@ -79,15 +79,16 @@ use super::server_time::{
 use super::shared::{
     AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
     BinanceTimeInForce, CallerText, DEFAULT_REST_TIMEOUT, FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom,
-    ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing, PlacementResponse,
-    RateLimitTracker, RequestKind, SharedDedupCache, TrailingOrderError, Unclassified,
-    UnrecoveredFills, WeightPool, WireInt, answer_time, binance_filled_qty,
-    classify_order_kind_tif, classify_rest_order_error, classify_rest_query_error,
-    classify_rest_symbol_query_error, convert_ended_order, convert_open_order_listing,
-    convert_open_order_owned_symbol, dedup_key_from_event, drop_after, gap_failed, gap_time,
-    is_duplicate, is_unknown_order, new_dedup_cache, optional_decimal, placed_order_state,
-    recovered_order_cids, recovered_order_totals, response_decode_error, rest_agent,
-    rest_call_with_retry, rest_read_with_retry, sdk_timeout_ms, trailing_params, unreadable_answer,
+    ORDER_EXECUTIONS_BUDGET, ORDER_REQUEST_TIMEOUT_MS, OpenOrderListing, OrderRequestBudget,
+    PlacementResponse, REST_BACKOFF_MS, REST_RETRIES, RateLimitTracker, RequestKind,
+    SharedDedupCache, TrailingOrderError, Unclassified, UnrecoveredFills, WeightPool, WireInt,
+    answer_time, binance_filled_qty, classify_order_kind_tif, classify_rest_order_error,
+    classify_rest_query_error, classify_rest_symbol_query_error, convert_ended_order,
+    convert_open_order_listing, convert_open_order_owned_symbol, dedup_key_from_event, drop_after,
+    gap_failed, gap_time, is_duplicate, is_unknown_order, max_cooldown_sleep, new_dedup_cache,
+    optional_decimal, placed_order_state, recovered_order_cids, recovered_order_totals,
+    response_decode_error, rest_agent, rest_call_with_retry, rest_read_with_retry, sdk_timeout_ms,
+    trailing_params, unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
 use crate::rules::{InstrumentSpecError, OrderRules, PreSendRules};
@@ -158,6 +159,8 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
+use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
 use std::{
@@ -249,7 +252,8 @@ pub struct BinanceMarginConfig {
     #[serde(default = "crate::margin::default_auto_repay_at_cancel")]
     pub auto_repay_at_cancel: bool,
     /// Whether an order is checked against its pair's tick, lot and notional rules before it is
-    /// sent. Defaults to [`PreSendRules::Enforce`].
+    /// sent. Defaults to [`PreSendRules::Enforce`]. The rules held can trail the venue's: see
+    /// [the module's `Loading`](crate::client::binance#orders-are-checked-against-the-symbols-rules-before-they-are-sent).
     ///
     /// Binance margin publishes no rules of its own: the check reads the pair's spot rules, which
     /// a margin order obeys.
@@ -276,6 +280,8 @@ pub struct BinanceMarginConfig {
     /// tightly, as an execution manager does with its `request_timeout`, ends it unsent, and the
     /// manager handles its outcome as unknown. After a `-1021` the read comes before the refusal
     /// is returned, so such a bound turns that refusal into an unknown outcome.
+    /// [`order_request_budget`](Self::order_request_budget) gives the most an order or cancel
+    /// request can take, these waits included, for such a bound to be checked against.
     ///
     /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
     /// and the TLS handshake before a request on a new connection is sent, may need more than
@@ -287,6 +293,24 @@ pub struct BinanceMarginConfig {
         deserialize_with = "crate::client::duration_millis::deserialize"
     )]
     pub rest_timeout: Duration,
+
+    /// The spot request-weight pool (REST `/api`, which the rules and commission reads draw on)
+    /// this client follows, set with [`with_spot_weight_pool`](Self::with_spot_weight_pool) to
+    /// share it with other clients on the same IP. `None`, the default, gives the client a pool of
+    /// its own. Not deserialised.
+    #[serde(skip)]
+    spot_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The `/sapi` IP-weight pool this client follows, set with
+    /// [`with_sapi_weight_pool`](Self::with_sapi_weight_pool). `None`, the default, gives the
+    /// client a pool of its own. Not deserialised.
+    #[serde(skip)]
+    sapi_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The network options of this client's connections, set with
+    /// [`with_network`](Self::with_network). None set by default. Not deserialised.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 // custom Debug to avoid leaking credentials in logs
@@ -303,6 +327,15 @@ impl std::fmt::Debug for BinanceMarginConfig {
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
             .field("rest_timeout", &self.rest_timeout)
+            .field(
+                "spot_weight_pool",
+                &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
+            )
+            .field(
+                "sapi_weight_pool",
+                &self.sapi_weight_pool.as_ref().map(|pool| pool.name()),
+            )
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -338,6 +371,9 @@ impl BinanceMarginConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
+            sapi_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -356,12 +392,119 @@ impl BinanceMarginConfig {
         self
     }
 
+    /// Follow `pool` for Binance's spot request weight, in place of a pool of the client's own:
+    /// the pool its symbol-rules and commission reads draw on.
+    ///
+    /// Binance meters spot request weight per IP, across REST `/api` and the WebSocket API. Give
+    /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
+    /// one), as [`BinanceSpotConfig::with_spot_weight_pool`] describes.
+    ///
+    /// Make the pool with [`spot_weight_pool`], and never pass the `/sapi` pool: the two count
+    /// different requests against different limits. A pool built by hand must count per minute,
+    /// as Binance does, and its own pause threshold, clock slack and cooldown cap apply in place
+    /// of the defaults the client documents.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute.
+    ///
+    /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
+    /// [`BinanceSpotConfig::with_spot_weight_pool`]: crate::client::binance::BinanceSpotConfig::with_spot_weight_pool
+    #[must_use]
+    pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.spot_weight_pool = Some(super::shared::per_minute(pool));
+        self
+    }
+
+    /// Follow `pool` for Binance's `/sapi` IP weight, in place of a pool of the client's own: the
+    /// pool the margin endpoints draw on.
+    ///
+    /// Binance meters it per IP. Give every client in this process that draws on it the same pool
+    /// ([`sapi_weight_pool`] makes one), so that a rate-limit refusal any of them receives holds
+    /// the others back before they send, and the weight any response reports pauses all of their
+    /// queries near the limit.
+    ///
+    /// Make the pool with [`sapi_weight_pool`], and never pass the spot pool: the two count
+    /// different requests against different limits. A pool built by hand must count per minute,
+    /// as Binance does, and its own pause threshold, clock slack and cooldown cap apply in place
+    /// of the defaults the client documents.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute.
+    ///
+    /// [`sapi_weight_pool`]: crate::client::binance::sapi_weight_pool
+    #[must_use]
+    pub fn with_sapi_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.sapi_weight_pool = Some(super::shared::per_minute(pool));
+        self
+    }
+
+    /// Set the network options of this client's connections: its REST requests and its account
+    /// stream's WebSocket.
+    ///
+    /// - **Local address**: every connection is made from it, for an API key that Binance accepts
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. REST follows the environment's proxy variables, so with one set the venue
+    ///   sees the proxy's address, not the local one (see [`NetworkOptions`] § Proxies); the
+    ///   account stream connects directly.
+    /// - **TLS**: the configuration in place of the client's own (the system's trust store; REST
+    ///   also prefers a post-quantum key exchange), offering only `http/1.1` over ALPN.
+    /// - **Connect timeout**: bounds each REST connection's TCP connect and TLS handshake, and the
+    ///   account stream's TCP connect, TLS handshake and HTTP upgrade, in place of its default; the
+    ///   stream's wait for its subscribe acknowledgement takes the same bound.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply;
+    /// none, at present.
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&super::network::MARGIN_OPTIONS, "BinanceMargin")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of this client's connections ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
+    }
+
     /// Set how long one attempt at a REST request other than a new order or a cancel may take
     /// ([`rest_timeout`](Self::rest_timeout)).
     #[must_use]
     pub fn with_rest_timeout(mut self, rest_timeout: Duration) -> Self {
         self.rest_timeout = rest_timeout;
         self
+    }
+
+    /// An upper bound on how long an order or cancel request can take inside a client built from
+    /// this config before it returns, part by part (see [`OrderRequestBudget`] for what it counts
+    /// and what it does not).
+    ///
+    /// A caller that bounds these requests from outside, such as an execution manager's
+    /// `request_timeout`, should allow at least [`total`](OrderRequestBudget::total): a shorter
+    /// bound can end a request the client would have finished, leaving a sent order's outcome
+    /// unknown. Orders and cancels go over REST, retried after rate-limit refusals, and draw on
+    /// the `/sapi` weight pool the client follows
+    /// ([`with_sapi_weight_pool`](Self::with_sapi_weight_pool)), whose cooldown counts here.
+    #[must_use]
+    pub fn order_request_budget(&self) -> OrderRequestBudget {
+        let server_time_read = if self.server_time_sync {
+            server_time::read_budget(
+                sdk_timeout_ms(self.rest_timeout),
+                REST_RETRIES,
+                REST_BACKOFF_MS,
+            )
+        } else {
+            Duration::ZERO
+        };
+        OrderRequestBudget::new(
+            self.pre_send_rules,
+            max_cooldown_sleep(self.sapi_weight_pool.as_ref()),
+            server_time_read,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
     }
 
     /// Convenience constructor for the common case: cross margin, production endpoints, and the
@@ -536,6 +679,11 @@ impl BinanceMarginConfig {
 /// it fails at once with [`ApiError::RateLimit`] carrying the time left, rather than hanging
 /// through a ban that can last days. A 418 (an IP ban) is never retried in place.
 ///
+/// These waits are the client's own unless its config shares pools with other clients
+/// ([`BinanceMarginConfig::with_sapi_weight_pool`], and
+/// [`BinanceMarginConfig::with_spot_weight_pool`] for its spot reads): then a cooldown or a pause
+/// any of them starts holds this client back too.
+///
 /// The account stream follows the same rule. It does not open, or reconnect, during a cooldown:
 /// it waits out one of 10 s or less, without spending a reconnect attempt, and a longer one fails
 /// the open with [`ApiError::RateLimit`], unsent, or ends a running stream with
@@ -570,8 +718,8 @@ pub struct BinanceMargin {
     // surface, since the SDK's response type cannot decode its answer whole (see
     // `fetch_collateral_ratios`).
     rest_config: Arc<ConfigurationRestApi>,
-    // `rest_config` with the SDK's retries off and `ORDER_REST_TIMEOUT_MS`, for the new-order and
-    // cancel requests, also sent through `send_request` (see `NewOrderAnswer` and
+    // `rest_config` with the SDK's retries off and `ORDER_REQUEST_TIMEOUT_MS`, for the new-order
+    // and cancel requests, also sent through `send_request` (see `NewOrderAnswer` and
     // `CancelOrderAnswer`). The SDK re-sends a request whose answer body it could not read, and a
     // GET or DELETE that failed without an answer. By then the venue may have acted, so a re-sent
     // order could be placed twice, and a re-sent cancel answered "unknown order" for an order the
@@ -589,7 +737,8 @@ pub struct BinanceMargin {
     // `exchangeInfo`. Shared by every clone.
     rules: Arc<RulesLoader>,
     // Spot REST client for the spot endpoints margin has no counterpart of (`exchangeInfo` for
-    // `rules`, the account's commission rates), with its own tracker for the spot weight pool.
+    // `rules`, the account's commission rates), with its own tracker for the spot weight pool,
+    // which follows the config's shared spot pool when it gives one.
     spot_rest: Arc<binance_sdk::spot::rest_api::RestApi>,
     spot_rate_limiter: Arc<RateLimitTracker>,
 }
@@ -687,10 +836,16 @@ impl BinanceMargin {
     /// Load the order rules of `instruments` from Binance now, and hold them for
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
-    /// Rules otherwise load on each pair's first order, which adds a request to that order.
-    /// Calling this ahead takes it off the first order, and shows a bad symbol or a failed load
-    /// here. Binance refuses the whole request if one symbol is not listed. The rules are the
-    /// pair's spot rules, which Binance margin has no endpoint for. Their
+    /// Rules otherwise load on each pair's first order, which waits up to 5 s for them, as does an
+    /// order after a day without a load. Calling this ahead takes that off the first order, and
+    /// shows a bad symbol or a failed load here. Binance refuses the whole request if one symbol is
+    /// not listed.
+    ///
+    /// A first order's own load costs request weight 20 and does not wait near the weight limit, so
+    /// first orders on many pairs in one minute can use up the weight kept for orders: load them
+    /// here instead.
+    ///
+    /// The rules are the pair's spot rules, which Binance margin has no endpoint for. Their
     /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
     /// a simulated venue standing in for it refuses every amend through its
     /// [`AmendConfig`](crate::client::mock::AmendConfig), whatever that rule says. Their
@@ -922,6 +1077,14 @@ impl BinanceMargin {
             borrowed: None,
         };
 
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
+            return inactive(OrderState::inactive(OrderError::UnsupportedVenueOptions(
+                options.clone(),
+            )));
+        }
+
         let params = match build_new_order_params(
             instrument.name().to_string(),
             side,
@@ -1136,7 +1299,9 @@ impl BinanceMargin {
             .api_secret(config.secret_key.clone())
             .base_path(MARGIN_TRADING_REST_API_PROD_URL)
             .timeout(sdk_timeout_ms(config.rest_timeout))
-            .agent(rest_agent());
+            .retries(REST_RETRIES)
+            .backoff(REST_BACKOFF_MS)
+            .agent(rest_agent(&config.network));
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -1145,16 +1310,16 @@ impl BinanceMargin {
 
     /// [`rest_config_builder`](Self::rest_config_builder)'s configuration for the new-order and
     /// cancel requests: the SDK's retries off, so the SDK sends each once, and each bounded by
-    /// [`ORDER_REST_TIMEOUT_MS`]. A request whose answer is lost therefore fails with a transport
-    /// error, which leaves its outcome unknown for the caller to look up, rather than being sent
-    /// again after the venue may have acted on it. [`rest_call_with_retry`] still sends a request
-    /// again after a rate-limit refusal, which Binance answers without acting on it.
+    /// [`ORDER_REQUEST_TIMEOUT_MS`]. A request whose answer is lost therefore fails with a
+    /// transport error, which leaves its outcome unknown for the caller to look up, rather than
+    /// being sent again after the venue may have acted on it. [`rest_call_with_retry`] still sends
+    /// a request again after a rate-limit refusal, which Binance answers without acting on it.
     fn order_rest_config_builder(
         config: &BinanceMarginConfig,
         signing: Option<&SigningClock>,
     ) -> ConfigurationRestApiBuilder {
         Self::rest_config_builder(config, signing)
-            .timeout(ORDER_REST_TIMEOUT_MS)
+            .timeout(ORDER_REQUEST_TIMEOUT_MS)
             .retries(0)
     }
 
@@ -1339,9 +1504,8 @@ impl ExecutionClient for BinanceMargin {
         let read_timeout = server_time::read_timeout(&rest_config);
         let rest = Arc::new(MarginTradingRestApi::production(rest_config.clone()));
         // The rules come from the spot `exchangeInfo`, a public endpoint on the spot weight pool,
-        // and the commission rates from the spot account. Their tracker is this client's own: a
-        // `BinanceSpot` in the same process keeps another for the same IP pool, which is cheap,
-        // as rules load once per pair an hour and rates are read on request.
+        // and the commission rates from the spot account. Their tracker follows the caller's
+        // shared spot pool when the config gives one, and a pool of its own otherwise.
         let spot_rest = Arc::new(binance_sdk::spot::SpotRestApi::production(
             rest_config.clone(),
         ));
@@ -1351,21 +1515,27 @@ impl ExecutionClient for BinanceMargin {
         let server_time = signing.map(|signing| {
             ServerTime::new(signing, read_server_time(spot_rest.clone()), read_timeout)
         });
-        let spot_rate_limiter =
-            Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time.clone()));
+        let spot_rate_limiter = Arc::new(
+            RateLimitTracker::new(WeightPool::Spot)
+                .with_weight_pool(config.spot_weight_pool.clone())
+                .with_server_time(server_time.clone()),
+        );
         let rules = Arc::new(RulesLoader::new(
             config.pre_send_rules,
             spot_rest.clone(),
             spot_rate_limiter.clone(),
         ));
         let rest_config = Arc::new(rest_config);
+        let sapi_weight_pool = config.sapi_weight_pool.clone();
         Self {
             config: Arc::new(config),
             rest,
             rest_config,
             order_rest_config,
             rate_limiter: Arc::new(
-                RateLimitTracker::new(WeightPool::Sapi).with_server_time(server_time),
+                RateLimitTracker::new(WeightPool::Sapi)
+                    .with_weight_pool(sapi_weight_pool)
+                    .with_server_time(server_time),
             ),
             known_live: KnownLiveOrders::shared(ExchangeId::BinanceMargin),
             loans: SharedLoans::default(),
@@ -2059,6 +2229,7 @@ impl ExecutionClient for BinanceMargin {
                 rate_limiter: self.rate_limiter.clone(),
             },
             url: STREAM_URL.to_owned(),
+            network: self.config.network.clone(),
             rest: self.rest.clone(),
             rate_limiter: self.rate_limiter.clone(),
             known: self.known_live.clone(),
@@ -3702,10 +3873,11 @@ const ORDER_PATH: &str = "/sapi/v1/margin/order";
 /// `margin_account_new_order` builds it.
 ///
 /// [`BinanceMargin::open_margin_order`] sends the order through the SDK's `send_request` instead of
-/// that call, so that the answer decodes into [`NewOrderAnswer`]. The SDK's response type reads
-/// `marginBuyBorrowAmount` as an integer, while Binance sends a decimal string, so every order
-/// that borrows failed its decode. The destructuring names every field, so a field the SDK adds
-/// fails to compile here rather than go unsent.
+/// that call, so that the answer decodes into [`NewOrderAnswer`], which holds only the fields the
+/// client reads: a field the SDK types wrongly cannot fail the decode of an order Binance has
+/// accepted. `marginBuyBorrowAmount` was one until binance-sdk 83.0.0, an integer in its response
+/// type where Binance sends a decimal string. The destructuring names every field, so a field the
+/// SDK adds fails to compile here rather than go unsent.
 fn new_order_query(params: MarginAccountNewOrderParams) -> BTreeMap<String, serde_json::Value> {
     use serde_json::json;
 
@@ -3870,6 +4042,35 @@ fn convert_order_kind_tif_margin(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The configuration's network options reach its REST clients.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_rest_clients_connect_from_the_configs_local_address() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let config = BinanceMarginConfig::new(
+            "key".into(),
+            "secret".into(),
+            false,
+            false,
+            Vec::new(),
+            MarginEffect::default(),
+            true,
+        )
+        .with_network(NetworkOptions::default().with_local_address(local))
+        .unwrap();
+
+        for builder in [
+            BinanceMargin::rest_config_builder(&config, None),
+            BinanceMargin::order_rest_config_builder(&config, None),
+        ] {
+            assert_eq!(
+                super::super::network::tests::rest_peer_ip(builder).await,
+                local
+            );
+        }
+    }
     use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::convert_open_order;
     use crate::order::state::ActiveOrderState;
@@ -3994,6 +4195,37 @@ mod tests {
         assert!(config.is_isolated);
         assert_eq!(config.isolated_symbols, symbols);
         assert_eq!(config.margin_effect, MarginEffect::NoSideEffect);
+    }
+
+    /// A client given shared weight pools follows them: the spot pool for its rules and
+    /// commission reads, the `/sapi` pool for the margin endpoints. Without them, it keeps pools of
+    /// its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_follows_the_weight_pools_it_is_given() {
+        let config = BinanceMarginConfig::cross_margin("k".to_string(), "s".to_string())
+            .with_server_time_sync(false);
+        let spot = crate::client::binance::spot_weight_pool();
+        let sapi = crate::client::binance::sapi_weight_pool();
+        let client = BinanceMargin::new(
+            config
+                .clone()
+                .with_spot_weight_pool(Arc::clone(&spot))
+                .with_sapi_weight_pool(Arc::clone(&sapi)),
+        );
+        spot.hold_for(Duration::from_secs(3));
+        sapi.hold_for(Duration::from_secs(5));
+        assert_eq!(
+            client.spot_rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            client.rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(5))
+        );
+
+        let own = BinanceMargin::new(config);
+        assert_eq!(own.spot_rate_limiter.cooldown_remaining(), None);
+        assert_eq!(own.rate_limiter.cooldown_remaining(), None);
     }
 
     #[test]
@@ -6158,7 +6390,7 @@ mod tests {
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
-            .agent(rest_agent())
+            .agent(rest_agent(&NetworkOptions::default()))
             .build()
             .unwrap()
     }
@@ -7362,6 +7594,38 @@ mod tests {
         );
     }
 
+    /// The first order on a symbol loads its rules through the spot pool's pause near the limit,
+    /// which exists to keep weight for orders.
+    #[tokio::test]
+    async fn a_first_orders_rules_load_does_not_wait_for_the_weight_pause() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(btcusdt_exchange_info())
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_order_accepted(&server, 0).await;
+        let client = margin_client_at(&server, false);
+        client.spot_rate_limiter.throttle(Duration::from_secs(60));
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+        let mut request = margin_open_request(&btcusdt, "x");
+        request.state.price = Some(dec!(100.001));
+
+        // Under the 5 s after which the order would go unchecked.
+        let refused = tokio::time::timeout(Duration::from_secs(4), client.open_order(request))
+            .await
+            .expect("the load waited for the pause");
+        assert!(
+            matches!(
+                refused.state,
+                OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                    OrderError::InvalidPrecision(_)
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+
     /// An order for a symbol whose rules cannot be loaded is sent, for the venue to decide.
     #[tokio::test]
     async fn an_order_whose_rules_cannot_be_loaded_is_sent_unchecked() {
@@ -7464,6 +7728,30 @@ mod tests {
             .await;
         let client = margin_client_at(&server, false);
         assert_eq!(client.load_rules(&[]).await, Ok(HashMap::new()));
+    }
+
+    /// Another venue's options are refused before any request.
+    #[tokio::test]
+    async fn another_venues_options_are_refused_unsent() {
+        use crate::order::venue_options::ibkr_adaptive;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = margin_client_at(&server, false);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+        let mut request = margin_open_request(&btcusdt, "venue-options");
+        request.state = request.state.with_venue_options(ibkr_adaptive());
+
+        let refused = client.open_order(request).await;
+
+        assert_eq!(
+            refused.state,
+            OrderState::inactive(OrderError::UnsupportedVenueOptions(ibkr_adaptive()))
+        );
     }
 
     /// A time in force Binance does not take for the order is refused with
@@ -8250,8 +8538,8 @@ mod tests {
 
     /// Both REST configs sign with the config's credentials, on the signing clock when there is
     /// one, against production. The order config sends each request once, bounded by
-    /// `ORDER_REST_TIMEOUT_MS`; the other keeps the SDK's retries for the reads, which are safe to
-    /// send again.
+    /// `ORDER_REQUEST_TIMEOUT_MS`; the other keeps the SDK's retries for the reads, which are safe
+    /// to send again.
     #[test]
     fn the_margin_rest_configs_sign_alike_and_the_order_config_sends_once() {
         let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
@@ -8283,7 +8571,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(order.retries, 0);
-        assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
+        assert_eq!(order.timeout, ORDER_REQUEST_TIMEOUT_MS);
         let rest = BinanceMargin::rest_config_builder(&config, None)
             .build()
             .unwrap();
@@ -8306,16 +8594,66 @@ mod tests {
         };
         let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
         assert_eq!(config.rest_timeout, DEFAULT_REST_TIMEOUT);
-        assert_eq!(timeouts(&config), (5_000, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (5_000, ORDER_REQUEST_TIMEOUT_MS));
 
         let config = config.with_rest_timeout(Duration::from_millis(12_500));
-        assert_eq!(timeouts(&config), (12_500, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (12_500, ORDER_REQUEST_TIMEOUT_MS));
 
         let config: BinanceMarginConfig = serde_json::from_str(
             r#"{"api_key":"k","secret_key":"s","testnet":false,"rest_timeout_ms":8000}"#,
         )
         .unwrap();
         assert_eq!(config.rest_timeout, Duration::from_secs(8));
+    }
+
+    /// The order-request budget's parts at the defaults: the 5 s rules load, a 10 s cooldown, a 24 s server-time read,
+    /// no connect (orders go over REST), the 5 s answer, the read again after a `-1021`, and three
+    /// rate-limit retries at 10 s + 5 s each: 113 s. Without server-time sync, nothing waits on a
+    /// read; the cooldown is the `/sapi` pool's, not the spot pool's.
+    #[test]
+    fn the_order_request_budget_counts_every_wait_on_the_sapi_pool() {
+        let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
+        let budget = config.order_request_budget();
+        let secs = Duration::from_secs;
+        assert_eq!(
+            budget,
+            OrderRequestBudget {
+                rules_load: secs(5),
+                cooldown: secs(10),
+                server_time_read: secs(24),
+                connect: Duration::ZERO,
+                request: secs(5),
+                after_failure: secs(24),
+                rate_limit_retries: secs(45),
+            }
+        );
+        assert_eq!(budget.total(), secs(113));
+        let rest =
+            BinanceMargin::build_rest_config(BinanceMargin::rest_config_builder(&config, None));
+        assert_eq!(budget.server_time_read, server_time::read_timeout(&rest));
+        let slower = BinanceMarginConfig::cross_margin("key".into(), "secret".into())
+            .with_rest_timeout(Duration::from_millis(2_500));
+        let rest =
+            BinanceMargin::build_rest_config(BinanceMargin::rest_config_builder(&slower, None));
+        assert_eq!(
+            slower.order_request_budget().server_time_read,
+            server_time::read_timeout(&rest)
+        );
+
+        let pool = |max: u64| {
+            Arc::new(
+                RequestWeightPool::new("test", 6_000, Duration::from_secs(60))
+                    .with_max_cooldown_sleep(Duration::from_secs(max)),
+            )
+        };
+        let budget = config
+            .with_server_time_sync(false)
+            .with_spot_weight_pool(pool(1))
+            .with_sapi_weight_pool(pool(2))
+            .order_request_budget();
+        assert_eq!(budget.server_time_read, Duration::ZERO);
+        assert_eq!(budget.after_failure, Duration::ZERO);
+        assert_eq!(budget.cooldown, secs(2));
     }
 
     /// A margin order or cancel whose answer is cut short, after the venue has acted on it, is

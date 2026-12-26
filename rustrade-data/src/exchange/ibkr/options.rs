@@ -27,7 +27,7 @@
 //! [`IbkrHistoricalData::calculate_theoretical_greeks`]: super::historical::IbkrHistoricalData::calculate_theoretical_greeks
 //! [`IbkrHistoricalData::calculate_implied_volatility`]: super::historical::IbkrHistoricalData::calculate_implied_volatility
 
-use ibapi::contracts::{OptionChain, OptionComputation};
+use ibapi::contracts::{Expiry, OptionChain, OptionComputation};
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use rustrade_instrument::{exchange::ExchangeId, instrument::market_data::OptionChainDescriptor};
@@ -86,11 +86,7 @@ impl OptionChainEntry {
             trading_class: chain.trading_class.clone(),
             multiplier: chain.multiplier.clone(),
             exchange: chain.exchange.clone(),
-            expirations: chain
-                .expirations
-                .iter()
-                .filter_map(|s| Date::strptime("%Y%m%d", s).ok())
-                .collect(),
+            expirations: chain.expirations.iter().filter_map(expiry_date).collect(),
             strikes: chain
                 .strikes
                 .iter()
@@ -124,17 +120,33 @@ impl OptionChainEntry {
     }
 }
 
+/// The calendar date of an expiration IB lists as a `YYYYMMDD` date; `None` for a contract month
+/// or any other text.
+fn expiry_date(expiry: &Expiry) -> Option<Date> {
+    let date = expiry.date()?;
+    Date::new(
+        i16::try_from(date.year()).ok()?,
+        i8::try_from(date.month()).ok()?,
+        i8::try_from(date.day()).ok()?,
+    )
+    .ok()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    fn expiry(text: &str) -> Expiry {
+        text.parse().unwrap()
+    }
 
     #[test]
     fn option_greeks_from_ib_computation() {
         use ibapi::contracts::{OptionComputation, tick_types::TickType};
 
         let computation = OptionComputation {
-            field: TickType::ModelOption,
+            tick_type: TickType::ModelOption,
             tick_attribute: Some(1),
             delta: Some(0.55),
             gamma: Some(0.02),
@@ -171,7 +183,7 @@ mod tests {
             trading_class: "AAPL".to_string(),
             multiplier: "100".to_string(),
             exchange: "SMART".to_string(),
-            expirations: vec!["20240119".to_string(), "20240216".to_string()],
+            expirations: vec![expiry("20240119"), expiry("20240216")],
             strikes: vec![140.0, 145.0, 150.0, 155.0, 160.0],
         };
 
@@ -195,9 +207,10 @@ mod tests {
             multiplier: "100".to_string(),
             exchange: "SMART".to_string(),
             expirations: vec![
-                "20240119".to_string(),
-                "invalid".to_string(),
-                "20240216".to_string(),
+                expiry("20240119"),
+                Expiry::Unknown("invalid".to_string()),
+                expiry("202403"),
+                expiry("20240216"),
             ],
             strikes: vec![150.0],
         };

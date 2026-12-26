@@ -483,6 +483,7 @@ impl SimulatedVenue {
         }
 
         Ok(SplitPlan {
+            ratio,
             cancel,
             adjust,
             holding,
@@ -612,6 +613,7 @@ impl SimulatedVenue {
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let SplitPlan {
+            ratio,
             cancel,
             adjust,
             holding,
@@ -624,6 +626,11 @@ impl SimulatedVenue {
         } = plan;
 
         self.cancel_each(cancel, time_exchange, &EndReason::CorporateAction, events);
+        // Shares located before the split are not the shares lent after it.
+        if let Some(traded) = self.instruments.get(instrument) {
+            self.located.remove(&traded.underlying.base);
+            self.stock_calls.split(&traded.underlying.base, ratio);
+        }
 
         if let Some(SplitHolding {
             after_cancels,
@@ -694,7 +701,7 @@ impl SimulatedVenue {
 
         // Cancelling an order can repay the loan it took, and the split restates a loan of the
         // equity.
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(events);
     }
 
@@ -776,6 +783,7 @@ impl SimulatedVenue {
                     Ok(terms) => self.reenter(
                         &adjusted,
                         Some(reservation),
+                        &[],
                         price,
                         Release::Market(&MarketSnapshot::default()),
                         &terms,
@@ -833,6 +841,7 @@ impl SimulatedVenue {
 /// [`SimulatedVenue::commit_split`].
 #[derive(Debug)]
 struct SplitPlan {
+    ratio: Decimal,
     /// The orders cancelled, in that order: by client order id.
     cancel: Vec<ClientOrderId>,
     /// The buy limit orders adjusted, best first.
@@ -993,6 +1002,7 @@ fn restate_market(market: &VenueInstrumentMarket, ratio: Decimal) -> Option<Venu
             low: bar.low.checked_div(ratio)?,
             close: bar.close.checked_div(ratio)?,
             volume: size(bar.volume)?,
+            spread: price(bar.spread)?,
             ..bar
         }),
         None => None,

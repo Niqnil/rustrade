@@ -10,9 +10,10 @@
 use std::time::Duration;
 
 use ibapi::{
-    Notice, ORDER_CANCELLED_CODE,
+    client::blocking::Subscription,
+    notices::{Notice, ORDER_CANCELLED_CODE},
     orders::OrderUpdate,
-    subscriptions::{SubscriptionItem, sync::Subscription},
+    subscriptions::SubscriptionItem,
 };
 
 use crate::order::state::EndReason;
@@ -172,7 +173,7 @@ mod tests {
             code,
             message: message.to_string(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
     }
 
