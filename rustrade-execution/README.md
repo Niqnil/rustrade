@@ -67,6 +67,12 @@ spot), and `ibkr`. The mock client is always available. It implements `OrderStat
 short, and settles them at expiry. Configured with an instrument's order rules, it refuses an order
 that breaks them, as a live venue would.
 
+`MockExecutionConfig::spot_margin` makes the simulated account a margin account: a cross margin one
+with a crypto venue's rules (`SpotMarginConfig`), or a US stock one (`UsEquityMarginConfig`). Either
+can be set to call and liquidate an account that falls short. `SimulatedVenue::with_margin_interest`
+charges interest on its loans, and `with_stock_borrow` the borrow and locate fees on its
+hard-to-borrow shorts.
+
 `ExecutionClient::amend_support` says what a client can change on a working order. Alpaca,
 Hyperliquid and IBKR amend its price, quantity and trigger price; Binance Spot only lowers its
 quantity; `BinanceMargin` refuses every amend; and the mock client amends what its
