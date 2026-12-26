@@ -3484,6 +3484,36 @@ fn a_held_call_sale_that_would_leave_one_resting_uncovered_is_cancelled_at_its_r
     assert_eq!(venue.account.orders_open().count(), 1);
 }
 
+/// A held call sale that was to close a long holds the part of its fee its premium does not pay. If
+/// another sale closes that long first, it opens a short instead: it gives that cash back and is
+/// paid its premium in one balance, not a second one from before the premium.
+#[test]
+fn a_held_call_sale_that_comes_to_open_a_short_reports_its_cash_once() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        config.fee_model = FeeModelConfig::PerContract(PerContractFeeModel {
+            commission_per_contract: d("0.65"),
+        });
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let _ = venue.apply_market(&option_name(), bar_at("0.005"), time(2));
+    let bought = place(&mut venue, Side::Buy, "0.005", "long");
+    assert_eq!(trades(&bought.events).len(), 1);
+    hold_market_sale(&mut venue, "1");
+    assert_eq!(totals(&venue, usd()), (d("998.85"), d("998.70")));
+    let passes = place(&mut venue, Side::Sell, "0.005", "passes");
+    assert_eq!(trades(&passes.events).len(), 1);
+    assert_eq!(option_position(&venue), None);
+
+    let events = venue.apply_market(&option_name(), bar_at("7"), time(3));
+
+    assert_eq!(trades(&events).len(), 1);
+    assert_eq!(option_position(&venue), Some(d("-1")));
+    assert_eq!(totals(&venue, usd()), (d("1698.05"), d("1698.05")));
+    assert_eq!(snapshots_of(&events, &usd()), 1, "the cash, once");
+}
+
 /// The shares a held call sale holds count towards what it leaves the resting one to need, along
 /// with the shares of the short it opens itself: 100 each, of the 200 it holds.
 #[test]
