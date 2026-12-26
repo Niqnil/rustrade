@@ -3377,6 +3377,32 @@ fn a_held_call_sale_that_comes_to_close_a_long_reports_the_shares_it_gives_back(
     assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
 }
 
+/// So does a resting one, where the same bar first fills a resting buy.
+#[test]
+fn a_resting_call_sale_filled_after_a_buy_in_one_bar_reports_the_shares_it_gives_back() {
+    let mut venue = driven_venue(
+        OptionKind::Call,
+        OptionSettlement::Physical,
+        funds("1000", "100"),
+    );
+    feed(&mut venue, "100", "2", time(2));
+    rest(&mut venue, Side::Buy, "1", "opens");
+    rest(&mut venue, Side::Sell, "3", "closes");
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+
+    let bar = MarketBar::new(d("2"), d("4"), d("0.5"), d("2"));
+    let events = venue.apply_market(
+        &option_name(),
+        MarketObservation::new(traded("2")).with_bar(Some(bar)),
+        time(3),
+    );
+
+    assert_eq!(trades(&events).len(), 2);
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+    assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
+}
+
 /// A venue holding market orders for the next bar, long `contracts` of the option bought at 1.
 fn long_awaiting_bars(
     kind: OptionKind,

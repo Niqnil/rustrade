@@ -12088,8 +12088,8 @@ struct Commitment {
     /// fee asset restates one.
     fee: Option<Box<AssetBalance<AssetNameExchange>>>,
     /// The balance something held was released into, restated when that is an asset the fill
-    /// neither paid with nor received. Base, for a call: the collateral of a short that a buy
-    /// buys back, or what a sale held to open a short that now only closes a long.
+    /// neither paid with nor received. Usually base, for a call: the collateral of a short that a
+    /// buy buys back, or what a sale held to open a short that now only closes a long.
     ///
     /// Boxed for the reason [`interest`](Self::interest) is: only such a fill restates one.
     released: Option<Box<AssetBalance<AssetNameExchange>>>,
