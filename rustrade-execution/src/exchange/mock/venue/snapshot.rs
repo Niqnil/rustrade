@@ -62,7 +62,10 @@ use thiserror::Error;
 /// - The venue's clock: the latest instant it reached and the instant up to which it has charged
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
-///   the prices over the borrow price window, and how far the slippage stream has drawn.
+///   the prices over the borrow price window, and how far the slippage stream has drawn. A
+///   restore whose cross margin configuration has no
+///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) ends the liquidation and
+///   drops the call.
 /// - A US stock margin account's calls, when each falls due, and its positions at the last daily
 ///   cutoff. A restore whose configuration has no
 ///   [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) drops them, and ends a
@@ -699,13 +702,13 @@ impl SimulatedVenue {
         venue.time_exchange_latest =
             accrued_through.map_or(time_exchange, |reached| reached.max(time_exchange));
         venue.accrued_through = accrued_through;
-        // Nothing would ever end a liquidation the configuration no longer has.
-        let unenforced = config
-            .spot_margin
-            .as_ref()
-            .and_then(SpotMarginRegime::us_equity)
-            .is_some_and(|margin| margin.enforcement().is_none());
-        if !unenforced {
+        // Nothing would ever end a liquidation, or restore a call, the configuration no longer has.
+        let enforced = match &config.spot_margin {
+            Some(SpotMarginRegime::Cross(margin)) => margin.liquidation().is_some(),
+            Some(SpotMarginRegime::UsEquity(margin)) => margin.enforcement().is_some(),
+            None => false,
+        };
+        if enforced {
             venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
             venue.stock_calls = stock_calls;
         }
