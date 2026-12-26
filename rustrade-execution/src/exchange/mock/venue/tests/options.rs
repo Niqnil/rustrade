@@ -3350,6 +3350,110 @@ fn a_hold_shrinks_with_free_below_zero() {
     assert_eq!(totals(&venue, usd()), (d("5000"), d("-5000")));
 }
 
+/// A venue holding market orders for the next bar, long `contracts` of the option bought at 1.
+fn long_awaiting_bars(
+    kind: OptionKind,
+    (usd_balance, spy_balance): (&str, &str),
+    contracts: &str,
+) -> SimulatedVenue {
+    let mut venue = driven_venue(kind, OptionSettlement::Physical, |config| {
+        funds(usd_balance, spy_balance)(config);
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let _ = venue.apply_market(&option_name(), bar_at("1"), time(2));
+    let bought = venue.open_order(limit(option_name(), Side::Buy, "1", contracts, "long"));
+    assert_eq!(trades(&bought.events).len(), 1);
+    venue
+}
+
+/// Places a market sale of the option, which waits for the next bar.
+fn hold_market_sale(venue: &mut SimulatedVenue, quantity: &str) {
+    let mut request = limit(option_name(), Side::Sell, "1", quantity, "held");
+    request.state.kind = OrderKind::Market;
+    request.state.price = None;
+    request.state.time_in_force = TimeInForce::ImmediateOrCancel;
+    let held = venue.open_order(request);
+    assert!(
+        held.response.state.is_accepted(),
+        "{:?}",
+        held.response.state
+    );
+    assert!(venue.account.orders().holds(&option_name()));
+}
+
+/// A bar that opens and closes at `price`.
+fn bar_at(price: &str) -> MarketObservation {
+    let bar = MarketBar::new(d(price), d(price), d(price), d(price));
+    MarketObservation::new(traded(price)).with_bar(Some(bar))
+}
+
+/// An immediate sale held for a bar in which nothing trades is ended, which leaves the sale behind
+/// it to close the long.
+#[test]
+fn a_sale_behind_a_held_one_a_bar_ends_gives_back_the_strike() {
+    let mut venue = long_awaiting_bars(OptionKind::Put, ("10100", "0"), "1");
+    hold_market_sale(&mut venue, "1");
+    rest(&mut venue, Side::Sell, "8", "rests");
+    assert_eq!(totals(&venue, usd()), (d("10000"), Decimal::ZERO));
+
+    let events = venue.apply_market(&option_name(), bar_at("7").with_fresh(false), time(3));
+
+    assert!(trades(&events).is_empty());
+    assert_eq!(venue.account.orders_open().count(), 1);
+    assert_eq!(totals(&venue, usd()), (d("10000"), d("10000")));
+}
+
+/// A held call sale is not costed again while it waits. One that only closed a long holds no shares,
+/// so if they are gone once it would take the long from a sale resting before it, it is the held
+/// one that is cancelled.
+#[test]
+fn a_held_call_sale_that_would_leave_one_resting_uncovered_is_cancelled_at_its_release() {
+    let mut venue = long_awaiting_bars(OptionKind::Call, ("1000", "100"), "2");
+    rest(&mut venue, Side::Sell, "8", "rests");
+    hold_market_sale(&mut venue, "1");
+    let passes = place(&mut venue, Side::Sell, "1", "passes");
+    assert_eq!(trades(&passes.events).len(), 1);
+    assert_eq!(option_position(&venue), Some(d("1")));
+    let shares = venue.open_order(limit(spy_name(), Side::Sell, "100", "100", "shares"));
+    assert_eq!(trades(&shares.events).len(), 1);
+
+    let events = venue.apply_market(&option_name(), bar_at("7"), time(3));
+
+    assert_eq!(
+        cancelled(&events),
+        [("held", Some(&EndReason::InsufficientFunds))]
+    );
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(venue.account.orders_open().count(), 1);
+}
+
+/// The shares a held call sale holds count towards what it leaves the resting one to need, along
+/// with the shares of the short it opens itself: 100 each, of the 200 it holds.
+#[test]
+fn a_held_call_sale_trades_if_the_shares_it_holds_cover_it_and_the_one_it_passes() {
+    for (charged, trades) in [("0", true), ("-0.01", false)] {
+        let mut venue = long_awaiting_bars(OptionKind::Call, ("1000", "200"), "1");
+        rest(&mut venue, Side::Sell, "8", "rests");
+        hold_market_sale(&mut venue, "2");
+        assert_eq!(totals(&venue, spy()), (d("200"), Decimal::ZERO));
+        let _ = venue.account.charge(&spy(), d(charged), time(2));
+
+        let events = venue.apply_market(&option_name(), bar_at("7"), time(3));
+
+        assert_eq!(cancelled(&events).is_empty(), trades, "{charged}");
+        assert_eq!(venue.account.orders_open().count(), 1, "{charged}");
+        assert_eq!(
+            option_position(&venue),
+            Some(if trades { d("-1") } else { d("1") }),
+            "{charged}"
+        );
+    }
+}
+
 /// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the
 /// option's orders as it expires, before it releases what is held. So nothing fills ahead of it.
 #[test]

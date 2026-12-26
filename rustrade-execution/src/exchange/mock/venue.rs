@@ -1039,7 +1039,8 @@ pub enum VenueRegime {
 /// settles and holds nothing; one that rests holds and settles nothing; one the book fills in part
 /// does both at once, settling what traded and holding against the remainder it leaves resting. An
 /// order that rests emits one more restatement later, when the market reaches it and the hold is
-/// settled — never an intermediate balance the account did not hold. Under
+/// settled — never an intermediate balance the account did not hold. An option order emits one more
+/// whenever its hold is restated while it rests (see `# How an option is accounted`). Under
 /// [`RestingLiquidity::Capped`] it may fill in parts, and each part is one more commitment of that
 /// shape: the part that traded is settled and the remainder held anew, at the order's own limit and
 /// priced as the fills after it will be, so a part is never a share of the old hold. A configured
@@ -2093,7 +2094,8 @@ impl SimulatedVenue {
     /// # Returns the expiries it caused, which a driver must deliver
     /// Per retired order the events are `[balance, order]` -- the released reservation, then the
     /// terminal [`Expired`] snapshot -- or `[order]` alone for an order this venue never took a
-    /// reservation for, exactly as [`cancel_order`](Self::cancel_order) reports one.
+    /// reservation for, exactly as [`cancel_order`](Self::cancel_order) reports one. The option
+    /// orders left resting then report each hold that moved, also as a cancel there does.
     ///
     /// `#[must_use]` because a driver that advances the clock and drops the result has silently
     /// eaten the expiries, leaving its client holding orders the venue no longer has and a balance
@@ -4244,8 +4246,9 @@ impl SimulatedVenue {
     ///
     /// For a driver at the end of its data, so that no order it accepted is left unanswered. Per
     /// order the events are `[balance, order]`, the released hold then the terminal [`Expired`]
-    /// snapshot, as [`advance_time`](Self::advance_time) reports a deadline it reached. Pass the
-    /// last instant of the run: this moves no clock and charges no holding cost.
+    /// snapshot, as [`advance_time`](Self::advance_time) reports a deadline it reached. After them
+    /// comes a balance for each option order left resting whose hold that moved. Pass the last
+    /// instant of the run: this moves no clock and charges no holding cost.
     ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after the
@@ -4610,7 +4613,10 @@ impl SimulatedVenue {
             self.push_committed(&mut events, committed, Some(trade));
             events.push(self.build_account_event(Snapshot(booked_report(filled))));
         }
-        self.restate_option_holds(instrument, time_exchange, &mut events);
+        // A print that only spends a queue moves no position, so there is nothing to restate.
+        if !events.is_empty() {
+            self.restate_option_holds(instrument, time_exchange, &mut events);
+        }
 
         events
     }
@@ -4907,7 +4913,7 @@ impl SimulatedVenue {
     /// [`StaleMarketPolicy::Wait`]. Each is ended as the venue's [`ImmediateRemainder`] says, as
     /// [`end_immediate`](Self::end_immediate) does, so per order the events are `[balance, cash
     /// flow.., order]`, the cash flows reporting the interest its hold was charged, if it
-    /// borrowed.
+    /// borrowed. Then come the holds of the option orders that were costed behind them.
     fn end_held_immediate(
         &mut self,
         instrument: &InstrumentNameExchange,
@@ -4939,6 +4945,9 @@ impl SimulatedVenue {
                     .map(|reservation| self.release_reservation(reservation, time_exchange));
                 events.extend(self.end_immediate(order, released, time_exchange));
             }
+        }
+        if !events.is_empty() {
+            self.restate_option_holds(instrument, time_exchange, &mut events);
         }
         events
     }
@@ -7627,6 +7636,10 @@ impl SimulatedVenue {
     /// nothing against releases nothing and reports no balance; see this type's note on
     /// `initial_state`.
     ///
+    /// Cancelling an option order also restates what the orders that arrived after it hold: a
+    /// balance for each hold that moves follows, and `[balance, order]` for one the account cannot
+    /// cover, which is cancelled too.
+    ///
     /// # A cancel that finds nothing says which nothing it found
     /// A cancel racing its own order's fill is the reason this distinguishes three cases rather
     /// than rejecting flatly. With a non-zero `to_venue` latency the fill can win, and
@@ -10141,11 +10154,13 @@ impl SimulatedVenue {
     /// close what the taker closes opens a position instead, and must hold for it. The orders
     /// resting were accepted first, so it is the taker that is refused.
     ///
-    /// Always `Ok` but for a put, whose every balance is in quote. No fill on a call can leave a
-    /// resting order uncovered. A call sale holds one unit of base for each it would deliver,
-    /// whatever its price, so what a taker takes from a resting sale is what the taker had to find
-    /// free ([`check_option_order`](Self::check_option_order)) or already holds. A buy of a call
-    /// holds its whole premium, since the base it releases pays for none of it.
+    /// Always `Ok` for any other instrument. On arrival, a call sale has already found the shares it
+    /// needs free (see [`check_option_order`](Self::check_option_order)). One that was held is not
+    /// costed again while it waits, so it may need them only at its release.
+    ///
+    /// Two things make this refuse a taker that the account might just have covered. What the fill
+    /// gives back on the other side, where a buy now closes the short the taker opened, is not
+    /// counted. A fee that has risen since an order rested is counted in what that order needs.
     ///
     /// `remainder` is what the rest of the taker costs to rest, if any does, and `hold` what it held
     /// while it waited, if it did, which it gives back.
@@ -10162,42 +10177,56 @@ impl SimulatedVenue {
         hold: Option<&Reservation>,
         time_exchange: Timestamp,
     ) -> Result<(), BalanceInsufficient> {
-        let put = matches!(
-            terms.settles,
-            Settles::Option {
-                kind: OptionKind::Put,
-                ..
-            }
-        );
+        let Settles::Option { kind, .. } = terms.settles else {
+            return Ok(());
+        };
         // Only a fill that closes something takes it from an order resting to close it.
-        if !put || !position.opposes(side) {
+        if !position.opposes(side) {
             return Ok(());
         }
+        // What an order that comes to open a position on this side holds.
+        let asset = match (side, kind) {
+            (Side::Sell, OptionKind::Call) => &terms.underlying.base,
+            (Side::Sell, OptionKind::Put) | (Side::Buy, _) => &terms.underlying.quote,
+        };
+        let counted = |of: &AssetNameExchange, amount: Decimal| match of == asset {
+            true => amount,
+            false => Decimal::ZERO,
+        };
         let position = position.after(side, quantity, position.entry);
         let growth: Decimal = self
             .stale_holds(terms, instrument, side, position, time_exchange)
             .iter()
             .filter(|hold| hold.grows())
-            .map(|hold| hold.needs.amount - hold.held.amount)
+            .map(|StaleHold { held, needs, .. }| {
+                counted(&needs.asset, needs.amount) - counted(&held.asset, held.amount)
+            })
             .sum();
         // With none displaced, the ledger alone decides whether the taker is paid for.
         if growth.is_zero() {
             return Ok(());
         }
 
-        let Credit::PaidBack(premium) = &fill.credit else {
-            unreachable!("a put's fill pays its premium back into the quote it pays with")
+        let premium = match &fill.credit {
+            Credit::PaidBack(premium) => *premium,
+            // A call sale's, which is quote where its collateral is base.
+            Credit::Delivery(_) => Decimal::ZERO,
         };
         let released = fill.collateral.released.as_ref();
-        let free = self.account.free(&fill.asset)
-            + hold.map_or(Decimal::ZERO, |hold| hold.amount)
-            + released.map_or(Decimal::ZERO, |released| released.amount)
-            + premium;
-        let required =
-            growth + fill.amount + remainder.map_or(Decimal::ZERO, Settlement::requirement);
+        let free = self.account.free(asset)
+            + hold.map_or(Decimal::ZERO, |hold| counted(&hold.asset, hold.amount))
+            + released.map_or(Decimal::ZERO, |released| {
+                counted(&released.asset, released.amount)
+            })
+            + counted(&fill.asset, premium);
+        let required = growth
+            + counted(&fill.asset, fill.amount)
+            + remainder.map_or(Decimal::ZERO, |remainder| {
+                counted(&remainder.asset, remainder.requirement())
+            });
         match free < required {
             true => Err(BalanceInsufficient {
-                asset: fill.asset.clone(),
+                asset: asset.clone(),
                 free,
                 required,
                 borrowable: None,

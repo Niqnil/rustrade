@@ -21,12 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expired kept holding a strike it no longer needed. Each fill, cancel and expiry on the option
   now restates the holds of the orders left, with a balance event for each that moves, and an
   order the account can no longer cover is cancelled at once as `EndReason::InsufficientFunds`.
-- **An option order that would leave another resting uncovered is refused by the simulated venue in
-  every case** (`rustrade-execution`, #1370). A sale already was, unless
-  `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed the long another
-  rests to close was accepted without the collateral that one then needs. So was a buy that bought
-  back the short put another rests to buy back, without the premium that one then pays. An order
-  held for a bar or a fresh market is checked again at its release, and cancelled as
+- **An option order that trades on arrival or at its release, and would leave another resting
+  uncovered, is refused by the simulated venue** (`rustrade-execution`, #1370). A sale already was
+  on arrival, unless `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed
+  the long another rests to close was accepted without the collateral that one then needs. So was a
+  buy that bought back the short put another rests to buy back, without the premium that one then
+  pays. An order held for a bar or a fresh market is checked at its release, and cancelled as
   `EndReason::InsufficientFunds`. To close a position that an order already rests to close, cancel
   that order first.
 
