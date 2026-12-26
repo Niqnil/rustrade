@@ -258,9 +258,9 @@ pub enum VenueRestoreError {
     /// The snapshot was of a margin account of another kind than the configuration sets, whose
     /// liquidation and margin calls mean nothing under the configured rules.
     ///
-    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds a US stock margin
-    /// account's calls, or its positions at a daily cutoff, is known to be of that kind; any other
-    /// is restored unchecked.
+    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds a US stock
+    /// margin account's calls, or its positions at a daily cutoff, is known to be of that kind; any
+    /// other is restored unchecked.
     #[error(
         "venue snapshot is of a {snapshot} account, but the configuration sets a {config} account"
     )]
