@@ -8,7 +8,8 @@
 //! # Testing Status
 //!
 //! **Tested in CI against Alpaca's live streams (free tier):**
-//! - Crypto streaming: trades and quotes, on every pull request that changes code
+//! - Crypto streaming: trades and quotes, on every pull request that changes code, except those
+//!   from forks and Dependabot
 //! - IEX equity streaming: trades and quotes, weekly, during market hours
 //!
 //! **NOT tested (requires Algo Trader Plus subscription):**
