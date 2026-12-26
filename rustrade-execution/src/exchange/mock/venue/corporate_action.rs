@@ -783,7 +783,6 @@ impl SimulatedVenue {
                     Ok(terms) => self.reenter(
                         &adjusted,
                         Some(reservation),
-                        &[],
                         price,
                         Release::Market(&MarketSnapshot::default()),
                         &terms,

@@ -422,7 +422,9 @@ impl SimulatedVenue {
                     Side::Buy => -position.quantity,
                     Side::Sell => position.quantity,
                 };
-                held - self.resting_quantity(order.instrument, order.side, left_out)
+                held - self.resting_quantity(order.instrument, order.side, |resting| {
+                    left_out(&resting.key.cid)
+                })
             }
         };
         if order.quantity <= left_to_close {

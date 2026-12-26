@@ -14,14 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A simulated margin account's snapshot is refused by a restore into the other kind of margin
-  account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
-  cross margin account, had its stock sold whatever its margin level, with no notice, and the
-  margin calls of either kind outlived a restore into the other. `SimulatedVenue::from_snapshot`
-  now fails with the new `VenueRestoreError::MarginKindMismatch`. The snapshot records its kind to
-  tell. One written by an earlier release does not: it still loads, and is refused only if it
-  holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
-  restored as a cross margin account.
+- **What a resting option order holds on the simulated venue follows the position**
+  (`rustrade-execution`, #1370). It was set when the order rested, so a sale resting to close a long
+  held nothing after another sale had closed it, and the free balance was overstated until the
+  order was cancelled at its price for want of funds. A sale behind one that was cancelled or
+  expired kept holding a strike it no longer needed. Each fill, cancel and expiry on the option
+  now restates the holds of the orders left, with a balance event for each that moves, and an
+  order the account can no longer cover is cancelled at once as `EndReason::InsufficientFunds`.
+- **A sale that would leave another resting uncovered is refused by the simulated venue in every
+  case** (`rustrade-execution`, #1370). It already was, unless
+  `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed the long another
+  rests to close was accepted without the collateral that one then needs. A sale held for a bar or
+  a fresh market is checked again at its release, and cancelled as `EndReason::InsufficientFunds`.
+  To close a position that an order already rests to close, cancel that order first.
 
 ## [0.26.0] - 2026-12-26
 

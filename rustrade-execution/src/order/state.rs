@@ -587,8 +587,8 @@ pub enum EndReason {
     /// The account could no longer pay for, or margin, the order's fill.
     ///
     /// Reported by Hyperliquid (`marginCanceled`), and by a simulated venue for a resting or held
-    /// order whose fill the account could no longer afford when it came to fill it, both as a
-    /// cancel.
+    /// order whose fill the account could no longer afford when it came to fill it, or a resting
+    /// option order it could no longer cover once the position moved, all as a cancel.
     InsufficientFunds,
     /// The account was liquidated, which cancelled its open orders.
     ///
