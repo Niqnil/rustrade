@@ -2,7 +2,8 @@
 //! each order holds, what the balances add up to, and what the client is told.
 //!
 //! What an order must hold is worked out here from the rules in `SimulatedVenue`'s
-//! `# How an option is accounted`, not by the venue's own costing.
+//! `# How an option is accounted`, not by the venue's own costing. That a refusal was needed is not
+//! checked, only that it changed nothing.
 
 use super::options::{
     bar_at, config, driven_instruments, funds, limit, option_name, option_position, spy, spy_name,
@@ -26,6 +27,7 @@ const STRIKE: Decimal = Decimal::ONE_HUNDRED;
 #[derive(Debug, Clone)]
 struct Setup {
     kind: OptionKind,
+    settlement: OptionSettlement,
     collateral: ShortPutCollateral,
     cash: u32,
     shares: u32,
@@ -38,6 +40,8 @@ struct Setup {
     /// A resting order fills at most what a print traded.
     capped: bool,
     long_expiry: LongOptionExpiry,
+    /// What the underlying trades at just before the expiry.
+    settles_at: &'static str,
 }
 
 /// One thing that happens to a venue.
@@ -88,7 +92,13 @@ enum Until {
 
 fn any_setup() -> impl Strategy<Value = Setup> {
     (
-        select(vec![OptionKind::Put, OptionKind::Call]),
+        (
+            select(vec![OptionKind::Put, OptionKind::Call]),
+            prop_oneof![
+                3 => Just(OptionSettlement::Physical),
+                1 => Just(OptionSettlement::Cash),
+            ],
+        ),
         select(vec![
             ShortPutCollateral::Strike,
             ShortPutCollateral::StrikeLessPremium,
@@ -101,10 +111,25 @@ fn any_setup() -> impl Strategy<Value = Setup> {
         select(vec!["0", "0.65"]),
         any::<bool>(),
         any::<bool>(),
-        select(vec![LongOptionExpiry::Exercise, LongOptionExpiry::Lapse]),
+        (
+            select(vec![LongOptionExpiry::Exercise, LongOptionExpiry::Lapse]),
+            select(vec!["80", "100", "120"]),
+        ),
     )
         .prop_map(
-            |(kind, collateral, cash, shares, long, fee, next_bar, capped, long_expiry)| Setup {
+            |(
+                (kind, settlement),
+                collateral,
+                cash,
+                shares,
+                long,
+                fee,
+                next_bar,
+                capped,
+                (long_expiry, settles_at),
+            )| Setup {
+                settlement,
+                settles_at,
                 kind,
                 collateral,
                 cash,
@@ -154,6 +179,8 @@ struct Run {
     setup: Setup,
     now: i64,
     next_cid: usize,
+    /// What the option last traded at.
+    last: Decimal,
     /// The last balance reported of each asset, or its opening one.
     balances: BTreeMap<AssetNameExchange, Balance>,
     /// Each asset's total as its opening balance, trades and charges make it.
@@ -163,7 +190,7 @@ struct Run {
     /// The orders the client believes open.
     open: BTreeMap<usize, Side>,
     /// What each order still held was found to hold when it was first seen held.
-    held: BTreeMap<usize, Decimal>,
+    held: BTreeMap<usize, Hold>,
     charged: bool,
     /// The orders cancelled because the account could not cover them.
     uncovered: Vec<usize>,
@@ -194,12 +221,13 @@ impl Run {
                 bar_share: BarShare::new(Decimal::ONE).unwrap(),
             };
         }
-        let instruments = driven_instruments(setup.kind, OptionSettlement::Physical);
+        let instruments = driven_instruments(setup.kind, setup.settlement);
         let opening = [(usd(), setup.cash), (spy(), setup.shares)];
         let mut run = Self {
             venue: SimulatedVenue::new_market_driven(&config, instruments),
             now: 1,
             next_cid: 0,
+            last: d("3"),
             balances: opening
                 .iter()
                 .map(|(asset, amount)| {
@@ -219,8 +247,9 @@ impl Run {
             setup,
         };
         run.pass(0);
-        run.observe(spy_name(), MarketObservation::new(traded("100")));
-        run.observe(option_name(), MarketObservation::new(traded("3")));
+        // Bars, without which a venue that fills at the next bar refuses a market order.
+        run.observe(spy_name(), bar_at("100"));
+        run.observe(option_name(), bar_at("3"));
         if run.setup.long > 0 {
             let long = limit(
                 option_name(),
@@ -342,7 +371,10 @@ impl Run {
     fn step(&mut self, step: &Step) -> Result<(), TestCaseError> {
         let rested: Vec<usize> = self
             .orders()
-            .filter(|(_, order, _)| !self.venue.account.orders().is_held(&order.key.cid))
+            .filter(|(_, order, _)| {
+                !self.venue.account.orders().is_held(&order.key.cid)
+                    && !self.may_lack_its_fee(order)
+            })
             .map(|(cid, ..)| cid)
             .collect();
         match step.clone() {
@@ -393,6 +425,7 @@ impl Run {
                 self.pass(1);
                 let trade = MarketTrade::new(d(price)).with_size(Some(size.into()));
                 let print = MarketObservation::new(traded(price)).with_trade(Some(trade));
+                self.last = d(price);
                 self.observe(option_name(), print);
             }
             Step::Bar {
@@ -405,6 +438,7 @@ impl Run {
                 let bar = MarketBar::new(at, at.max(to), at.min(to), at)
                     .with_volume(Some(Decimal::from(if fresh { 3 } else { 0 })));
                 let bar = MarketObservation::new(traded(open)).with_bar(Some(bar));
+                self.last = at;
                 self.observe(option_name(), bar.with_fresh(fresh));
             }
             Step::Charge(cash) => {
@@ -416,7 +450,8 @@ impl Run {
             }
             Step::Wait(seconds) => self.pass(seconds),
         }
-        // An order that rests keeps its cover: only a charge can take it.
+        // An order that rests keeps its cover: only a charge can take it, but for a call sale
+        // whose fee it does not hold.
         if !self.charged {
             let lost = self.uncovered.iter().find(|cid| rested.contains(cid));
             prop_assert_eq!(lost, None, "a resting order cancelled for want of cover");
@@ -440,7 +475,7 @@ impl Run {
                 "{} as its trades make it",
                 asset
             );
-            if !self.charged {
+            if asset == spy() || !self.charged {
                 prop_assert!(balance.free >= Decimal::ZERO, "{asset}: {balance:?}");
             }
         }
@@ -470,29 +505,32 @@ impl Run {
             prop_assert_eq!(balance.total - balance.free, held, "{} held", asset);
         }
 
-        // Every resting order holds what it needs, and every held one what it first held.
+        // Every resting order holds what it needs, and every held one what it needed on arrival.
         let mut ahead = BTreeMap::from([(Side::Buy, Decimal::ZERO), (Side::Sell, Decimal::ZERO)]);
         let mut waiting = BTreeMap::new();
         for (cid, order, hold) in self.orders() {
             let remaining = order.quantity - order.state.filled_quantity;
             let ahead = ahead.get_mut(&order.side).unwrap();
-            if self.venue.account.orders().is_held(&order.key.cid) {
-                let amount = hold.map_or(Decimal::ZERO, |(_, amount)| amount);
-                prop_assert_eq!(
-                    *self.held.get(&cid).unwrap_or(&amount),
-                    amount,
-                    "held {}",
-                    cid
-                );
-                waiting.insert(cid, amount);
+            let is_held = self.venue.account.orders().is_held(&order.key.cid);
+            if let Some(first) = self.held.get(&cid).filter(|_| is_held) {
+                prop_assert_eq!(&hold, first, "held {}", cid);
             } else {
+                let price = match (order.price, order.side) {
+                    // It would trade at the market it arrived to, if that is no worse.
+                    (Some(limit), Side::Buy) if is_held => limit.min(self.last),
+                    (Some(limit), Side::Sell) if is_held => limit.max(self.last),
+                    (limit, _) => limit.unwrap_or(self.last),
+                };
                 let opposing = match order.side {
                     Side::Buy => -self.position,
                     Side::Sell => self.position,
                 };
                 let closes = (opposing - *ahead).clamp(Decimal::ZERO, remaining);
-                let needs = self.needs(order.side, order.price.unwrap(), remaining, closes);
-                prop_assert_eq!(hold, needs, "order {} with {} ahead", cid, ahead);
+                let needs = self.needs(order.side, price, remaining, closes);
+                prop_assert_eq!(&hold, &needs, "order {} with {} ahead", cid, ahead);
+            }
+            if is_held {
+                waiting.insert(cid, hold);
             }
             *ahead += remaining;
         }
@@ -502,14 +540,20 @@ impl Run {
 
     /// Lets the option expire, and checks that nothing is left held or open.
     fn expire(&mut self) -> Result<(), TestCaseError> {
-        self.now = 101;
+        self.now = self.now.max(99);
         self.pass(0);
-        self.observe(spy_name(), MarketObservation::new(traded("100")));
+        let settles_at = MarketObservation::new(traded(self.setup.settles_at));
+        self.observe(spy_name(), settles_at);
+        self.check()?;
+        self.now = self.now.max(101);
+        self.pass(0);
         prop_assert_eq!(option_position(&self.venue), None);
+        prop_assert_eq!(self.position, Decimal::ZERO);
         prop_assert!(self.open.is_empty(), "{:?}", self.open);
         for asset in [usd(), spy()] {
             let balance = self.balance(asset.clone());
             prop_assert_eq!(balance.free, balance.total, "{}", asset);
+            prop_assert_eq!(self.totals[&asset], balance.total, "{} as settled", asset);
             prop_assert_eq!(
                 &self.balances[&asset],
                 &balance,
@@ -518,6 +562,16 @@ impl Run {
             );
         }
         Ok(())
+    }
+
+    /// Whether `order` is a call sale whose fee exceeds its premium. Opening a short, it holds
+    /// shares alone, and is cancelled at its fill if the rest of the fee is not free.
+    fn may_lack_its_fee(&self, order: &OpenOrder) -> bool {
+        self.setup.kind == OptionKind::Call
+            && order.side == Side::Sell
+            && order
+                .price
+                .is_some_and(|price| price * CONTRACT_SIZE < d(self.setup.fee))
     }
 
     /// What secures a short of `contracts`.
