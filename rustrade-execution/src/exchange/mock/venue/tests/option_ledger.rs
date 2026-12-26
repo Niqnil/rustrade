@@ -538,18 +538,23 @@ impl Run {
         Ok(())
     }
 
-    /// Lets the option expire, and checks that nothing is left held or open.
+    /// Lets the option expire, and checks what it settles and that nothing is left held or open.
     fn expire(&mut self) -> Result<(), TestCaseError> {
         self.now = self.now.max(99);
         self.pass(0);
         let settles_at = MarketObservation::new(traded(self.setup.settles_at));
         self.observe(spy_name(), settles_at);
         self.check()?;
+        let mut settled = self.totals.clone();
+        for (asset, amount) in self.settles() {
+            *settled.get_mut(&asset).unwrap() += amount;
+        }
         self.now = self.now.max(101);
         self.pass(0);
         prop_assert_eq!(option_position(&self.venue), None);
         prop_assert_eq!(self.position, Decimal::ZERO);
         prop_assert!(self.open.is_empty(), "{:?}", self.open);
+        prop_assert_eq!(&self.totals, &settled, "what the expiry settles");
         for asset in [usd(), spy()] {
             let balance = self.balance(asset.clone());
             prop_assert_eq!(balance.free, balance.total, "{}", asset);
@@ -562,6 +567,25 @@ impl Run {
             );
         }
         Ok(())
+    }
+
+    /// What the position's expiry adds to each asset.
+    fn settles(&self) -> [(AssetNameExchange, Decimal); 2] {
+        let price = d(self.setup.settles_at);
+        let worth = match self.setup.kind {
+            OptionKind::Call => price - STRIKE,
+            OptionKind::Put => STRIKE - price,
+        };
+        let lapses = self.position > Decimal::ZERO
+            && matches!(self.setup.long_expiry, LongOptionExpiry::Lapse);
+        let units = self.position * CONTRACT_SIZE;
+        let (cash, shares) = match (self.setup.settlement, self.setup.kind) {
+            _ if worth <= Decimal::ZERO || lapses => (Decimal::ZERO, Decimal::ZERO),
+            (OptionSettlement::Cash, _) => (units * worth, Decimal::ZERO),
+            (OptionSettlement::Physical, OptionKind::Call) => (-units * STRIKE, units),
+            (OptionSettlement::Physical, OptionKind::Put) => (units * STRIKE, -units),
+        };
+        [(usd(), cash), (spy(), shares)]
     }
 
     /// Whether `order` is a call sale whose fee exceeds its premium. Opening a short, it holds

@@ -546,12 +546,12 @@ pub enum VenueRegime {
 ///   arrived before it on the same side filled first. One order may close a long and open a
 ///   short, and the short part holds collateral as above.
 /// - **What a resting order holds follows the position** and the orders before it, restated as soon
-///   as either changes. A sale resting to close a long holds nothing, and holds collateral once
-///   another sale has closed that long; a sale resting to open a short gives its collateral back
-///   once it would close a long instead. A sale whose fee exceeds its premium holds the difference
-///   in quote as well, except a call sale opening a short, which must find it free at its fill. A
-///   market order, or a limit order waiting for a fresh market, keeps what it held until it is
-///   released, when it is costed again.
+///   as either changes. A sale resting to close a long holds no collateral until another sale has
+///   closed that long; a sale resting to open a short gives its collateral back once it would close
+///   a long instead. Closing or opening, a sale whose fee exceeds its premium holds the difference
+///   in quote, except a call sale opening a short, which must find it free at its fill. A market
+///   order, or a limit order waiting for a fresh market, keeps what it held until it is released,
+///   when it is costed again.
 /// - **An order that trades at once must leave the orders resting on its side covered.** One that
 ///   closes what a resting order was to close needs balance for the position that order now opens,
 ///   and is refused with [`ApiError::BalanceInsufficient`] without it, or cancelled as
