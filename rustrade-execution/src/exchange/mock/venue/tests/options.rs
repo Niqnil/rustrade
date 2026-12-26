@@ -3350,6 +3350,33 @@ fn a_hold_shrinks_with_free_below_zero() {
     assert_eq!(totals(&venue, usd()), (d("5000"), d("-5000")));
 }
 
+/// A held call sale that was to open a short holds its shares. If a buy released before it has it
+/// close a long instead, it gives them back, and the client is told so, though the sale neither
+/// pays nor receives shares.
+#[test]
+fn a_held_call_sale_that_comes_to_close_a_long_reports_the_shares_it_gives_back() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        waits(config);
+    });
+    feed(&mut venue, "100", "1", time(2));
+    advance(&mut venue, time(13));
+    hold(&mut venue, Side::Buy, "2", "1", "opens");
+    hold(&mut venue, Side::Sell, "1", "1", "closes");
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+
+    let events = venue.apply_market(
+        &option_name(),
+        MarketObservation::new(traded("1")),
+        time(14),
+    );
+
+    assert_eq!(trades(&events).len(), 2);
+    assert_eq!(option_position(&venue), None);
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+    assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
+}
+
 /// A venue holding market orders for the next bar, long `contracts` of the option bought at 1.
 fn long_awaiting_bars(
     kind: OptionKind,

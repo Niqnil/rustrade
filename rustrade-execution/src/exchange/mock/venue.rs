@@ -5918,7 +5918,17 @@ impl SimulatedVenue {
             Ok(mut commitment) => {
                 let mut loan = commitment.committed.shortfall_borrowed();
                 let mut excess_borrowed = commitment.committed.excess_borrowed;
-                if let Some((reservation, _)) = &released {
+                if let Some((reservation, balance)) = &released {
+                    // The commit restates only what it paid with and received, and the order may
+                    // have held another asset.
+                    let Committed { paid, received, .. } = &commitment.committed;
+                    let restated = paid.asset == balance.asset
+                        || received
+                            .as_ref()
+                            .is_some_and(|received| received.asset == balance.asset);
+                    if !restated && !reservation.amount.is_zero() {
+                        commitment.released = Some(Box::new(balance.clone()));
+                    }
                     loan += reservation.borrowed;
                     excess_borrowed += reservation.excess_borrowed;
                     commitment.join_located(reservation.located, time_exchange);
@@ -5988,7 +5998,7 @@ impl SimulatedVenue {
             held_interest,
             located,
             fee,
-            collateral,
+            released,
         } = commitment;
         let (located, locate_fee) = match located.and_then(|located| located.fee) {
             Some(fee) => (Some(fee.balance), fee.flow),
@@ -6010,8 +6020,8 @@ impl SimulatedVenue {
         if let Some(received) = received {
             events.push(self.build_account_event(Snapshot(received)));
         }
-        if let Some(collateral) = collateral {
-            events.push(self.build_account_event(Snapshot(*collateral)));
+        if let Some(released) = released {
+            events.push(self.build_account_event(Snapshot(*released)));
         }
         if let Some(fee) = fee {
             events.push(self.build_account_event(Snapshot(*fee)));
@@ -6070,7 +6080,7 @@ impl SimulatedVenue {
     /// Gives `release`, collateral a short option held, back to `free`, then runs `commit` with it
     /// free, as one ledger move: if `commit` is refused, the collateral is held again and the
     /// ledger is as it was. A release into another asset than the one `commit` paid with is
-    /// restated in [`Commitment::collateral`]; one into the same asset is already in
+    /// restated in [`Commitment::released`]; one into the same asset is already in
     /// [`Committed::paid`].
     fn releasing_collateral(
         &mut self,
@@ -6087,7 +6097,7 @@ impl SimulatedVenue {
         match commit(self) {
             Ok(mut commitment) => {
                 if commitment.committed.paid.asset != release.asset {
-                    commitment.collateral = Some(Box::new(released));
+                    commitment.released = Some(Box::new(released));
                 }
                 Ok(commitment)
             }
@@ -12077,11 +12087,12 @@ struct Commitment {
     /// Boxed for the reason [`interest`](Self::interest) is: only a fill charged in a configured
     /// fee asset restates one.
     fee: Option<Box<AssetBalance<AssetNameExchange>>>,
-    /// The balance a short option's collateral was released into, restated when that is not the
-    /// asset the fill paid with: base, for a buy that buys a short call back.
+    /// The balance something held was released into, restated when that is an asset the fill
+    /// neither paid with nor received. Base, for a call: the collateral of a short that a buy
+    /// buys back, or what a sale held to open a short that now only closes a long.
     ///
-    /// Boxed for the reason [`interest`](Self::interest) is: only such a buy restates one.
-    collateral: Option<Box<AssetBalance<AssetNameExchange>>>,
+    /// Boxed for the reason [`interest`](Self::interest) is: only such a fill restates one.
+    released: Option<Box<AssetBalance<AssetNameExchange>>>,
 }
 
 impl From<Committed> for Commitment {
@@ -12092,7 +12103,7 @@ impl From<Committed> for Commitment {
             held_interest: Vec::new(),
             located: None,
             fee: None,
-            collateral: None,
+            released: None,
         }
     }
 }

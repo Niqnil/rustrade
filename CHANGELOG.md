@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pays. An order held for a bar or a fresh market is checked at its release, and cancelled as
   `EndReason::InsufficientFunds`. To close a position that an order already rests to close, cancel
   that order first.
+- **The simulated venue reports the shares a held call sale gives back when it closes a long**
+  (`rustrade-execution`, #1370). A sale held for a bar or a fresh market to open a covered call
+  holds its shares. If an order released before it left it a long to close, the shares became free
+  again with no balance event, so a client kept counting them as held.
 
 ## [0.26.0] - 2026-12-26
 
