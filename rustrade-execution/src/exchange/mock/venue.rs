@@ -2094,8 +2094,9 @@ impl SimulatedVenue {
     /// # Returns the expiries it caused, which a driver must deliver
     /// Per retired order the events are `[balance, order]` -- the released reservation, then the
     /// terminal [`Expired`] snapshot -- or `[order]` alone for an order this venue never took a
-    /// reservation for, exactly as [`cancel_order`](Self::cancel_order) reports one. The option
-    /// orders left resting then report each hold that moved, also as a cancel there does.
+    /// reservation for, exactly as [`cancel_order`](Self::cancel_order) reports one. Then,
+    /// as after a cancel there, come the restated holds of the option orders left resting, with
+    /// `[balance, order]` for one the account cannot cover.
     ///
     /// `#[must_use]` because a driver that advances the clock and drops the result has silently
     /// eaten the expiries, leaving its client holding orders the venue no longer has and a balance
@@ -4246,9 +4247,9 @@ impl SimulatedVenue {
     ///
     /// For a driver at the end of its data, so that no order it accepted is left unanswered. Per
     /// order the events are `[balance, order]`, the released hold then the terminal [`Expired`]
-    /// snapshot, as [`advance_time`](Self::advance_time) reports a deadline it reached. After them
-    /// comes a balance for each option order left resting whose hold that moved. Pass the last
-    /// instant of the run: this moves no clock and charges no holding cost.
+    /// snapshot, as [`advance_time`](Self::advance_time) reports a deadline it reached. After them,
+    /// as there, come the restated holds of the option orders left resting. Pass the last instant of
+    /// the run: this moves no clock and charges no holding cost.
     ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after the
@@ -10159,8 +10160,8 @@ impl SimulatedVenue {
     /// costed again while it waits, so it may need them only at its release.
     ///
     /// Two things make this refuse a taker that the account might just have covered. What the fill
-    /// gives back on the other side, where a buy now closes the short the taker opened, is not
-    /// counted. A fee that has risen since an order rested is counted in what that order needs.
+    /// gives back on the other side, where a resting order now closes the position the taker opened,
+    /// is not counted. A fee that has risen since an order rested is counted in what that order needs.
     ///
     /// `remainder` is what the rest of the taker costs to rest, if any does, and `hold` what it held
     /// while it waited, if it did, which it gives back.
