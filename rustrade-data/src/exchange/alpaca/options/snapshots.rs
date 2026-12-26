@@ -89,7 +89,7 @@ pub struct AlpacaOptionTrade {
 }
 
 /// Greeks data from Alpaca API.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 struct AlpacaGreeks {
     #[serde(default)]
     delta: Option<f64>,
@@ -120,7 +120,8 @@ impl From<AlpacaGreeks> for OptionGreeks {
 
 /// Option snapshot with quote and Greeks.
 ///
-/// Contains point-in-time market data for an option contract.
+/// Contains point-in-time market data for an option contract. Deserialises from Alpaca's own field
+/// names (`latestQuote`) and from the ones it serialises to (`latest_quote`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlpacaOptionSnapshot {
@@ -129,16 +130,16 @@ pub struct AlpacaOptionSnapshot {
     #[serde(default)]
     pub symbol: String,
     /// Latest quote (bid/ask).
-    #[serde(default)]
+    #[serde(default, alias = "latestQuote")]
     pub latest_quote: Option<AlpacaOptionQuote>,
     /// Latest trade.
-    #[serde(default)]
+    #[serde(default, alias = "latestTrade")]
     pub latest_trade: Option<AlpacaOptionTrade>,
     /// Option Greeks.
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     greeks: Option<AlpacaGreeks>,
     /// Implied volatility.
-    #[serde(default)]
+    #[serde(default, alias = "impliedVolatility")]
     pub implied_volatility: Option<f64>,
 }
 
@@ -365,10 +366,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_deserialize_full() {
+    fn snapshot_deserialize_as_alpaca_sends_it() {
         let json = r#"{
-            "symbol": "AAPL240119C00150000",
-            "latest_quote": {
+            "latestQuote": {
                 "t": "2024-01-15T14:27:51.742904322Z",
                 "ax": "C",
                 "ap": 2.95,
@@ -377,7 +377,7 @@ mod tests {
                 "bp": 2.85,
                 "bs": 75
             },
-            "latest_trade": {
+            "latestTrade": {
                 "t": "2024-01-15T14:25:48.889796106Z",
                 "x": "N",
                 "p": 2.84,
@@ -390,14 +390,16 @@ mod tests {
                 "vega": 0.3156,
                 "rho": 0.1829
             },
-            "implied_volatility": 0.287
+            "impliedVolatility": 0.287
         }"#;
 
         let snapshot: AlpacaOptionSnapshot = serde_json::from_str(json).unwrap();
 
-        assert_eq!(snapshot.symbol, "AAPL240119C00150000");
-        assert!(snapshot.latest_quote.is_some());
-        assert!(snapshot.latest_trade.is_some());
+        assert_eq!(
+            snapshot.latest_quote.as_ref().unwrap().bid_price,
+            dec!(2.85)
+        );
+        assert_eq!(snapshot.latest_trade.as_ref().unwrap().price, dec!(2.84));
         assert!(snapshot.has_greeks());
 
         let greeks = snapshot.greeks();
@@ -407,6 +409,51 @@ mod tests {
         assert_eq!(greeks.vega, Some(0.3156));
         assert_eq!(greeks.rho, Some(0.1829));
         assert_eq!(greeks.implied_volatility, Some(0.287));
+    }
+
+    /// The names a snapshot serialises to are not Alpaca's, and a stored one loads whole.
+    #[test]
+    fn snapshot_deserialize_as_it_serialises() {
+        let json = r#"{
+            "latestQuote": {
+                "t": "2024-01-15T14:27:51.742904322Z",
+                "ax": "C",
+                "ap": 2.95,
+                "as": 50,
+                "bx": "N",
+                "bp": 2.85,
+                "bs": 75
+            },
+            "latestTrade": {
+                "t": "2024-01-15T14:25:48.889796106Z",
+                "x": "N",
+                "p": 2.84,
+                "s": 100
+            },
+            "greeks": {
+                "delta": 0.6234,
+                "gamma": 0.0412,
+                "theta": -0.0285,
+                "vega": 0.3156,
+                "rho": 0.1829
+            },
+            "impliedVolatility": 0.287
+        }"#;
+        let snapshot: AlpacaOptionSnapshot = serde_json::from_str(json).unwrap();
+
+        let stored = serde_json::to_value(&snapshot).unwrap();
+        for field in [
+            "latest_quote",
+            "latest_trade",
+            "greeks",
+            "implied_volatility",
+        ] {
+            assert!(!stored[field].is_null(), "{field} in {stored}");
+        }
+        assert_eq!(
+            serde_json::from_value::<AlpacaOptionSnapshot>(stored).unwrap(),
+            snapshot
+        );
     }
 
     #[test]
@@ -449,8 +496,7 @@ mod tests {
         let json = r#"{
             "snapshots": {
                 "AAPL240119C00150000": {
-                    "symbol": "",
-                    "implied_volatility": 0.25
+                    "impliedVolatility": 0.25
                 }
             },
             "next_page_token": "abc123"

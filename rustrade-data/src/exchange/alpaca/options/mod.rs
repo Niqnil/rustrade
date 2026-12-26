@@ -41,9 +41,9 @@
 //!
 //! # Testing Status
 //!
-//! **Tested locally, CI planned (free tier — paper trading allowed):**
+//! **Tested in CI against the real endpoints (free tier):**
 //! - Contract discovery via `fetch_contracts()`
-//! - Indicative feed (15-min delayed) via `fetch_snapshots()`
+//! - Indicative feed (15-min delayed) via `fetch_snapshots()` and `fetch_chain_snapshots()`
 //!
 //! **NOT tested (requires OPRA subscription via Algo Trader Plus):**
 //! - OPRA real-time feed — implemented but unverified against real endpoints

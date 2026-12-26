@@ -320,8 +320,8 @@ async fn option_contracts_paginate_finite_chain_without_false_positive() {
 }
 
 /// A chain is read from its own endpoint, which has no default expiration range, rather than from a
-/// contract lookup that has one. The underlying is one path segment whatever it holds, and every
-/// page is asked for at the size Alpaca allows.
+/// contract lookup that has one. A `/` or `?` in the underlying stays inside its path segment, and
+/// every page is asked for at the size Alpaca allows.
 #[tokio::test]
 async fn option_chain_snapshots_read_the_chain_endpoint_to_its_last_page() {
     let server = MockServer::start().await;
@@ -346,6 +346,7 @@ async fn option_chain_snapshots_read_the_chain_endpoint_to_its_last_page() {
 
     let symbols: Vec<_> = snapshots.iter().map(|s| s.symbol.as_str()).collect();
     assert_eq!(symbols, ["AAPL240119C00150000", "AAPL261218C00150000"]);
+    assert_eq!(snapshots[0].implied_volatility, Some(0.2));
 
     let requests = server.received_requests().await.unwrap();
     let asked: Vec<_> = requests
