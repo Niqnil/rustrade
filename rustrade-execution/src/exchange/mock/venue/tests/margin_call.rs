@@ -1099,6 +1099,21 @@ fn a_stock_margin_snapshot_is_not_restored_as_a_cross_margin_account() {
     assert!(restored.liquidation.under_way());
 }
 
+/// Without a [`MarginEnforcement`] the account records no calls or positions, so only the recorded
+/// kind tells.
+#[test]
+fn a_stock_margin_snapshot_without_calls_is_refused_by_its_recorded_kind() {
+    let venue = venue_of(&config_with("10000", finra()));
+    assert!(venue.stock_calls.is_empty());
+    assert_eq!(
+        restore_as(json(&venue), cross()).unwrap_err(),
+        VenueRestoreError::MarginKindMismatch {
+            snapshot: SpotMarginKind::UsEquity,
+            config: SpotMarginKind::Cross,
+        }
+    );
+}
+
 #[test]
 fn a_cross_margin_snapshot_is_not_restored_as_a_stock_margin_account() {
     let venue = called_cross();

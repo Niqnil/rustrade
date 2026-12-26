@@ -56,7 +56,8 @@ use thiserror::Error;
 /// # What it holds
 /// - The account: every balance with its loan and unpaid interest, every open and held order with
 ///   what is held against it and its place in the queue, the orders that ended, and the trades.
-/// - Which kind of margin account it is, if it is one. A restore into another kind is refused.
+/// - Which kind of margin account it is, if it is one. A restore into another kind is refused, but
+///   for some snapshots of an earlier release: see [`VenueRestoreError::MarginKindMismatch`].
 /// - The net position of each cash-settled instrument, with its entry price.
 /// - The order, trade and cash-flow id sequences, so no id the venue mints after a restore repeats
 ///   one minted before it.
@@ -158,7 +159,8 @@ pub struct SimulatedVenueSnapshot {
     #[serde(default, skip_serializing_if = "StockCalls::is_empty")]
     stock_calls: StockCalls,
     /// Which margin rules the account followed. Left out for a cash account. Absent too from a
-    /// margin account's snapshot written before the field existed, which does not say.
+    /// margin account's snapshot written before the field existed, which does not say. A release
+    /// from before the field ignores it, so it restores such a snapshot into either kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     margin_kind: Option<SpotMarginKind>,
 }
@@ -258,9 +260,10 @@ pub enum VenueRestoreError {
     /// The snapshot was of a margin account of another kind than the configuration sets, whose
     /// liquidation and margin calls mean nothing under the configured rules.
     ///
-    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds a US stock
-    /// margin account's calls, or its positions at a daily cutoff, is known to be of that kind; any
-    /// other is restored unchecked.
+    /// A snapshot written by 0.26.0 or earlier does not record its kind. One of a US stock margin
+    /// account with a [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) is known by the
+    /// calls and positions that account records from when its clock first moves; any other is
+    /// restored unchecked.
     #[error(
         "venue snapshot is of a {snapshot} account, but the configuration sets a {config} account"
     )]
@@ -533,7 +536,7 @@ impl SimulatedVenue {
     /// - [`VenueRestoreError::MarginMismatch`] if the snapshot is of a margin account and `config`
     ///   sets no `spot_margin`, or the other way round.
     /// - [`VenueRestoreError::MarginKindMismatch`] if `config` sets another kind of margin account
-    ///   than the snapshot is of.
+    ///   than the snapshot is of, where the snapshot shows its kind.
     /// - [`VenueRestoreError::DuplicateOrder`] if the snapshot lists one order id twice among its
     ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
@@ -681,7 +684,7 @@ impl SimulatedVenue {
             });
         }
         if let Some(config) = config.spot_margin.as_ref().map(SpotMarginRegime::kind) {
-            // Only a US stock margin account records calls or the positions at a cutoff.
+            // Only a US stock margin account records calls, or positions to measure trades from.
             let recorded = snapshot
                 .margin_kind
                 .or((!snapshot.stock_calls.is_empty()).then_some(SpotMarginKind::UsEquity));

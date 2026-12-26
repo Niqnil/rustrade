@@ -19,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cross margin account, had its stock sold whatever its margin level, with no notice, and the
   margin calls of either kind outlived a restore into the other. `SimulatedVenue::from_snapshot`
   now fails with the new `VenueRestoreError::MarginKindMismatch`. The snapshot records its kind to
-  tell. One written by an earlier release does not: it still loads, and is refused only if it
-  holds a US stock margin account's calls, or its positions at a daily cutoff, and is restored as a
-  cross margin account.
+  tell. One written by an earlier release does not: it still loads, and is refused only if it is of
+  a US stock margin account with a `MarginEnforcement`, taken after its clock first moved, and is
+  restored as a cross margin account.
 
 ## [0.26.0] - 2026-12-26
 
