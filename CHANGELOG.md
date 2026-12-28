@@ -40,8 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   candle beside a feed of trades could fill an order from a low that traded before the order
   arrived, and under `RestingLiquidity::Capped` its volume was given out again. When two candles of
   different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
-  first, but now warns, and the venue is given both. Of the bars given to a venue at one instant,
-  only the first now releases a market order held under `MarketOrderTiming::NextBar`.
+  first, but now warns, and the venue is given both. Of an instrument's bars at one instant, only
+  the first now releases a market order held under `MarketOrderTiming::NextBar`.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

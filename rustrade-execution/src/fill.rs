@@ -296,8 +296,8 @@ pub enum MarketOrderTiming {
     /// release nothing, combine this with [`StaleMarketPolicy::Wait`].
     ///
     /// # Two bars at one instant
-    /// Only the first bar the venue is given at an instant is a next bar, as where bars of two
-    /// timeframes close together. The other opened before an order sent on the first, so it
+    /// Only the first bar of an instrument that the venue is given at an instant is a next bar, as
+    /// where bars of two timeframes close together. The other opened before an order sent on the first, so it
     /// releases nothing, and the order waits for the bar after. An instant is the `time_exchange`
     /// a bar is observed at: two bars that closed together but are stamped apart are both next
     /// bars.
