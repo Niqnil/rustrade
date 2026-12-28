@@ -65,7 +65,8 @@ impl LocatedShares {
 /// could make disagree with the one the client was told about. A CFD fill is the exception: what
 /// it costs depends on the position it trades against, which can move while the order rests, so
 /// its hold is released and the fill costed afresh (see `SimulatedVenue`'s reserved balances). So
-/// is a fill under a dated fee model whose schedule changed while the order rested.
+/// is a fill under a dated fee model whose schedule changed while the order rested. A resting
+/// option order's hold is restated as the position and the orders before it change.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Reservation {
     /// The asset the order pays with: quote for a buy or a CFD, base for a spot sell.
@@ -678,6 +679,29 @@ impl OpenOrders {
             panic!("OpenOrders set the queue ahead of {cid}, which rests nowhere");
         };
         resting.queue_ahead = queue_ahead;
+    }
+
+    /// Sets what is held against the order resting under `cid` to `amount` of `asset`, leaving the
+    /// rest of its reservation. Moves nothing on the book.
+    ///
+    /// # Panics
+    /// If no order rests under `cid`, or nothing was reserved for it, as for a seeded one. The
+    /// caller has just read its reservation off this book, so either is a bug in the venue.
+    pub(crate) fn set_hold(
+        &mut self,
+        cid: &ClientOrderId,
+        asset: AssetNameExchange,
+        amount: Decimal,
+    ) {
+        let reservation = self
+            .by_id
+            .get_mut(cid)
+            .and_then(|resting| resting.reservation.as_mut());
+        let Some(reservation) = reservation else {
+            panic!("OpenOrders set the hold of {cid}, for which nothing is reserved");
+        };
+        reservation.asset = asset;
+        reservation.amount = amount;
     }
 
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market

@@ -76,6 +76,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **What a resting option order holds on the simulated venue follows the position**
+  (`rustrade-execution`, #1370). It was set when the order rested, so a sale resting to close a long
+  held nothing after another sale had closed it, and the free balance was overstated until the
+  order was cancelled at its price for want of funds. A sale behind one that was cancelled or
+  expired kept holding a strike it no longer needed. Each fill, cancel and expiry on the option
+  now restates the holds of the orders left, with a balance event for each that moves, and an
+  order the account can no longer cover is cancelled at once as `EndReason::InsufficientFunds`.
+- **An option order that trades on arrival or at its release, and would leave another resting
+  uncovered, is refused by the simulated venue** (`rustrade-execution`, #1370). A sale already was
+  on arrival, unless `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed
+  the long another rests to close was accepted without the collateral that one then needs. So was a
+  buy that bought back the short put another rests to buy back, without the premium that one then
+  pays. An order held for a bar or a fresh market is checked at its release, and cancelled as
+  `EndReason::InsufficientFunds`. To close a position that an order already rests to close, cancel
+  that order first.
+- **The simulated venue reports the shares a call sale gives back when it closes a long instead**
+  (`rustrade-execution`, #1370). A sale resting, or held for a bar or a fresh market, to open a
+  covered call holds its shares. If an order filled just before it left it a long to close, the
+  shares became free again with no balance event, so a client kept counting them as held.
 - **A simulated venue fed trades and candles, or candles of two timeframes, no longer fills a
   resting order from the same trading twice** (`rustrade-execution`, `rustrade`, #1384). A candle
   that repeats trades or finer candles already matched is left out for resting orders. Before, a
