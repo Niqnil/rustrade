@@ -839,14 +839,23 @@ fn awaits_venue_id(state: &ActiveOrderState) -> bool {
     state.open_meta().is_none()
 }
 
+/// Whether an amend of an order in `state` is unanswered, so that the venue may already know the
+/// order under a new venue order id.
+///
+/// `false` for an order cancelled behind its amend: [`ActiveOrderState::CancelInFlight`] does not
+/// say that an amend went before it.
+fn is_amending(state: &ActiveOrderState) -> bool {
+    matches!(state, ActiveOrderState::AmendInFlight(_))
+}
+
 /// What applying one account event did to an instrument: to its positions, through the fills it
 /// applied, and to its orders; or, for a cash flow, where the flow went and what it did to carry.
 ///
 /// Returned by [`InstrumentState::update_from_trade`] for one fill, by
 /// [`InstrumentState::update_from_order_snapshot`] for the fills it replays and what the snapshot
 /// did to its order, by [`InstrumentState::update_from_account_snapshot`] for the same of every
-/// order it lists, and by [`InstrumentState::update_from_cancel_response`] for the fills it
-/// replays.
+/// order it lists, and by [`InstrumentState::update_from_cancel_response`] and
+/// [`InstrumentState::update_from_amend_response`] for the fills they replay.
 /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
 /// returns one for every account event, and sets [`cash_flow`](Self::cash_flow) for a cash flow.
 #[non_exhaustive]
@@ -1169,14 +1178,14 @@ pub struct InstrumentState<
     /// spurious position under the raw exchange `OrderId` instead of the strategy's chosen
     /// `PositionId`, splitting PnL permanently across two position slots.
     ///
-    /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
-    /// `OrderId`, but at least one order awaits its exchange `OrderId` (its open unanswered, or
-    /// cancelled before that answer), the fill is buffered here. When a report names an exchange
-    /// `OrderId` not yet indexed to its order -- the order's ack, reporting it `Open`, fully
-    /// filled, cancelled or expired; a later report of an order the venue accepted without one;
-    /// or one moving the order to a new `OrderId` (a replace followed, or an order adopted) -- or
-    /// the answer to a cancel sent before the ack names it, fills with that `OrderId` are replayed
-    /// in order through the normal routing path.
+    /// When a fill arrives and no order reported working matches the exchange `OrderId`, but at
+    /// least one order awaits its exchange `OrderId` (its open unanswered, or cancelled before that
+    /// answer), the fill is buffered here. When a report names an exchange `OrderId` not yet
+    /// indexed to its order -- the order's ack, reporting it `Open`, fully filled, cancelled or
+    /// expired; a later report of an order the venue accepted without one; or one moving the order
+    /// to a new `OrderId` (a replace followed, or an order adopted) -- or the answer to an amend,
+    /// or to a cancel sent before the ack, names it, fills with that `OrderId` are replayed in
+    /// order through the normal routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
@@ -1187,7 +1196,8 @@ pub struct InstrumentState<
     /// `OmsMode::Hedging`.
     ///
     /// Populated when a report names an order's exchange `OrderId` not yet indexed to it (see
-    /// [`Self::pending_fills`]), and by an amend or cancel answer naming one. Cleaned up by
+    /// [`Self::pending_fills`]), by an amend or cancel answer naming one, and by a fill routed by
+    /// its client order id. Cleaned up by
     /// `cleanup_routing_tables` when orders leave `self.orders`.
     ///
     /// Without this index, `update_from_trade` must scan all active orders on every fill
@@ -1957,7 +1967,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///
     /// `position_id` is the order's `PositionId` as it was before `cleanup_routing_tables` ran,
     /// for an update: it may have retired the order, and the prune then dropped it. `None` when
-    /// the order's entry is still in place, as for a fill.
+    /// the order's entry is still in place, as for a fill or an amend's answer.
     fn settle_venue_id(
         &mut self,
         cid: ClientOrderId,
@@ -1988,8 +1998,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             .extract_if(.., |f| f.order_id == exchange_id)
             .collect();
         // Fills parked for other orders only: nothing replays, so nothing below can retire the
-        // order, and nothing is left to prune: an update caller has pruned, and the order a fill
-        // named is still tracked.
+        // order, and nothing is left to prune here: a report or a cancel's answer has pruned, an
+        // amend's answer prunes on return, and the order a fill named is still tracked.
         if deferred.is_empty() {
             return;
         }
@@ -1997,7 +2007,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         for fill in deferred {
             debug!(
                 order_id = %fill.order_id,
-                "Replaying deferred fill after order ack"
+                "Replaying deferred fill, its venue order id now known"
             );
             applied.extend(self.replay_trade(&fill, reduce_only_fills));
         }
@@ -2046,10 +2056,11 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   name none, cannot.
     /// - **Outcome unknown**: the cancel stays in flight, and so do the parked fills.
     ///
-    /// Parked fills that no tracked order can still claim (no order awaits its venue id) are
-    /// then dropped with a warning, preventing unbounded accumulation: they name no order this
-    /// engine sent, or one that ended with no venue order named. A fill replayed here is not cut
-    /// as reduce-only.
+    /// Once no tracked order has a request in flight, no answer can claim the fills still parked:
+    /// they are dropped with a warning, preventing unbounded accumulation. They name no order this
+    /// engine sent, one that ended before anything could claim them, or one the venue accepted
+    /// without assigning an id, which a later report would have named. A fill replayed here is not
+    /// cut as reduce-only.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -2104,20 +2115,30 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             );
         }
 
-        if !self.pending_fills.is_empty()
-            && !self
+        self.drain_unclaimed_fills();
+        applied
+    }
+
+    /// Drop the parked fills if no tracked order has a request in flight, since no answer can then
+    /// name the venue order id they wait on.
+    ///
+    /// Any request, not only an open or an amend: a cancel can go out while either is unanswered,
+    /// and [`ActiveOrderState::CancelInFlight`] does not say that an amend went before it.
+    fn drain_unclaimed_fills(&mut self) {
+        if self.pending_fills.is_empty()
+            || self
                 .orders
                 .values()
-                .any(|order| awaits_venue_id(&order.state))
+                .any(|order| order.state.time_sent().is_some())
         {
-            warn!(
-                count = self.pending_fills.len(),
-                "Draining pending fills: no order awaits its venue order id after a cancel \
-                 answer, so no report can claim them. Fills are unrecoverable."
-            );
-            self.pending_fills.clear();
+            return;
         }
-        applied
+        warn!(
+            count = self.pending_fills.len(),
+            "Draining pending fills: no order has a request in flight, so no answer can claim \
+             them. Fills are unrecoverable."
+        );
+        self.pending_fills.clear();
     }
 
     /// Updates the instrument state from the answer to an
@@ -2127,33 +2148,74 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// An answer applied under a new venue order id indexes it for fill routing, keeping the old
     /// one, so a fill on either reaches the order's position, and, after an amend that left the
     /// order nothing to fill, the retired-order routing (see [`Self::retired_routing`]).
+    ///
+    /// # Fills before the answer
+    /// A venue that amends by replacing the order can report a fill of the replacement before it
+    /// answers. In [`OmsMode::Hedging`], such a fill is routed at once if it names the order's
+    /// client order id (see the routing by client order id section of
+    /// [`Self::update_from_trade`]). If it names none and was parked in
+    /// [`Self::pending_fills`], because another order awaited its venue order id, this answer
+    /// replays it. If it names none and nothing awaited an id, it has opened a position keyed by
+    /// its raw `OrderId` (see the unroutable fills section there).
+    ///
+    /// Fills still parked once no tracked order has a request in flight are dropped with a warning,
+    /// as for a cancel's answer (see [`Self::update_from_cancel_response`]).
+    ///
+    /// # Returns
+    /// What the fills this answer replays did: each fill booked, the position one closed, and any
+    /// reduce-only fill it cut. Empty when it replays none, and its `orders` is always empty.
     pub fn update_from_amend_response(
         &mut self,
         response: &OrderResponseAmend<ExchangeKey, AssetKey, InstrumentKey>,
-    ) where
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
+    where
         ExchangeKey: Debug + Clone,
-        AssetKey: Debug + Clone,
-        InstrumentKey: Debug + Clone,
+        AssetKey: Debug + Clone + SameAsset,
+        InstrumentKey: Debug + Clone + PartialEq,
+    {
+        self.replay_amend_response(response, &[])
+    }
+
+    /// [`Self::update_from_amend_response`], with the fills in `reduce_only_fills` taken as sent
+    /// as each says when it replays them. See [`Self::replay_trade`].
+    pub(crate) fn replay_amend_response(
+        &mut self,
+        response: &OrderResponseAmend<ExchangeKey, AssetKey, InstrumentKey>,
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
+    where
+        ExchangeKey: Debug + Clone,
+        AssetKey: Debug + Clone + SameAsset,
+        InstrumentKey: Debug + Clone + PartialEq,
     {
         let cid = &response.key.cid;
         let tracked = self.orders.get(cid).is_some();
         self.orders.update_from_amend_response::<AssetKey>(response);
+
+        let mut applied = AccountEventApplied::default();
         // An amend answered with a new venue order id moves the order to it: indexed, so a fill
         // on it routes, and demoted with the order's other ids if the amend retired it. The id
         // the order had stays indexed, for a fill on it still to come.
         if let Ok(amended) = &response.state
             && let Some(id) = amended.open.id.assigned()
-        {
             // An order no longer tracked was retired by this answer: one that leaves nothing to
             // fill.
-            if self.venue_id_applied(cid, id, tracked)
-                && self.exchange_id_to_cid.get(id) != Some(cid)
-            {
-                self.index_venue_id(cid, id);
-            }
+            && self.venue_id_applied(cid, id, tracked)
+        {
+            // Nothing has pruned the routing since the update, so the order's position is still
+            // in place, also for an order it retired.
+            self.settle_venue_id(
+                cid.clone(),
+                id.clone(),
+                None,
+                &mut applied,
+                reduce_only_fills,
+            );
         }
         // An amend that left nothing to fill retires the order.
         self.cleanup_routing_tables();
+        self.drain_unclaimed_fills();
+        applied
     }
 
     /// Add a cash flow the venue attributed to this instrument, such as a funding payment, to the
@@ -2719,6 +2781,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   ([`VenueOrderId::ClientAssigned`]), such as a Hyperliquid trigger order whose fill comes
     ///   before any order update naming its id. The fill's venue `OrderId` is then indexed to the
     ///   order, as a report naming it would, and the fills parked under it replay first;
+    /// - to the tracked order of that id whose amend is unanswered, in the same way: a venue that
+    ///   amends by replacing the order, as Hyperliquid does, can report a fill of the replacement
+    ///   before anything else names its venue `OrderId`;
     /// - otherwise, to an order that retired with no venue `OrderId` indexed
     ///   ([`Self::retired_client_routing`]), whose venue `OrderId` the fill then adds to
     ///   [`Self::retired_routing`].
@@ -2728,13 +2793,16 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// - a fill whose venue `OrderId` is indexed to another order is not routed by its client order
     ///   id, and is logged at `warn!`;
     /// - a tracked order whose venue `OrderId` is known, from a report or an earlier fill, and
-    ///   differs from the fill's does not take it; the fill goes to an earlier order retired under
-    ///   that client order id, if one is kept.
+    ///   differs from the fill's does not take it, unless its amend is unanswered; the fill goes to
+    ///   an earlier order retired under that client order id, if one is kept.
     ///
-    /// Known limitation: while the later order's venue `OrderId` is not known at all, nothing tells
-    /// its fill from an earlier order's late fill under the same client order id, if that earlier
-    /// order's routing by venue `OrderId` was never kept or has been evicted. Such a fill goes to
-    /// the later order, and its venue `OrderId` is indexed to it. Once a fill has taught a tracked
+    /// Known limitation: while the later order's venue `OrderId` is not known at all, or an amend
+    /// that may change it is unanswered, nothing tells its fill from an earlier order's late fill
+    /// under the same client order id, if that earlier order's routing by venue `OrderId` was never
+    /// kept or has been evicted. Such a fill goes to the later order, and its venue `OrderId` is
+    /// indexed to it. An order cancelled while its amend was unanswered no longer shows the amend,
+    /// so a fill on the amend's new `OrderId` is not routed by client order id until a report names
+    /// that id. Outside an amend, once a fill has taught a tracked
     /// order a venue `OrderId`, a fill naming a second, different venue `OrderId` for it is not
     /// routed by client order id: it is parked until a report names that id.
     ///
@@ -2748,7 +2816,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// second position rather than joining the one its own order opened — and no later event
     /// rejoins them.
     ///
-    /// Three things reach it:
+    /// Four things reach it:
     ///
     /// - The **late-fill window** documented on `cleanup_routing_tables`. Routing for a retired
     ///   order is demoted into [`Self::retired_routing`] rather than dropped, and this method
@@ -2763,6 +2831,15 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// - A fill of an order that retired with **no venue `OrderId` indexed**, when the fill names
     ///   no client order id, or names it beyond [`MAX_RETIRED_ROUTING`] such retirements (see the
     ///   routing by client order id, above).
+    /// - A fill on the **new venue `OrderId` of an order whose amend is unanswered**, when the fill
+    ///   names no client order id or the order was cancelled behind the amend. Until the answer, it
+    ///   cannot be told from an external order's.
+    ///
+    /// The last two reach it only while no other order awaits its venue `OrderId`. While one does,
+    /// the fill is parked in [`Self::pending_fills`] instead. The amend's answer then books it,
+    /// unless the order retired first. A parked fill that nothing claims is dropped with a warning
+    /// and counted nowhere (see [`Self::update_from_cancel_response`]). So is a fill that first
+    /// arrives after an order with no `PositionId` retired, whose routing nothing keeps.
     ///
     /// What the caller is owed meanwhile is that it be visible, so each occurrence increments a
     /// counter on the [`TearSheetGenerator`] rather than only emitting a `warn!`:
@@ -2979,7 +3056,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         //
         // In Netting mode the ID is always NETTING. In Hedging mode we use a two-level
         // lookup: first an O(1) reverse index (exchange_id → CID → PositionId), then a
-        // fallback O(n) scan for CancelInFlight orders and orders not yet indexed.
+        // fallback O(n) scan for orders not indexed.
         let position_id: PositionId = match self.position.mode {
             OmsMode::Netting => PositionId::NETTING,
             OmsMode::Hedging => {
@@ -2991,31 +3068,20 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                     pos_id
                 } else {
                     // Slow path: O(active_orders) scan via find_map with early exit.
-                    // Needed for CancelInFlight orders and any orders not yet in the index
-                    // (e.g., pre-existing at startup, or external orders).
+                    // Needed for any order not in the index (e.g., pre-existing at startup, or
+                    // external orders). Covers every order reported working, whatever request of
+                    // it is in flight: a fill on the id such an order holds is its fill, and one
+                    // parked instead would wait for a report that has nothing to settle.
                     //
                     // Returns Option<Option<PositionId>>:
                     //   - None: no matching order found
                     //   - Some(None): match found but no position_id mapping
                     //   - Some(Some(pos_id)): match found with position_id
-                    let matched =
-                        self.orders
-                            .iter()
-                            .find_map(|(cid, order)| match &order.state {
-                                ActiveOrderState::Open(open)
-                                    if open.id.assigned() == Some(&trade.order_id) =>
-                                {
-                                    Some(self.position_ids.get(cid).cloned())
-                                }
-                                ActiveOrderState::CancelInFlight(cf)
-                                    if cf.order.as_ref().is_some_and(|o| {
-                                        o.id.assigned() == Some(&trade.order_id)
-                                    }) =>
-                                {
-                                    Some(self.position_ids.get(cid).cloned())
-                                }
-                                _ => None,
-                            });
+                    let matched = self.orders.iter().find_map(|(cid, order)| {
+                        let open = order.state.open_meta()?;
+                        (open.id.assigned() == Some(&trade.order_id))
+                            .then(|| self.position_ids.get(cid).cloned())
+                    });
 
                     match matched {
                         Some(Some(pos_id)) => pos_id,
@@ -3024,20 +3090,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                             // for external orders (placed outside this engine) or orders
                             // restored from exchange snapshot after restart. Route to a
                             // position keyed by the raw OrderId.
-                            let pos_id = PositionId::new(trade.order_id.0.clone());
-                            warn!(
-                                order_id = %trade.order_id,
-                                position_id = %pos_id,
-                                "Hedging fill: order found but no position_id mapping — \
-                                 using raw OrderId as position key"
-                            );
-                            // Counted, not just logged: this splits the order's PnL across two
-                            // position slots, and a log line is not something a consumer can
-                            // reconcile against after the fact.
-                            self.tear_sheet.record_fill_routed_by_fallback(&pos_id, || {
-                                format!("no PositionId mapping for order {}", trade.order_id)
-                            });
-                            pos_id
+                            self.route_by_raw_order_id(trade)
                         }
                         None => {
                             // A fill of an order the lookups above did not find: one already
@@ -3051,7 +3104,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                             {
                                 pos_id
                             } else {
-                                // No Open/CancelInFlight order matched. Two cases:
+                                // No working order matched. Two cases:
                                 //
                                 // (a) Fill-before-ack race: fill arrived before the REST ack
                                 //     that maps its exchange OrderId to this order's ClientOrderId.
@@ -3068,7 +3121,13 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                 // A fill the venue reports as anything but an order fill, such as
                                 // a liquidation, is not for an order of this engine's, so it is
                                 // never (a). Queued, it would wait for an ack that cannot come.
+                                //
+                                // Nor is a fill on an id already indexed: its order is known, with
+                                // no `PositionId`, and has retired or moved to another id. No
+                                // report settles that id again, so none would replay the fill.
+                                let indexed = self.exchange_id_to_cid.contains_key(&trade.order_id);
                                 let awaits_ack = trade.origin == TradeOrigin::Order
+                                    && !indexed
                                     && self
                                         .orders
                                         .values()
@@ -3141,6 +3200,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                         capped_settlement = Some(capped_to(trade, held));
                                     }
                                     pos_id
+                                } else if indexed {
+                                    self.route_by_raw_order_id(trade)
                                 } else {
                                     let pos_id = PositionId::new(trade.order_id.0.clone());
                                     warn!(
@@ -3312,23 +3373,36 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
             return None;
         }
-        let Some(order) = self.orders.get(cid) else {
+        let Some(tracked_order) = self.orders.tracked(cid) else {
             return self.retired_client(cid);
         };
+        let order = &tracked_order.order;
+        let tracked = || {
+            self.position_ids
+                .get(cid)
+                .map(|position_id| ClientIdRoute::Tracked(cid.clone(), position_id.clone()))
+        };
+        // Not the fill's own venue order id: a tracked order holding that was found before this.
         match order.state.open_meta().and_then(|open| open.id.assigned()) {
+            // The venue may have moved the order to a new id and filled it there before answering
+            // the amend.
+            _ if is_amending(&order.state) => tracked(),
             // An earlier fill already taught the order a venue order id, and not this fill's, which
             // the check above found unindexed: the fill is of an earlier order under the same
             // client order id.
-            None if self.exchange_id_to_cid.values().any(|held| held == cid) => {
+            //
+            // The ids the order was replaced from are indexed too, and say nothing of the one it
+            // has now, as after an amend whose answer named none. Only the latest of them are
+            // remembered: one forgotten reads as taught, and the fill is not routed here.
+            None if self
+                .exchange_id_to_cid
+                .iter()
+                .any(|(id, held)| held == cid && !tracked_order.superseded_ids().contains(id)) =>
+            {
                 self.retired_client(cid)
             }
             // No report has named the tracked order's venue order id: the fill names the order.
-            None => self
-                .position_ids
-                .get(cid)
-                .map(|position_id| ClientIdRoute::Tracked(cid.clone(), position_id.clone())),
-            // The tracked order's own id, which the lookups above already placed.
-            Some(id) if *id == trade.order_id => None,
+            None => tracked(),
             // The tracked order is another venue order: the fill is of an earlier order under the
             // same client order id, as a venue reusing client order ids reports it.
             Some(_) => self.retired_client(cid),
@@ -3370,8 +3444,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                     order_id = %trade.order_id,
                     %cid,
                     %position_id,
-                    "Hedging fill names its order's client order id before any report named its \
-                     venue order id — routed by client order id, and the venue order id indexed"
+                    "Hedging fill names its order's client order id before any report named the \
+                     fill's venue order id — routed by client order id, and the venue order id \
+                     indexed"
                 );
                 // Learned as a report naming the id would teach it. Fills parked under it came
                 // first, so they replay first.
@@ -3401,6 +3476,26 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
         };
         Some(position_id)
+    }
+
+    /// The position keyed by the raw `OrderId` of `trade`, for a fill whose order is known but has
+    /// no `PositionId`.
+    ///
+    /// Counted, not just logged: this splits the order's PnL across two position slots, and a log
+    /// line is not something a consumer can reconcile against after the fact.
+    fn route_by_raw_order_id(&mut self, trade: &Trade<AssetKey, InstrumentKey>) -> PositionId {
+        let position_id = PositionId::new(trade.order_id.0.clone());
+        warn!(
+            order_id = %trade.order_id,
+            %position_id,
+            "Hedging fill: order found but no position_id mapping — using raw OrderId as position \
+             key"
+        );
+        self.tear_sheet
+            .record_fill_routed_by_fallback(&position_id, || {
+                format!("no PositionId mapping for order {}", trade.order_id)
+            });
+        position_id
     }
 
     /// The route [`Self::retired_client_routing`] keeps for `cid`, if any.
@@ -3609,7 +3704,8 @@ where
 /// names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClientIdRoute {
-    /// To the tracked order of that client order id, whose venue order id no report has named:
+    /// To the tracked order of that client order id, whose venue order id no report has named, or
+    /// which an amend in flight may have moved to a new one:
     /// the fill names it, and the order's position.
     Tracked(ClientOrderId, PositionId),
     /// To the position of an order that retired with no venue order id indexed.
@@ -4673,10 +4769,10 @@ mod tests {
     }
 
     /// The venue order id wins over the client order id: a fill whose venue id is indexed to
-    /// another order is not routed by the client order id it names. A resting order holding it
-    /// is found by the scan of resting orders first. One the scan does not cover, such as one
-    /// with an amend in flight, reaches the routing by client order id, which declines and says
-    /// so; the fill is then parked, as before, while the order it names awaits its venue id.
+    /// another order is not routed by the client order id it names. An order still holding it is
+    /// found by the scan of working orders first. An id its order was moved from reaches the
+    /// routing by client order id, which declines and says so. Either way the fill is booked under
+    /// the raw id, that order having no position chosen, and not parked.
     #[test]
     fn a_fill_whose_venue_id_is_another_orders_is_not_routed_by_its_client_order_id() {
         let (cid, other, exchange_id, position_id) = (
@@ -4685,23 +4781,21 @@ mod tests {
             OrderId::new("oid-1"),
             PositionId::new("strategy-chosen"),
         );
-        for amending in [false, true] {
+        for moved in [false, true] {
             let mut state = instrument_state(OmsMode::Hedging);
             // An order with no position chosen holds the venue id.
             rest_order_at_exchange(&mut state, &other, &exchange_id, None);
-            if amending {
-                state.orders.0.get_mut(&other).expect("tracked").order.state =
-                    ActiveOrderState::AmendInFlight(
-                        rustrade_execution::order::state::AmendInFlight {
-                            order: Open::new(
-                                VenueOrderId::Assigned(exchange_id.clone()),
-                                TIME,
-                                Decimal::ZERO,
-                            ),
-                            patch: AmendPatch::default().with_price(dec!(101)),
-                            time_sent: TIME_SENT,
-                        },
-                    );
+            if moved {
+                let report = OrderReport::state_only(order(
+                    other.clone(),
+                    OrderState::active(Open::new(
+                        VenueOrderId::Assigned(OrderId::new("oid-2")),
+                        TIME,
+                        Decimal::ZERO,
+                    )),
+                ))
+                .with_replaces(Replaces::new(exchange_id.clone()));
+                state.update_from_order_snapshot(Snapshot(&report));
             }
             state.update_from_state_only_snapshot(Snapshot(&order(
                 cid.clone(),
@@ -4720,12 +4814,12 @@ mod tests {
 
             assert!(
                 !open_position_ids(&state).contains(&position_id),
-                "{amending}: not routed to the order it names"
+                "{moved}: not routed to the order it names"
             );
             assert_eq!(
                 state.exchange_id_to_cid.get(&exchange_id),
                 Some(&other),
-                "{amending}"
+                "{moved}"
             );
             let declined = events.iter().any(|event| {
                 event.level == tracing::Level::WARN
@@ -4733,16 +4827,13 @@ mod tests {
                         .message()
                         .contains("names a client order id other than")
             });
-            assert_eq!(declined, amending, "{amending}: {events:?}");
-            if amending {
-                assert_eq!(state.pending_fills.len(), 1, "parked as before");
-            } else {
-                assert_eq!(
-                    open_position_ids(&state),
-                    vec![PositionId::new(exchange_id.0.clone())],
-                    "the resting order, which has no position chosen, routes it as before"
-                );
-            }
+            assert_eq!(declined, moved, "{moved}: {events:?}");
+            assert!(state.pending_fills.is_empty(), "{moved}");
+            assert_eq!(
+                open_position_ids(&state),
+                vec![PositionId::new(exchange_id.0.clone())],
+                "{moved}"
+            );
         }
     }
 
@@ -4789,10 +4880,9 @@ mod tests {
         }
     }
 
-    /// A fill naming its tracked order's own venue id, which no lookup by venue id found, is not
-    /// sent to an earlier order retired under the same client order id. Reached only by an order
-    /// the index has lost, as here, and one the scan of resting orders does not cover, such as
-    /// one with an amend in flight.
+    /// A fill on its tracked order's own venue id reaches that order's position though the index
+    /// has lost the order and an amend of it is in flight, and not an earlier order's retired under
+    /// the same client order id.
     #[test]
     fn a_fill_naming_its_tracked_orders_own_venue_id_is_not_routed_to_a_retired_order() {
         let (cid, exchange_id, position_id) = (
@@ -4817,12 +4907,9 @@ mod tests {
             .retired_client_routing
             .insert(cid.clone(), PositionId::new("position-old"));
 
-        state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(4)));
+        state.update_from_trade(&fill_naming(exchange_id, &cid, Side::Buy, dec!(4)));
 
-        assert_eq!(
-            open_position_ids(&state),
-            vec![PositionId::new(exchange_id.0.clone())]
-        );
+        assert_eq!(open_position_ids(&state), vec![position_id]);
     }
 
     /// An open the venue refused can have no fill, so nothing is kept for it by client order id:
@@ -5923,6 +6010,417 @@ mod tests {
                 "{quantity}"
             );
         }
+    }
+
+    /// Record an amend of the order `cid`, resting as `held`, to `quantity` as sent and unanswered.
+    fn send_amend(
+        state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
+        cid: &ClientOrderId,
+        held: &OrderId,
+        quantity: Decimal,
+    ) {
+        let request = OrderRequestAmend {
+            key: order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )
+            .key,
+            state: RequestAmend::new(
+                VenueOrderId::Assigned(held.clone()),
+                AmendPatch::default().with_quantity(quantity),
+                AmendTarget {
+                    side: Side::Buy,
+                    price: Some(dec!(100)),
+                    quantity: dec!(10),
+                    kind: OrderKind::Limit,
+                    time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    reduce_only: Some(ReduceOnly::No),
+                },
+                dec!(0),
+            ),
+        };
+        InFlightRequestRecorder::record_in_flight_amend(&mut state.orders, &request, TIME_SENT);
+    }
+
+    /// The answer to [`send_amend`]: the order rests as `new_id` in place of `held`, `filled` of
+    /// it filled.
+    fn amend_answered(
+        cid: &ClientOrderId,
+        (held, new_id): (&OrderId, &OrderId),
+        quantity: Decimal,
+        filled: Decimal,
+    ) -> OrderResponseAmend<ExchangeIndex, AssetIndex, InstrumentIndex> {
+        OrderResponseAmend {
+            key: order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )
+            .key,
+            state: Ok(Amended::new(
+                Open::new(VenueOrderId::Assigned(new_id.clone()), TIME, filled),
+                Some(dec!(100)),
+                quantity,
+                OrderKind::Limit,
+                Some(VenueOrderId::Assigned(held.clone())),
+            )),
+        }
+    }
+
+    /// The ids of the order the amend tests move: its client order id, the venue order ids before
+    /// and after the amend, and the position it was sent for.
+    fn amended_order() -> (ClientOrderId, OrderId, OrderId, PositionId) {
+        (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-1"),
+            OrderId::new("oid-2"),
+            PositionId::new("strategy-chosen"),
+        )
+    }
+
+    /// An order `cid-other` whose open is unanswered, so a fill naming no order parks.
+    fn await_another_open(
+        state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
+    ) {
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            ClientOrderId::new("cid-other"),
+            OrderState::active(OpenInFlight::new(TIME_SENT)),
+        )));
+    }
+
+    /// A fill on the venue order id an amend moves its order to, arriving before the amend's
+    /// answer and naming the order's client order id, reaches the order's position at once,
+    /// whether or not another order awaits its venue order id. The answer books nothing again.
+    #[test]
+    fn a_fill_on_an_amends_new_id_before_its_answer_routes_by_client_order_id() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        for another_awaits in [false, true] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            send_amend(&mut state, &cid, &old_id, dec!(6));
+            if another_awaits {
+                await_another_open(&mut state);
+            }
+
+            let applied =
+                state.update_from_trade(&fill_naming(new_id.clone(), &cid, Side::Buy, dec!(1)));
+
+            assert_eq!(
+                moves(&applied.fills),
+                [(dec!(1), dec!(0), dec!(1))],
+                "{another_awaits}: booked at once"
+            );
+            assert!(state.pending_fills.is_empty(), "{another_awaits}");
+            assert_eq!(state.exchange_id_to_cid.get(&new_id), Some(&cid));
+
+            let answered = state.update_from_amend_response(&amend_answered(
+                &cid,
+                (&old_id, &new_id),
+                dec!(6),
+                dec!(1),
+            ));
+            assert_eq!(answered.fills, [], "{another_awaits}: booked once");
+
+            // Neither id needs the client order id any more: a late fill on the old one, and the
+            // next on the new.
+            state.update_from_trade(&fill(old_id.clone(), Side::Buy, dec!(1)));
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+            assert_eq!(open_position_ids(&state), vec![position_id.clone()]);
+            assert_eq!(state.position.quantity_signed(&position_id), dec!(3));
+            assert_eq!(
+                state.tear_sheet.fills_routed_by_fallback + state.tear_sheet.fills_unmatched,
+                0,
+                "{another_awaits}"
+            );
+        }
+    }
+
+    /// The same for an order the venue had named no id for, whose id an earlier fill taught.
+    #[test]
+    fn a_fill_on_an_amends_new_id_routes_though_a_fill_taught_the_old_one() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        state.orders.0.get_mut(&cid).expect("tracked").order.state =
+            ActiveOrderState::Open(Open::new(VenueOrderId::ClientAssigned, TIME, Decimal::ZERO));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+
+        state.update_from_trade(&fill_naming(new_id, &cid, Side::Buy, dec!(1)));
+
+        assert_eq!(open_position_ids(&state), vec![position_id]);
+    }
+
+    /// A fill on an amend's new venue order id that names no client order id parks while another
+    /// order awaits its own id. The amend's answer names the id, so it replays the fill into the
+    /// order's position and returns what it did, also when the amend left nothing to fill and so
+    /// retired the order.
+    #[test]
+    fn an_amend_answer_replays_the_fills_parked_for_its_new_id() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        for (quantity, retired) in [(dec!(6), false), (dec!(1), true)] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            send_amend(&mut state, &cid, &old_id, quantity);
+            await_another_open(&mut state);
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+            // Another order's, which this answer does not claim.
+            state.update_from_trade(&fill(OrderId::new("oid-other"), Side::Buy, dec!(5)));
+            assert_eq!(state.pending_fills.len(), 2, "precondition: parked");
+
+            let applied = state.update_from_amend_response(&amend_answered(
+                &cid,
+                (&old_id, &new_id),
+                quantity,
+                dec!(1),
+            ));
+
+            assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
+            assert_eq!(applied.fills[0].position_id, position_id);
+            assert_eq!(
+                state.pending_fills.len(),
+                1,
+                "{quantity}: the other's stays"
+            );
+            assert_eq!(open_position_ids(&state), vec![position_id.clone()]);
+            assert_eq!(state.orders.get(&cid).is_none(), retired, "{quantity}");
+            assert_eq!(
+                state.retired_routing.get(&new_id),
+                retired.then_some(&position_id),
+                "{quantity}"
+            );
+        }
+    }
+
+    /// A fill on the venue order id an order with an amend in flight still holds is that order's,
+    /// as one of a resting order is: with no position chosen for the order, it is booked under the
+    /// raw id and counted, not parked for a report that would never replay it.
+    #[test]
+    fn a_fill_on_the_held_id_of_an_order_being_amended_is_booked_not_parked() {
+        let (cid, old_id, _, _) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, None);
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        await_another_open(&mut state);
+
+        let applied = state.update_from_trade(&fill(old_id.clone(), Side::Buy, dec!(1)));
+
+        assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
+        assert!(state.pending_fills.is_empty());
+        assert_eq!(open_position_ids(&state), vec![PositionId::new(old_id.0)]);
+        assert_eq!(state.tear_sheet.fills_routed_by_fallback, 1);
+    }
+
+    /// A fill replayed for an order with no position chosen that has retired is booked under the
+    /// raw id and counted, though another order still awaits its venue order id: its own id is
+    /// known, so no report would replay it again.
+    #[test]
+    fn a_replayed_fill_of_a_retired_order_with_no_position_chosen_is_not_parked_again() {
+        let (cid, old_id, new_id, _) = amended_order();
+        // The answer that retires the order: to its open, and to an amend of it.
+        for amending in [false, true] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            if amending {
+                rest_order_at_exchange(&mut state, &cid, &old_id, None);
+                send_amend(&mut state, &cid, &old_id, dec!(1));
+            } else {
+                state.update_from_state_only_snapshot(Snapshot(&order(
+                    cid.clone(),
+                    OrderState::active(OpenInFlight::new(TIME_SENT)),
+                )));
+            }
+            await_another_open(&mut state);
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+            assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
+
+            let applied = if amending {
+                state.update_from_amend_response(&amend_answered(
+                    &cid,
+                    (&old_id, &new_id),
+                    dec!(1),
+                    dec!(1),
+                ))
+            } else {
+                state.update_from_state_only_snapshot(Snapshot(&order(
+                    cid.clone(),
+                    OrderState::inactive(Cancelled::new(new_id.clone(), TIME, Some(dec!(1)))),
+                )))
+            };
+
+            assert!(state.orders.get(&cid).is_none(), "{amending}: retired");
+            assert_eq!(
+                moves(&applied.fills),
+                [(dec!(1), dec!(0), dec!(1))],
+                "{amending}"
+            );
+            assert!(state.pending_fills.is_empty(), "{amending}");
+            assert_eq!(
+                open_position_ids(&state),
+                vec![PositionId::new(new_id.0.clone())]
+            );
+            assert_eq!(state.tear_sheet.fills_routed_by_fallback, 1, "{amending}");
+        }
+    }
+
+    /// An order cancelled behind its unanswered amend may still have been moved to a new id. The
+    /// answer to another order's cancel keeps the fills parked meanwhile, and the amend's answer
+    /// books them.
+    #[test]
+    fn an_amend_answer_behind_a_cancel_replays_the_fills_parked_for_its_new_id() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
+        let mut state =
+            cancel_sent_with_a_fill_parked(&other, &other_id, &PositionId::new("other-position"));
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        let held = Open::new(VenueOrderId::Assigned(old_id.clone()), TIME, Decimal::ZERO);
+        state.orders.0.get_mut(&cid).expect("tracked").order.state =
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(held), TIME_SENT, None));
+        state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+
+        state.update_from_cancel_response(&cancel_answered(&other, &other_id));
+        assert_eq!(state.pending_fills.len(), 1, "kept for the amend's answer");
+
+        let applied = state.update_from_amend_response(&amend_answered(
+            &cid,
+            (&old_id, &new_id),
+            dec!(6),
+            dec!(1),
+        ));
+        assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
+        assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+    }
+
+    /// An amend's answer drops the parked fills it leaves nothing to claim, refused or made, as a
+    /// cancel's answer does. While another order awaits its id, they stay.
+    #[test]
+    fn an_amend_answer_drops_the_parked_fills_nothing_can_claim() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let refused = OrderResponseAmend {
+            key: order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )
+            .key,
+            state: Err(OrderError::Rejected(ApiError::OrderRejected(
+                "refused".to_owned(),
+            ))),
+        };
+        let made = amend_answered(&cid, (&old_id, &new_id), dec!(6), dec!(0));
+        for answer in [refused, made] {
+            for another_awaits in [false, true] {
+                let mut state = instrument_state(OmsMode::Hedging);
+                rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+                send_amend(&mut state, &cid, &old_id, dec!(6));
+                state
+                    .pending_fills
+                    .push(fill(OrderId::new("oid-external"), Side::Buy, dec!(1)));
+                if another_awaits {
+                    await_another_open(&mut state);
+                }
+
+                let applied = state.update_from_amend_response(&answer);
+
+                assert_eq!(applied.fills, []);
+                assert_eq!(state.pending_fills.len(), usize::from(another_awaits));
+            }
+        }
+    }
+
+    /// While its amend is unanswered, an order takes a fill naming its client order id ahead of an
+    /// earlier order retired under the same one: the documented limit of a reused id.
+    #[test]
+    fn an_order_being_amended_takes_a_fill_ahead_of_a_retired_order_of_its_client_order_id() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        state
+            .retired_client_routing
+            .insert(cid.clone(), PositionId::new("position-old"));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+
+        state.update_from_trade(&fill_naming(new_id, &cid, Side::Buy, dec!(1)));
+
+        assert_eq!(open_position_ids(&state), vec![position_id]);
+    }
+
+    /// An amend answered with no venue order id, as Hyperliquid answers one of an untriggered
+    /// trigger order, leaves the order's new id to learn. The ids it was replaced from stay
+    /// indexed and do not count as learned, so a fill naming its client order id teaches it.
+    #[test]
+    fn a_fill_teaches_the_id_of_an_order_whose_amend_answer_named_none() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        let mut answer = amend_answered(&cid, (&old_id, &new_id), dec!(6), dec!(0));
+        if let Ok(amended) = &mut answer.state {
+            amended.open.id = VenueOrderId::ClientAssigned;
+        }
+        state.update_from_amend_response(&answer);
+
+        state.update_from_trade(&fill_naming(new_id.clone(), &cid, Side::Buy, dec!(1)));
+
+        assert_eq!(open_position_ids(&state), vec![position_id]);
+        assert_eq!(state.exchange_id_to_cid.get(&new_id), Some(&cid));
+    }
+
+    /// A report naming the new id that comes between a parked fill and the amend's answer replays
+    /// the fill, and the answer does not book it again.
+    #[test]
+    fn a_fill_replayed_by_a_report_of_the_new_id_is_not_replayed_by_the_amend_answer() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        await_another_open(&mut state);
+        state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+        assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
+
+        let report = OrderReport::state_only(order(
+            cid.clone(),
+            OrderState::active(Open::new(
+                VenueOrderId::Assigned(new_id.clone()),
+                TIME,
+                dec!(1),
+            )),
+        ))
+        .with_replaces(Replaces::new(old_id.clone()));
+        let reported = state.update_from_order_snapshot(Snapshot(&report));
+        let answered = state.update_from_amend_response(&amend_answered(
+            &cid,
+            (&old_id, &new_id),
+            dec!(6),
+            dec!(1),
+        ));
+
+        assert_eq!(moves(&reported.fills), [(dec!(1), dec!(0), dec!(1))]);
+        assert_eq!(answered.fills, []);
+        assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+    }
+
+    /// The answer to another order's cancel drops the parked fills nothing can claim. One that may
+    /// be on the new venue order id of an amend in flight is kept, and the amend's answer replays
+    /// it.
+    #[test]
+    fn a_cancel_answer_keeps_the_fills_an_amend_in_flight_may_claim() {
+        let (cid, old_id, new_id, position_id) = amended_order();
+        let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
+        let mut state =
+            cancel_sent_with_a_fill_parked(&other, &other_id, &PositionId::new("other-position"));
+        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+
+        state.update_from_cancel_response(&cancel_answered(&other, &other_id));
+        assert_eq!(state.pending_fills.len(), 1, "kept for the amend's answer");
+
+        state.update_from_amend_response(&amend_answered(
+            &cid,
+            (&old_id, &new_id),
+            dec!(6),
+            dec!(1),
+        ));
+        assert!(state.pending_fills.is_empty());
+        assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
     }
 
     /// An amend answer the order manager ignores, here one with no amend in flight, leaves its
