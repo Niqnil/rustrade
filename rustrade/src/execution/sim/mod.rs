@@ -5442,6 +5442,52 @@ mod tests {
         );
     }
 
+    /// Two timeframes close together, and an order is sent on the first. The second candle opened
+    /// before the order was sent, whichever timeframe it is of, so the order waits for the next.
+    #[tokio::test]
+    async fn a_market_order_sent_between_two_candles_of_one_instant_waits_for_the_next_bar() {
+        let lasting = |millis, mut timed: Timed<EngineEvent<DataKind>>| {
+            let EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                kind: DataKind::Candle(candle),
+                ..
+            })) = &mut timed.value
+            else {
+                panic!("not a candle: {timed:?}");
+            };
+            candle.period = Some(std::time::Duration::from_millis(millis));
+            timed
+        };
+        for (first, second) in [(5, 10), (10, 5)] {
+            let mut harness = Harness::with_config(
+                next_bar_config(0),
+                vec![
+                    lasting(
+                        first,
+                        candle(10, [dec!(95), dec!(105), dec!(90), dec!(100)]),
+                    ),
+                    lasting(
+                        second,
+                        candle(10, [dec!(50), dec!(105), dec!(50), dec!(100)]),
+                    ),
+                    lasting(5, candle(15, [dec!(102), dec!(110), dec!(98), dec!(108)])),
+                ],
+            );
+
+            assert_eq!(harness.next().await, Some("snapshot"));
+            assert_eq!(harness.next().await, Some("market"));
+
+            harness.clock.advance_to(at(10));
+            harness.send_open(dec!(100));
+
+            let events = harness.rest_events().await;
+            assert_eq!(
+                trade_prices(&events),
+                vec![dec!(102)],
+                "{first}ms before {second}ms"
+            );
+        }
+    }
+
     /// A market order still held when the source ends is answered as expired, so no request the
     /// runner accepted is left without an end.
     #[tokio::test]

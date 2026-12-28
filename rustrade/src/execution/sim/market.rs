@@ -290,7 +290,8 @@ impl VenueMarketUpdate for DataKind {
     /// Decided by the same rule the `Processor` keeps a candle by, so a candle it drops — one
     /// closing after its event's instant, or no newer than the one held — releases nothing. The
     /// exception is a candle dropped only because one of another timeframe closing at the same
-    /// instant came first: it is a bar of its own, and the venue leaves out what it repeats.
+    /// instant came first: it is a bar of its own, and the venue leaves out what it repeats. It
+    /// releases nothing either, since the venue was given a bar at that instant already.
     /// The bar's period is the candle's. One without a period is never held by a session gate.
     /// Its volume is the candle's, `None` where the candle carries none: unknown, not zero. So is
     /// its spread, which prices a market order held for this bar.

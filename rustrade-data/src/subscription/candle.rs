@@ -1414,8 +1414,9 @@ pub struct Candle {
     /// How long the candle's nominal period lasted, ending at
     /// [`close_time`](Self::close_time), or `None` when neither the feed nor the caller says.
     ///
-    /// It says when the candle began, and which timeframe it is of, so a consumer fed several
-    /// timeframes of one instrument can tell them apart. Every producer in this library sets it,
+    /// It says when the candle began, and so lets a consumer fed several timeframes of one
+    /// instrument tell them apart. A timeframe of whole months has no single period, since months
+    /// last 28 to 31 days. Every producer in this library sets it,
     /// and [`aggregate_candles`] sets it to its target. Build it with [`candle_period`] from the
     /// open and close instants.
     ///
@@ -1427,7 +1428,8 @@ pub struct Candle {
     /// # Serde contract
     ///
     /// An absent `period` key deserialises to `None`, so a candle written before this field
-    /// existed still loads. `None` serialises as `"period": null`, as for
+    /// existed still loads from a self-describing format, such as JSON. A positional one, such as
+    /// bincode, reads only the fields it wrote. `None` serialises as `"period": null`, as for
     /// [`volume`](Self::volume).
     pub period: Option<Duration>,
 }

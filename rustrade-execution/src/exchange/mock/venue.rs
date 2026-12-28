@@ -289,6 +289,10 @@ pub struct VenueInstrumentMarket {
     ///
     /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot), as nothing here is.
     matched: Option<Matched>,
+
+    /// The instant the last bar was observed at, as its caller gave it, or `None` before any was.
+    /// A second bar at that instant is not a next bar: see [`MarketOrderTiming::NextBar`].
+    bar_at: Option<Timestamp>,
 }
 
 /// The last trading an instrument's resting orders were matched against: up to when, and what
@@ -308,19 +312,48 @@ enum MatchedSource {
     Bar(Option<Duration>),
 }
 
-impl Matched {
-    /// Whether `bar`, which began at `began`, repeats trading already matched: it began before the
-    /// instant matched through, and something other than a bar of its own period reported that.
-    ///
-    /// Bars of one period follow one another, so an overlap between two of them is only in how
-    /// they are labelled: an hourly bar cut short by a session is still labelled an hour long. A
-    /// bar that does not say its period is never taken as a repeat, since when it began is not
-    /// known.
-    fn is_repeated_by(&self, bar: &MarketBar, began: Option<Timestamp>) -> bool {
-        bar.period.is_some()
-            && self.source != MatchedSource::Bar(bar.period)
-            && began.is_some_and(|began| began < self.through)
+impl MatchedSource {
+    /// Whether this is a bar of the timeframe a bar of `period` is of.
+    fn is_of_timeframe(self, period: Duration) -> bool {
+        matches!(self, Self::Bar(Some(matched)) if same_timeframe(matched, period))
     }
+}
+
+impl Matched {
+    /// Whether `bar`, which began at `began` and ends at `at`, repeats trading already matched.
+    ///
+    /// - After a print, it does if it began no later than the print: a bar holds its opening
+    ///   instant, so a print stamped there is one of its own.
+    /// - After a bar of another timeframe, it does if it began before that bar ended.
+    /// - After a bar of its own timeframe, it does only if it ends no later than that bar, which is
+    ///   that bar delivered again. Such bars follow one another, so any other overlap is only in
+    ///   how they are labelled: an hourly bar cut short by a session is still labelled an hour
+    ///   long.
+    ///
+    /// A bar that does not say its period is never taken as a repeat, since when it began is not
+    /// known.
+    fn is_repeated_by(&self, bar: &MarketBar, began: Option<Timestamp>, at: Timestamp) -> bool {
+        let (Some(period), Some(began)) = (bar.period, began) else {
+            return false;
+        };
+        match self.source {
+            MatchedSource::Print => began <= self.through,
+            source if source.is_of_timeframe(period) => at <= self.through,
+            MatchedSource::Bar(_) => began < self.through,
+        }
+    }
+}
+
+/// Whether bars of these two periods are of one timeframe: periods that are equal, or that differ
+/// only as calendar months do.
+///
+/// A bar of whole months lasts as long as its months, so one feed's bars vary by up to three days:
+/// 28 to 31 for a month, 90 to 92 for a quarter, 365 or 366 for a year. A shorter timeframe has
+/// one length.
+fn same_timeframe(a: Duration, b: Duration) -> bool {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let shorter = a.min(b);
+    a == b || (shorter >= DAY * 28 && a.max(b) - shorter <= DAY * 3)
 }
 
 impl VenueInstrumentMarket {
@@ -3892,6 +3925,7 @@ impl SimulatedVenue {
         observation: MarketObservation,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
+        let observed_at = time_exchange;
         let time_exchange = self.not_before_reached(time_exchange);
         // Charged before the snapshot is replaced, so a boundary this tick passed is valued at the
         // market as of that boundary rather than at a price observed after it.
@@ -3960,8 +3994,12 @@ impl SimulatedVenue {
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
+        // A bar at the instant of the last one, of another timeframe, opened before anything sent
+        // on that one arrived.
+        let next_bar = bar.filter(|_| entry.bar_at != Some(observed_at));
         if bar.is_some() {
             entry.bar = bar;
+            entry.bar_at = Some(observed_at);
         }
         if fresh {
             entry.fresh_at = Some(time_exchange);
@@ -3979,7 +4017,7 @@ impl SimulatedVenue {
         events.append(&mut self.sweep_expired(time_exchange));
         match self.market_order_timing {
             MarketOrderTiming::NextBar(price) => {
-                if let Some(bar) = bar {
+                if let Some(bar) = next_bar {
                     if self.bar_releases(&observation, matches) {
                         events.append(&mut self.release(
                             instrument,
@@ -4042,21 +4080,22 @@ impl SimulatedVenue {
         let previous = last.map(|last| (last.time_exchange, last.bar));
         let matched = last.and_then(|last| last.matched);
         let began = match bar.period {
-            // Bars of one period follow one another, however they are labelled: one whose label
+            // Bars of one timeframe follow one another, however they are labelled: one whose label
             // begins inside the bar before it begins where that one ended.
             Some(period) => session::bar_start(at, period).map(|began| {
                 matched
-                    .filter(|matched| matched.source == MatchedSource::Bar(bar.period))
+                    .filter(|matched| matched.source.is_of_timeframe(period))
                     .map_or(began, |matched| began.max(matched.through))
             }),
             None => previous.map(|(time, _)| time),
         };
-        let repeats = matched.is_some_and(|matched| matched.is_repeated_by(&bar, began));
+        let repeats = matched.is_some_and(|matched| matched.is_repeated_by(&bar, began, at));
         RestingBar {
             bar,
             began,
             repeats,
-            opens_session: self.opens_session(instrument, at, &bar, previous),
+            // Not looked up for a bar that is left out, which nothing asks it of.
+            opens_session: !repeats && self.opens_session(instrument, at, &bar, previous),
         }
     }
 
@@ -4121,7 +4160,7 @@ impl SimulatedVenue {
     /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
     /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing. `false`
-    /// for an option's bar with a price that is not positive, which `apply_market` drops. `false`
+    /// for a bar at the instant of the last one, which is not a next bar. `false` for an option's bar with a price that is not positive, which `apply_market` drops. `false`
     /// when the instant retires every order held on `instrument`, as `apply_market` does before it
     /// releases anything: an order whose deadline it reaches, and every order on an option expired
     /// at it.
@@ -4136,6 +4175,9 @@ impl SimulatedVenue {
     ) -> bool {
         if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
             || observation.bar.is_none()
+            || self
+                .market(instrument)
+                .is_some_and(|market| market.bar_at == Some(time_exchange))
         {
             return false;
         }
@@ -11046,14 +11088,14 @@ fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
 struct RestingBar {
     bar: MarketBar,
     /// When the bar began: its observation's instant less its [`period`](MarketBar::period), but
-    /// no earlier than the end of a bar of the same period matched just before it. For a bar of
+    /// no earlier than the end of a bar of the same timeframe matched just before it. For a bar of
     /// unknown length, the venue's previous observation of the instrument. `None` if neither says.
     began: Option<Timestamp>,
     /// Whether the bar repeats trading the resting orders were already matched against, so that
     /// it is no evidence for them: see [`Matched::is_repeated_by`].
     repeats: bool,
     /// Whether the bar is the first observation of a session of the instrument's calendar: see
-    /// [`SimulatedVenue::opens_session`].
+    /// [`SimulatedVenue::opens_session`]. `false` for a bar that [`repeats`](Self::repeats).
     opens_session: bool,
 }
 
@@ -19764,6 +19806,44 @@ mod tests {
         }
     }
 
+    /// A second bar at the instant of the last, of another timeframe, opened before an order sent
+    /// on the first. It neither fills the order nor, on a halted instrument, ends it.
+    #[test]
+    fn only_the_first_bar_of_an_instant_is_a_next_bar() {
+        let second = ohlc("50", "105", "50", "100");
+        let observation = |bar: MarketBar| {
+            MarketObservation::new(MarketSnapshot::from_last_price(Some(bar.close)))
+                .with_bar(Some(bar))
+        };
+        for state in [VenueTradingState::Trading, VenueTradingState::Halted] {
+            let mut venue = venue_holding(NextBarPrice::Open, "10000");
+            assert_eq!(
+                rested_open(&venue.open_order(ioc_buy("held", "1"))).filled_quantity,
+                Decimal::ZERO
+            );
+
+            let second = observation(second).with_trading(Some(state));
+            assert!(!venue.fills_ahead_of(&instrument_name(), &second, time(1)));
+            assert!(
+                venue
+                    .apply_market(&instrument_name(), second, time(1))
+                    .is_empty()
+            );
+            assert!(venue.account.orders().holds(&instrument_name()));
+        }
+
+        let mut venue = venue_holding(NextBarPrice::Open, "10000");
+        let _ = venue.open_order(ioc_buy("held", "1"));
+        assert!(feed_bar(&mut venue, 1, second).is_empty());
+        let next = ohlc("103", "106", "102", "105");
+        assert!(venue.fills_ahead_of(&instrument_name(), &observation(next), time(2)));
+        let prices = trades_in(&feed_bar(&mut venue, 2, next))
+            .iter()
+            .map(|trade| trade.price)
+            .collect::<Vec<_>>();
+        assert_eq!(prices, [d("103")]);
+    }
+
     #[test]
     fn a_market_order_held_for_the_next_bar_is_open_and_holds_its_cost_at_the_current_price() {
         let mut venue = venue_holding(NextBarPrice::Open, "10000");
@@ -20690,20 +20770,22 @@ mod tests {
 
         // Held for the next bar: any bar releases it, but nothing else does.
         let mut held = venue_holding(NextBarPrice::Open, "10000");
+        let next = time(2);
         assert!(
-            !held.fills_ahead_of(&instrument_name(), &fresh_bar, held.time_exchange()),
+            !held.fills_ahead_of(&instrument_name(), &fresh_bar, next),
             "nothing held yet"
         );
         let _ = held.open_order(ioc_buy("held", "1"));
-        assert!(held.fills_ahead_of(&instrument_name(), &fresh_bar, held.time_exchange()));
-        assert!(held.fills_ahead_of(&instrument_name(), &idle_bar, held.time_exchange()));
-        assert!(!held.fills_ahead_of(&instrument_name(), &tick, held.time_exchange()));
+        assert!(held.fills_ahead_of(&instrument_name(), &fresh_bar, next));
+        assert!(held.fills_ahead_of(&instrument_name(), &idle_bar, next));
+        assert!(!held.fills_ahead_of(&instrument_name(), &tick, next));
 
         // Both: only a bar something traded in releases it.
         let mut both = venue_holding_fresh_bars();
         let _ = both.open_order(gtc_buy("held", "1"));
-        assert!(both.fills_ahead_of(&instrument_name(), &fresh_bar, both.time_exchange()));
-        assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar, both.time_exchange()));
+        let next = both.time_exchange() + SignedDuration::from_secs(1);
+        assert!(both.fills_ahead_of(&instrument_name(), &fresh_bar, next));
+        assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar, next));
     }
 
     /// `apply_market` retires the held orders an instant expires before it releases the rest, so

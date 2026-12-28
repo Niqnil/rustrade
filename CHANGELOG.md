@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simulated margin account follows, without their configuration.
 - **`Candle::period` and `candle_period`** (`rustrade-data`, #1384): how long a candle lasted, so
   that candles of several timeframes can be told apart. Every historical client, stream and
-  `aggregate_candles` sets it. A candle stored without it still loads, as `None`.
+  `aggregate_candles` sets it. A candle stored without it still loads, as `None`, from a
+  self-describing format such as JSON.
   `MassiveAggregate` gains `start_timestamp`, which the period of a streamed candle comes from.
 
 ### Changed
@@ -22,10 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Code that builds a `Candle` with a struct literal adds `period`, from `candle_period` or `None`.
 - **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
   changes the results of some candle backtests:
-  - A candle outside its instrument's session fills no resting or held order, under a session
-    calendar. Every candle used to count as in the session.
+  - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
+    instrument's session fills no resting or held order. Every candle used to count as in the
+    session.
+  - Under a session calendar, a daily candle stamped after its session is taken as that session's
+    first. A resting order it opens beyond fills at the open, which used to fill at its limit.
   - After a gap in the candles, an order placed during the gap is tested against the next candle's
-    low and high. It used to be tested against its close alone.
+    low and high, as is an order that rested before the instrument's first candle. Both used to be
+    tested against its close alone.
 
 ### Fixed
 
@@ -35,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   candle beside a feed of trades could fill an order from a low that traded before the order
   arrived, and under `RestingLiquidity::Capped` its volume was given out again. When two candles of
   different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
-  first, but now warns, and the venue matches both.
+  first, but now warns, and the venue is given both. Only the first releases a market order held
+  under `MarketOrderTiming::NextBar`.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

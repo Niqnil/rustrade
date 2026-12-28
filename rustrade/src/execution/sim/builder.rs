@@ -128,7 +128,7 @@ impl SimVenueOptions {
     ///
     /// On a candle feed, a candle is in the session if any length of its
     /// [`period`](rustrade_data::subscription::candle::Candle::period) is, and one outside it fills
-    /// no resting or held order. A candle that does not say its period counts as in the session
+    /// no resting or held order, unless `when_closed` is [`ClosedSessionPolicy::Off`]. A candle that does not say its period counts as in the session
     /// whatever its instant, so it can fill one at any hour.
     #[must_use]
     pub fn with_session_calendar(

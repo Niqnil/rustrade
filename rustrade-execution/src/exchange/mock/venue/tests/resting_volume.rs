@@ -1223,6 +1223,100 @@ fn bars_of_one_period_that_overlap_by_label_are_all_matched() {
     assert_eq!(fills(&after), [fill("at-close", "1", "99")]);
 }
 
+/// A bar of `days`, as [`bar_of`].
+fn bar_of_days(days: u64, low: &str, volume: &str) -> MarketObservation {
+    bar_of(days * 86_400, low, volume)
+}
+
+/// Months, quarters and years vary in length, so bars of one such feed are not told apart by it.
+/// Labelled from its first trade, each begins inside the one before.
+#[test]
+fn calendar_bars_of_one_feed_that_overlap_by_label_are_all_matched() {
+    const DAY: i64 = 86_400;
+    for (first, second) in [(31, 28), (28, 31), (92, 90), (366, 365)] {
+        let mut venue = whole_volume_venue();
+        let _ = observe(&mut venue, bar_of_days(first, "97", "2"), time(400 * DAY));
+        let closes = time((400 + i64::try_from(second).unwrap() - 1) * DAY);
+        let next = observe(&mut venue, bar_of_days(second, "97", "3"), closes);
+        assert_eq!(
+            fills(&next),
+            [fill("buy", "3", "98")],
+            "{first} then {second} days"
+        );
+
+        // An order placed as the first closed counts the second's low.
+        let mut venue = venue_under(RestingFill::TradeThrough, capped("1"));
+        let _ = observe(&mut venue, bar_of_days(first, "99", "2"), time(400 * DAY));
+        let _ = rest(&mut venue, "at-close", Side::Buy, "1", "98");
+        let next = observe(&mut venue, bar_of_days(second, "97", "3"), closes);
+        assert_eq!(fills(&next), [fill("at-close", "1", "98")]);
+    }
+}
+
+#[test]
+fn periods_are_of_one_timeframe_if_equal_or_as_far_apart_as_months_are() {
+    let days = |days: u64| Duration::from_secs(days * 86_400);
+    let same = |a, b| {
+        assert_eq!(same_timeframe(a, b), same_timeframe(b, a), "{a:?}, {b:?}");
+        same_timeframe(a, b)
+    };
+    assert!(same(MINUTE, MINUTE));
+    assert!(!same(MINUTE, Duration::from_secs(59)));
+    assert!(same(days(28), days(31)));
+    assert!(!same(days(27), days(28)), "no month is so short");
+    assert!(!same(days(28), days(32)), "no two months differ so much");
+    assert!(!same(days(31), days(90)));
+}
+
+/// A bar holds its opening instant, so the print stamped there is one of its own, while the bar
+/// that ended there is not.
+#[test]
+fn a_print_at_a_bars_opening_instant_is_in_that_bar() {
+    let mut venue = whole_volume_venue();
+    let prints = observe(&mut venue, print("97", "3"), time(60));
+    assert_eq!(fills(&prints), [fill("buy", "3", "98")]);
+    let repeat = observe(&mut venue, bar_of(60, "97", "3"), time(120));
+    assert_eq!(fills(&repeat), []);
+}
+
+/// Two bars of one timeframe cannot end together, so the second is the first delivered again.
+#[test]
+fn a_bar_delivered_twice_is_matched_once() {
+    let mut venue = whole_volume_venue();
+    let _ = observe(&mut venue, bar_of(1, "99", "1"), time(59));
+    let _ = observe(&mut venue, bar_of(60, "97", "7"), time(60));
+    let first = observe(&mut venue, bar_of(1, "97", "3"), time(60));
+    assert_eq!(fills(&first), [fill("buy", "3", "98")]);
+    let again = observe(&mut venue, bar_of(1, "97", "3"), time(60));
+    assert_eq!(fills(&again), []);
+}
+
+/// The close of a bar left out is still the last price traded, which an order at rest is judged
+/// against on a feed with no book, unless a cap needs to know how much traded there.
+#[test]
+fn a_bar_left_out_still_fills_an_order_its_close_reached() {
+    let left_out = |close: &str| {
+        MarketObservation::new(traded(close)).with_bar(Some(
+            MarketBar::new(d("100"), d("100"), d("95"), d(close)).with_period(MINUTE),
+        ))
+    };
+    for (liquidity, close, expected) in [
+        (
+            RestingLiquidity::Unlimited,
+            "95",
+            vec![fill("buy", "1", "98")],
+        ),
+        (RestingLiquidity::Unlimited, "100", vec![]),
+        (capped("1"), "95", vec![]),
+    ] {
+        let mut venue = venue_under(RestingFill::TradeThrough, liquidity);
+        let _ = rest(&mut venue, "buy", Side::Buy, "1", "98");
+        let _ = observe(&mut venue, print("100", "1"), time(10));
+        let events = observe(&mut venue, left_out(close), time(60));
+        assert_eq!(fills(&events), expected, "{liquidity:?}, close {close}");
+    }
+}
+
 /// With no period there is no telling what the bar repeats, so it is matched as before.
 #[test]
 fn a_bar_with_no_period_is_matched_beside_prints() {

@@ -558,9 +558,8 @@ impl<InstrumentKey> DynamicStreams<InstrumentKey> {
     /// multiple intervals on one exchange (e.g. `Candles { Min1 }` + `Candles { Hour1 }`
     /// on `BinanceSpot`) merges them into this single per-exchange stream. Each distinct
     /// interval is a separate upstream WebSocket subscription (mind venue per-connection
-    /// stream limits at high symbol × interval fan-out). Because [`Candle`] carries no
-    /// `interval` field, a consumer mixing intervals must recover it from `close_time`
-    /// spacing or the originating subscription; if per-interval routing matters, use the
+    /// stream limits at high symbol × interval fan-out). A consumer mixing intervals tells
+    /// their candles apart by [`Candle::period`]; if per-interval routing matters, use the
     /// typed [`Streams`](crate::streams::Streams) builder with one
     /// [`StreamSelector`](crate::exchange::StreamSelector) per interval.
     pub fn select_candles(
@@ -574,7 +573,7 @@ impl<InstrumentKey> DynamicStreams<InstrumentKey> {
     /// [`SelectAll`](futures_util::stream::select_all::select_all).
     ///
     /// See [`select_candles`](Self::select_candles) for how multiple intervals on one
-    /// exchange are merged — the merged `Candle`s carry no `interval` to disambiguate them.
+    /// exchange are merged, and how to tell their candles apart.
     pub fn select_all_candles(
         &mut self,
     ) -> SelectAll<UnboundedReceiverStream<MarketStreamResult<InstrumentKey, Candle>>> {

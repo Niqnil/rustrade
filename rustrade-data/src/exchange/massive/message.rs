@@ -183,6 +183,7 @@ pub struct MassiveAggregate {
     #[serde(rename = "v", with = "rust_decimal::serde::float")]
     pub volume: Decimal,
     /// The window's start in milliseconds since the epoch, or `None` where the message has none.
+    /// One that is out of range gives a [`Candle`] with no period.
     #[serde(rename = "s", default)]
     pub start_timestamp: Option<i64>,
     /// The window's end in milliseconds since the epoch, exclusive: its start plus the interval.
@@ -339,7 +340,8 @@ impl MassiveKind for Candles {
             spread: None,
             period: aggregate
                 .start_timestamp
-                .and_then(|start| candle_period(millis_to_timestamp(start), close_time)),
+                .and_then(|start| Timestamp::from_millisecond(start).ok())
+                .and_then(|start| candle_period(start, close_time)),
         }
     }
 }
@@ -630,6 +632,24 @@ mod tests {
         assert_eq!(candle.kind.close, dec!(150.25));
         assert_eq!(candle.kind.volume, Some(dec!(1000)));
         assert_eq!(candle.kind.trade_count, None);
+    }
+
+    /// A start that is no instant leaves the period unknown, not measured from the epoch.
+    #[test]
+    fn an_aggregate_with_no_usable_start_has_no_period() {
+        for start in ["", r#""s":9223372036854775807,"#] {
+            let candle = only(transform::<MassiveServerStocks, _>(
+                &[("aapl", "usd")],
+                Candles {
+                    interval: CandleInterval::Min1,
+                },
+                &format!(
+                    r#"[{{"ev":"AM","sym":"AAPL","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1,{start}"e":1704067260000}}]"#
+                ),
+            ));
+
+            assert_eq!(candle.kind.period, None, "{start:?}");
+        }
     }
 
     /// Spot FX has no trade tape: Massive builds forex aggregates from quote updates, so `v` counts

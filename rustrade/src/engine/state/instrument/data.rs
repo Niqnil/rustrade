@@ -152,7 +152,8 @@ impl DefaultInstrumentMarketData {
     /// timeframe closing at the same instant came first.
     ///
     /// Both describe trading, and a simulated venue tells for itself what one repeats of the other.
-    /// A candle delivered twice has one period, and counts once.
+    /// The candle held counts once however often it is delivered. The other is not held, so it
+    /// counts each time, and the venue leaves out the repeat.
     pub(crate) fn counts_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
         self.takes_candle(candle, time_exchange) || self.shadows_candle(candle, time_exchange)
     }
@@ -669,10 +670,12 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                         period = ?candle.period,
                         kept = ?self.candle.and_then(|current| current.period),
                         dropped,
-                        "dropping candle: one of another timeframe closing at the same instant is \
-                         already held, and this state holds one candle. A strategy that needs both \
-                         must keep them in its own instrument state. This warning is rate-limited; \
-                         `dropped` is the running total for the process"
+                        "dropping candle from the market state: one of another timeframe closing \
+                         at the same instant is already held, and this state holds one candle. A \
+                         strategy that needs both must keep them in its own instrument state. A \
+                         simulated venue keeps a state of this kind too, so it also logs this, \
+                         though its orders are matched against both. This warning is \
+                         rate-limited; `dropped` is the running total for the process"
                     );
                 }
             }
