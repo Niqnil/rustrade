@@ -47,6 +47,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, VecDeque},
     pin::Pin,
+    sync::{Mutex, PoisonError},
     task::{Context, Poll},
 };
 use tracing::info;
@@ -297,8 +298,8 @@ impl Ord for ScheduledEvent {
 }
 
 /// Default [`SimRunner::with_feedback_limit`]: account deliverables emitted with no intervening
-/// source event or venue deadline before a run is abandoned as a feedback cycle (see
-/// [`RustradeError::SimFeedbackLoop`]).
+/// source event, venue feed event or venue deadline before a run is abandoned as a feedback cycle
+/// (see [`RustradeError::SimFeedbackLoop`]).
 ///
 /// Generous enough that no realistic strategy reaches it — it allows roughly three thousand orders
 /// opened simultaneously against one market event — and small enough that a runaway is reported in
@@ -308,8 +309,9 @@ impl Ord for ScheduledEvent {
 /// A tick that crosses many resting orders at once emits three deliverables per fill, so around
 /// three thousand simultaneous fills reach this limit too. The budget is per source event —
 /// `since_source` is reset when a source event is returned, *before* that event is routed to the
-/// venues, and when a venue is woken at its own deadline — so the accounting is right, but a run abandoned this way is reporting a wide book
-/// rather than the feedback cycle [`RustradeError::SimFeedbackLoop`] names. Raise the limit with
+/// venues, when a venue feed event is, and when a venue is woken at its own deadline — so the
+/// accounting is right, but a run abandoned this way is reporting a wide book rather than the
+/// feedback cycle [`RustradeError::SimFeedbackLoop`] names. Raise the limit with
 /// [`SimRunner::with_feedback_limit`] if that is the case.
 ///
 /// # Booking a request does not spend from it
@@ -537,16 +539,22 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   deciding on a bar's close trades against a venue already at that instant.
 /// - **The venues still see the source's market data.** A bar that repeats trading a venue already
 ///   matched is left out for resting orders, as for any two feeds of one instrument. Where the
-///   venue feed has nothing over a whole bar, the bar is matched itself, and a warning says so. A
-///   gap shorter than the bar is not filled in: nothing is matched there, and a warning says so if
-///   the bar reached prices the venue feed never showed.
+///   venue feed has nothing over a whole bar, the bar is matched itself, and a warning says so,
+///   as one does where the venue feed begins on an instrument only after the source. A gap shorter
+///   than the bar is not filled in: nothing is matched there, and a warning says so if the bar
+///   reached prices the venue feed never showed. The warnings compare the bar with the trading
+///   since the bar before it, for up to eight timeframes of an instrument.
+/// - **Only bars are recognised as repeats.** A trade in both feeds is matched twice, so leave
+///   trades out of the source on an instrument whose venue feed holds the same trading.
 /// - **A source bar on an instrument the feed covers must have a period.** Without one, a venue
 ///   cannot tell what it repeats, and could fill an order from a price that traded before it
 ///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
 /// - **The session is the source's.** An event before the session start is left out, and none is
 ///   drawn after the source's last event, so adding a feed moves neither end of the run.
-/// - **A feed of quotes alone is not trading.** A venue then matches an order against the quotes
-///   and also against the source's bars.
+/// - **Quotes are not trading, and nor are trades beside them,** unless the venue models the queue
+///   ([`QueueModel::Displayed`](rustrade_execution::fill::QueueModel::Displayed)). A venue then
+///   matches an order against the quotes and also against the source's bars. A feed of trades with
+///   no quotes is trading.
 /// - **Trades alone do not release a market order held for a next bar** (see
 ///   [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar)): it
 ///   waits for a bar of either feed. The first bar at an instant releases it, which is the venue
@@ -646,11 +654,11 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// round trip is zero, schedules that fill at the instant of the request that provoked it. The
 /// account event then outranks every later source event forever: simulated time never advances and
 /// the source is never drawn again. At most [`with_feedback_limit`](Self::with_feedback_limit)
-/// account deliverables are therefore emitted with no intervening source event or venue deadline,
-/// after which the run is abandoned with [`RustradeError::SimFeedbackLoop`], readable via
-/// [`error`](Self::error). The same budget also stops a cycle whose simulated time does advance,
-/// once that many deliverables fall before the next source event: a strategy answering each fill
-/// with several orders, or trading on its own fills through a long gap in the data.
+/// account deliverables are therefore emitted with no intervening source event, venue feed event or
+/// venue deadline, after which the run is abandoned with [`RustradeError::SimFeedbackLoop`],
+/// readable via [`error`](Self::error). The same budget also stops a cycle whose simulated time
+/// does advance, once that many deliverables fall before the next of those: a strategy answering
+/// each fill with several orders, or trading on its own fills through a long gap in the data.
 ///
 /// # Panics
 /// Panics if a venue reports an account event or response whose exchange, asset or instrument is
@@ -678,9 +686,20 @@ where
     terminated: bool,
 }
 
-/// A venue feed as [`SimRunner`] holds it. Boxed, so that a runner without one has no type to name
-/// for it.
-type VenueFeed<MarketKind> = futures::stream::Peekable<
+/// A venue feed as [`SimRunner`] holds it.
+///
+/// Never locked: a feed need only be [`Send`], and the [`Mutex`], reached through the runner's own
+/// `&mut`, is what leaves the runner [`Sync`] whatever its feed is.
+struct VenueFeed<MarketKind>(Mutex<PeekableFeed<MarketKind>>);
+
+impl<MarketKind> VenueFeed<MarketKind> {
+    fn get_mut(&mut self) -> &mut PeekableFeed<MarketKind> {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A venue feed, one event ahead. Boxed, so that a runner without one has no type to name for it.
+type PeekableFeed<MarketKind> = futures::stream::Peekable<
     Pin<
         Box<
             dyn Stream<Item = Result<MarketStreamEvent<InstrumentIndex, MarketKind>, RustradeError>>
@@ -775,8 +794,8 @@ where
         }
     }
 
-    /// Set how many account deliverables may be emitted with no intervening source event or venue
-    /// deadline before the run is abandoned as a feedback cycle. Defaults to
+    /// Set how many account deliverables may be emitted with no intervening source event, venue
+    /// feed event or venue deadline before the run is abandoned as a feedback cycle. Defaults to
     /// [`DEFAULT_FEEDBACK_LIMIT`].
     ///
     /// A cycle paced by a venue's own deadlines is not reported, because each wake-up starts the
@@ -802,12 +821,14 @@ where
     /// the runner is first polled. See `# A venue feed` in the type's documentation.
     ///
     /// `feed` must be ascending by
-    /// [`time_exchange`](rustrade_data::event::MarketEvent::time_exchange). It is read lazily, one
-    /// event ahead. A [`Reconnecting`](MarketStreamEvent::Reconnecting) in it is ignored: a gap in
-    /// the feed leaves the venues with the source's data, rather than marking their market stale.
+    /// [`time_exchange`](rustrade_data::event::MarketEvent::time_exchange), which is checked from
+    /// the session start on. It is read lazily, one event ahead. What comes before the session is
+    /// read all the same, to be left out, so a long feed is best started near it. A
+    /// [`Reconnecting`](MarketStreamEvent::Reconnecting) in it is ignored: a gap in the feed leaves
+    /// the venues with the source's data, rather than marking their market stale.
     ///
     /// The run is abandoned, with the reason in [`error`](Self::error), when:
-    /// - the feed yields an error, or an event stamped before the one ahead of it
+    /// - the feed yields an error, or, in the session, an event stamped before the one ahead of it
     ///   ([`VenueFeedError::NotAscending`]);
     /// - the source has a bar with no period on an instrument the feed covers
     ///   ([`VenueFeedError::BarWithoutPeriod`]);
@@ -821,7 +842,9 @@ where
             + 'static,
     {
         self.core.venue_feed.supply();
-        self.venue_feed = Some(futures::StreamExt::peekable(Box::pin(feed)));
+        self.venue_feed = Some(VenueFeed(Mutex::new(futures::StreamExt::peekable(
+            Box::pin(feed),
+        ))));
         self
     }
 
@@ -923,7 +946,7 @@ where
                 // The venue feed is weighed against the source only once the source has a next
                 // event, so nothing is drawn from it after the source ends.
                 if let Some(feed) = this.venue_feed.as_mut() {
-                    match poll_venue_feed(feed, core, cx) {
+                    match poll_venue_feed(feed.get_mut(), core, cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(time)) => {
                             feed_leads = time
@@ -970,7 +993,7 @@ where
                 // The peeked item is buffered, so this returns it synchronously, and
                 // `poll_venue_feed` left nothing but a market event at the front.
                 if let Poll::Ready(Some(Ok(MarketStreamEvent::Item(event)))) =
-                    Pin::new(feed).poll_next(cx)
+                    Pin::new(feed.get_mut()).poll_next(cx)
                 {
                     if let Err(error) = core.venue_feed.advance(event.time_exchange) {
                         return abandon_run(core, this.error, this.terminated, error.into());
@@ -1029,10 +1052,22 @@ where
     Poll::Ready(None)
 }
 
+/// A runner can be shared between threads if its source can, whatever its venue feed is.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<
+        SimRunner<
+            futures::stream::Empty<Timed<EngineEvent<rustrade_data::event::DataKind>>>,
+            rustrade_data::event::DataKind,
+        >,
+    >();
+};
+
 /// The instant of `feed`'s next event to give the venues, or `None` once it has ended, dropping
 /// what comes before it that is not one: a reconnect, or an event before the session start.
 fn poll_venue_feed<MarketKind>(
-    feed: &mut VenueFeed<MarketKind>,
+    feed: &mut PeekableFeed<MarketKind>,
     core: &mut SimCore<MarketKind>,
     cx: &mut Context<'_>,
 ) -> Poll<Result<Option<Timestamp>, RustradeError>>
@@ -1113,8 +1148,8 @@ where
     pub(crate) seeding: VecDeque<EngineEvent<MarketKind>>,
     /// Ceiling on `since_source`. See [`SimRunner::with_feedback_limit`].
     pub(crate) feedback_limit: usize,
-    /// Account deliverables emitted since the last source event or venue wake-up, or since the
-    /// source was exhausted.
+    /// Account deliverables emitted since the last source event, venue feed event or venue wake-up,
+    /// or since the source was exhausted.
     ///
     /// The seeding snapshots are not charged against it: they are bounded by the venue count and
     /// precede any feedback there could be.
@@ -1333,24 +1368,29 @@ where
             &mut self.wakeups,
             event,
         )?;
-        self.venue_feed
-            .record(event.instrument, &applied.observation, applied.reached);
+        self.venue_feed.record(
+            event.instrument,
+            event.time_exchange,
+            &applied.observation,
+            applied.reached,
+            applied.takes_print,
+        );
 
         Ok(())
     }
 
-    /// Checks a source event about to be routed against the venue feed: see
-    /// [`VenueFeedLog::judge`]. Does nothing for an instrument the feed has not covered.
+    /// Checks a source event about to be routed against the venue feed, if there is one: see
+    /// [`VenueFeedLog::judge`].
     pub(crate) fn judge_against_venue_feed(
         &mut self,
         event: &EngineEvent<MarketKind>,
     ) -> Result<(), VenueFeedError> {
+        if !self.venue_feed.is_supplied() {
+            return Ok(());
+        }
         let EngineEvent::Market(MarketStreamEvent::Item(event)) = event else {
             return Ok(());
         };
-        if !self.venue_feed.covers(event.instrument) {
-            return Ok(());
-        }
         // Read against an empty state, not the one folded so far: that one drops a bar with no
         // period closing where the feed's last did, which is the very bar to report.
         match MarketKind::bar(&MarketKind::State::default(), event) {
@@ -1511,6 +1551,9 @@ struct Applied {
     observation: MarketObservation,
     /// Whether any venue lists the instrument.
     reached: bool,
+    /// Whether that venue takes a trade print as evidence for resting orders. See
+    /// [`SimulatedVenue::takes_print`].
+    takes_print: bool,
 }
 
 /// Folds one market event into its instrument's state, hands it to every venue listing the
@@ -1530,6 +1573,7 @@ where
     let observation = market::observe(state, event);
     let mut routed = Routed::Now;
     let mut reached = false;
+    let mut takes_print = false;
 
     for (exchange, slot) in venues.iter_mut() {
         // The index holds every exchange's instruments, so a name lookup alone would succeed for
@@ -1543,6 +1587,7 @@ where
         };
 
         reached = true;
+        takes_print |= slot.venue.takes_print(&observation.snapshot);
 
         // Cloned because `apply_market` keys on the owned name; the map borrow ends here.
         let name = name.clone();
@@ -1577,6 +1622,7 @@ where
         routed,
         observation,
         reached,
+        takes_print,
     })
 }
 
@@ -6297,6 +6343,42 @@ mod tests {
         harness.send_limit(dec!(97));
         assert_eq!(trades(&harness.rest_events().await), [(dec!(97), 120)]);
         assert_eq!(harness.runner.error(), None);
+    }
+
+    /// A trade beside quotes is evidence for an order only where the venue models the queue.
+    /// Elsewhere the strategy's bar over it is matched itself, at the bar's own instant.
+    #[tokio::test]
+    async fn trades_beside_quotes_fill_an_order_only_where_the_queue_is_modelled() {
+        use rustrade_data::{books::Level, subscription::book::OrderBookL1};
+        use rustrade_execution::fill::QueueModel;
+
+        for (queue, filled_at) in [(QueueModel::Displayed, 80), (QueueModel::default(), 120)] {
+            let quote = Timed::new(
+                EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                    time_exchange: at(70_000),
+                    time_received: at(70_000),
+                    exchange: EXCHANGE,
+                    instrument: instrument_key(),
+                    kind: DataKind::OrderBookL1(OrderBookL1 {
+                        last_update_time: at(70_000),
+                        best_bid: Some(Level::new(dec!(99), dec!(1))),
+                        best_ask: Some(Level::new(dec!(101), dec!(1))),
+                    }),
+                })),
+                at(70_000),
+            );
+            let mut harness = Harness::with_config(
+                config(0).with_resting_queue(queue),
+                vec![minute(60, FLAT), minute(120, DIP)],
+            )
+            .with_feed(feed_items(vec![quote, market(80_000, dec!(95))]));
+            harness.open_session().await;
+            harness.send_limit(dec!(97));
+            let events = harness.rest_events().await;
+            assert_eq!(trades(&events), [(dec!(97), filled_at)], "{queue:?}");
+            let taken = harness.runner.core.venue_feed.has_prints(instrument_key());
+            assert_eq!(taken, queue == QueueModel::Displayed, "{queue:?}");
+        }
     }
 
     /// The session is the source's at both ends, and a gap the feed reports changes nothing.

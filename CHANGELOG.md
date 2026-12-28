@@ -21,9 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one-second bars or trades beside a strategy's hourly bars. Any `BacktestMarketData` serves. Orders
   fill at the feed's instants, and the strategy is shown the fills but never the feed.
   `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
-  has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. A run
-  fails with the new `RustradeError::VenueFeed` if the feed is out of order or reaches no venue, or
-  if the strategy's data has a bar with no period on an instrument the feed covers.
+  has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
+  every bar beside a feed of quotes, with or without trades, unless the venue models the queue
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed` if the feed is out
+  of order or reaches no venue, or if the strategy's data has a bar with no period on an instrument
+  the feed covers.
+  - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
+    an arm for `VenueFeed`.
+  - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue takes a trade print
+    beside the book it leaves as evidence for resting orders.
 
 ### Changed
 

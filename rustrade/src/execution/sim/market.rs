@@ -83,6 +83,10 @@ pub trait VenueMarketUpdate: Sized {
     /// or has already seen must answer `None`: a candle closing after its own event's instant, or
     /// one sent a second time, is not a next bar.
     ///
+    /// Beside a [venue feed](super::SimRunner#a-venue-feed) it is also asked against a default
+    /// state, to read the bar's period and range. It must answer with the bar `event` carries
+    /// there too, or a bar with no period goes unreported.
+    ///
     /// # Default body
     ///
     /// `None`: a kind with no bars. A venue configured for `NextBar` then rejects every market

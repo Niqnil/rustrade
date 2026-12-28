@@ -16,7 +16,8 @@ use rustrade_instrument::instrument::InstrumentIndex;
 /// both.
 ///
 /// # Caller obligations
-/// The stream must be ascending by `time_exchange`. One that is not aborts the backtest.
+/// The stream must be ascending by `time_exchange`. One that is not aborts the backtest, unless
+/// the disorder is before the session start, where events are read only to be left out.
 ///
 /// # Failure model
 /// An `Err` item aborts the backtest, as one from the market data does: carrying on without the

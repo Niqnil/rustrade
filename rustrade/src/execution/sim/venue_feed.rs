@@ -18,6 +18,10 @@ static BARS_WITHOUT_FEED: AtomicU64 = AtomicU64::new(0);
 /// is logged on the 1st, 2nd, 4th, 8th … only.
 static BARS_BEYOND_FEED: AtomicU64 = AtomicU64::new(0);
 
+/// How many of the strategy's timeframes are followed at once on one instrument. Bars cut by volume
+/// or by trade count each have a length of their own, so the list must not grow with the run.
+const MAX_TIMEFRAMES: usize = 8;
+
 /// Why a simulation could not use the venue feed it was given.
 ///
 /// `#[non_exhaustive]`: a later check adds a variant without a breaking change.
@@ -68,6 +72,8 @@ pub(super) struct VenueFeedLog {
     last: Option<Timestamp>,
     /// The instruments the feed has given a venue something on.
     covered: fnv::FnvHashMap<InstrumentIndex, Covered>,
+    /// The strategy's bars on the instruments it has not.
+    uncovered: fnv::FnvHashMap<InstrumentIndex, Uncovered>,
     /// How many events were stamped before the session start.
     early: u64,
     /// How many events name an instrument no venue lists.
@@ -81,10 +87,38 @@ struct Covered {
     longest_bar: Option<Duration>,
     /// Whether the feed's bars were reported as no finer than the strategy's.
     reported_coarse: bool,
-    /// The lowest and highest price the feed has traded at since the strategy's last bar of each
-    /// period, or `None` where it has shown no trading since. One entry per timeframe the strategy
-    /// reads, since a bar of one says nothing about where a bar of another began.
-    traded: Vec<(Duration, Option<(Decimal, Decimal)>)>,
+    /// The instant of the feed's last trades, and the range they traded in.
+    last_prints: Option<(Timestamp, Range)>,
+    /// What the feed has traded at since the strategy's last bar of each period, for the
+    /// [`MAX_TIMEFRAMES`] whose last bars are the latest.
+    timeframes: Vec<Timeframe>,
+}
+
+/// The lowest and the highest price traded.
+type Range = (Decimal, Decimal);
+
+/// What the feed has traded at since the strategy's last bar of one period.
+#[derive(Debug)]
+struct Timeframe {
+    period: Duration,
+    /// The instant of that last bar.
+    since: Timestamp,
+    /// `None` where the feed has shown no trading since.
+    traded: Option<Range>,
+}
+
+/// The strategy's bars on an instrument the feed has not yet covered.
+#[derive(Debug)]
+struct Uncovered {
+    /// The instant of the first, before which there is no order to match.
+    first: Timestamp,
+    /// How many came after it.
+    later: u64,
+}
+
+/// `traded`, widened to hold `more`.
+fn widened(traded: Option<Range>, more: Range) -> Range {
+    traded.map_or(more, |(low, high)| (low.min(more.0), high.max(more.1)))
 }
 
 /// How a strategy bar fits what the feed has shown. The default is a bar with nothing to report.
@@ -113,6 +147,19 @@ impl VenueFeedLog {
         self.supplied = true;
     }
 
+    /// Whether a feed was given.
+    pub(super) fn is_supplied(&self) -> bool {
+        self.supplied
+    }
+
+    /// Whether the feed has shown a trade on `instrument` that its venue took as evidence.
+    #[cfg(test)]
+    pub(super) fn has_prints(&self, instrument: InstrumentIndex) -> bool {
+        self.covered
+            .get(&instrument)
+            .is_some_and(|covered| covered.last_prints.is_some())
+    }
+
     /// Whether an event at `time` comes before the session starting at `start`, and so is to be
     /// left out. Counts it if it does.
     pub(super) fn skips(&mut self, time: Timestamp, start: Timestamp) -> bool {
@@ -137,12 +184,15 @@ impl VenueFeedLog {
         }
     }
 
-    /// Records an event of the feed on `instrument` which `reached` a venue, or none.
+    /// Records an event of the feed on `instrument` at `time` which `reached` a venue, or none.
+    /// `takes_print` is whether the venue takes a trade in it as evidence for resting orders.
     pub(super) fn record(
         &mut self,
         instrument: InstrumentIndex,
+        time: Timestamp,
         observation: &MarketObservation,
         reached: bool,
+        takes_print: bool,
     ) {
         if !reached {
             self.unlisted += 1;
@@ -158,26 +208,38 @@ impl VenueFeedLog {
 
         let covered = match self.covered.entry(instrument) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Covered::default()),
+            Entry::Vacant(entry) => {
+                if let Some(Uncovered { later: bars, .. }) = self.uncovered.remove(&instrument)
+                    && bars > 0
+                {
+                    warn!(
+                        instrument = instrument.index(),
+                        %time,
+                        bars,
+                        "the venue feed begins on an instrument after the strategy's bars do - \
+                         orders were matched against those bars themselves until now"
+                    );
+                }
+                entry.insert(Covered::default())
+            }
         };
         let bar = observation.bar;
         covered.longest_bar = covered.longest_bar.max(bar.and_then(|bar| bar.period));
 
-        let traded = bar
-            .map(|bar| (bar.low, bar.high))
-            .or_else(|| observation.trade.map(|trade| (trade.price, trade.price)));
-        if let Some((low, high)) = traded {
-            for (_, range) in &mut covered.traded {
-                *range = Some(range.map_or((low, high), |(lowest, highest)| {
-                    (lowest.min(low), highest.max(high))
-                }));
+        let print = observation
+            .trade
+            .filter(|_| takes_print)
+            .map(|trade| (trade.price, trade.price));
+        if let Some(print) = print {
+            let at_once = covered.last_prints.filter(|(at, _)| *at == time);
+            covered.last_prints = Some((time, widened(at_once.map(|(_, range)| range), print)));
+        }
+
+        if let Some(traded) = bar.map(|bar| (bar.low, bar.high)).or(print) {
+            for timeframe in &mut covered.timeframes {
+                timeframe.traded = Some(widened(timeframe.traded, traded));
             }
         }
-    }
-
-    /// Whether the feed has given a venue anything on `instrument`.
-    pub(super) fn covers(&self, instrument: InstrumentIndex) -> bool {
-        self.covered.contains_key(&instrument)
     }
 
     /// Checks `bar`, which the strategy's feed has on `instrument` at `time`, against what the
@@ -208,8 +270,9 @@ impl VenueFeedLog {
                         %time,
                         period = ?bar.period,
                         total,
-                        "the venue feed shows no trading over a strategy bar - orders are matched \
-                         against the bar itself"
+                        "the venue feed has no trading to match resting orders against over a \
+                         strategy bar - they are matched against the bar itself. Trades beside \
+                         quotes count only under QueueModel::Displayed"
                     );
                 }
             }
@@ -225,7 +288,7 @@ impl VenueFeedLog {
                         feed_high = %high,
                         total,
                         "a strategy bar reached prices the venue feed never showed - the feed may \
-                         have a gap inside the bar, where no order is matched"
+                         have a gap inside the bar, which the bar does not fill in"
                     );
                 }
             }
@@ -242,6 +305,13 @@ impl VenueFeedLog {
         bar: &MarketBar,
     ) -> Result<Fit, VenueFeedError> {
         let Some(covered) = self.covered.get_mut(&instrument) else {
+            let bars = self.uncovered.entry(instrument).or_insert(Uncovered {
+                first: time,
+                later: 0,
+            });
+            if bars.first < time {
+                bars.later += 1;
+            }
             return Ok(Fit::default());
         };
         let Some(period) = bar.period else {
@@ -253,22 +323,55 @@ impl VenueFeedLog {
             .filter(|longest| *longest >= period && !covered.reported_coarse);
         covered.reported_coarse |= no_finer.is_some();
 
-        let shown = match covered.traded.iter_mut().find(|(of, _)| *of == period) {
-            Some((_, range)) => match range.take() {
-                // A bar that says nothing traded in it is one the feed is right to show nothing of.
-                _ if bar.volume == Some(Decimal::ZERO) => Shown::Enough,
-                None => Shown::Nothing,
-                Some((low, high)) if bar.low < low || high < bar.high => {
-                    Shown::Within { low, high }
-                }
-                Some(_) => Shown::Enough,
-            },
+        let timeframes = &mut covered.timeframes;
+        let own = timeframes.iter().position(|of| of.period == period);
+        if own.is_some_and(|own| timeframes[own].since == time) {
+            // The same bar again, which the venues leave out.
+            return Ok(Fit {
+                no_finer,
+                shown: Shown::Enough,
+            });
+        }
+
+        // What the feed traded at since this bar began. The last bar of any period to end there
+        // says so exactly, which also serves bars that vary in length, as months do. Otherwise the
+        // last bar of its own period does, across a closed session.
+        let began = time.checked_sub(period).ok();
+        let traded = timeframes
+            .iter()
+            .find(|of| Some(of.since) == began)
+            .or(own.map(|own| &timeframes[own]))
+            .map(|of| of.traded);
+        let shown = match traded {
+            // A bar that says nothing traded in it is one the feed is right to show nothing of.
+            _ if bar.volume == Some(Decimal::ZERO) => Shown::Enough,
             // The first bar of this timeframe: the feed may have begun inside it.
-            None => {
-                covered.traded.push((period, None));
-                Shown::Enough
+            None => Shown::Enough,
+            Some(None) => Shown::Nothing,
+            Some(Some((low, high))) if bar.low < low || high < bar.high => {
+                Shown::Within { low, high }
             }
+            Some(Some(_)) => Shown::Enough,
         };
+
+        let next = Timeframe {
+            period,
+            since: time,
+            // A bar holds its opening instant, so a trade at this one is the next bar's.
+            traded: covered
+                .last_prints
+                .filter(|(at, _)| *at == time)
+                .map(|(_, range)| range),
+        };
+        let replaced = own.or_else(|| {
+            // The timeframe whose last bar is the oldest.
+            (timeframes.len() == MAX_TIMEFRAMES)
+                .then(|| (0..timeframes.len()).min_by_key(|&of| timeframes[of].since))?
+        });
+        match replaced {
+            Some(replaced) => timeframes[replaced] = next,
+            None => timeframes.push(next),
+        }
         Ok(Fit { no_finer, shown })
     }
 
@@ -310,11 +413,22 @@ mod tests {
             .with_trade(Some(MarketTrade::new(price)))
     }
 
+    /// Records an event of the feed at `secs`, on a venue that takes its prints as evidence.
+    fn fed(log: &mut VenueFeedLog, secs: i64, observation: MarketObservation) {
+        log.record(BTC, at(secs), &observation, true, true);
+    }
+
+    /// What the feed showed over the strategy's bar of `period`, from 100 to 100, at `secs`.
+    fn shown(log: &mut VenueFeedLog, secs: i64, period: Duration) -> Shown {
+        let bar = bar(dec!(100), dec!(100), period);
+        log.fit(BTC, at(secs), &bar).unwrap().shown
+    }
+
     /// A log whose feed has begun, and which has seen the strategy's first hourly bar.
     fn begun() -> VenueFeedLog {
         let mut log = VenueFeedLog::default();
         log.supply();
-        log.record(BTC, &observed(bar(dec!(90), dec!(110), SECOND)), true);
+        fed(&mut log, 1, observed(bar(dec!(90), dec!(110), SECOND)));
         assert_eq!(
             log.fit(BTC, at(3600), &bar(dec!(1), dec!(999), HOUR)),
             Ok(Fit::default()),
@@ -335,7 +449,8 @@ mod tests {
     fn events_on_instruments_no_venue_lists_are_warned_about_once() {
         let mut log = VenueFeedLog::default();
         for (event, warned) in [(1, 1), (2, 0)] {
-            let ((), logged) = capture(|| log.record(BTC, &printed(dec!(1)), false));
+            let ((), logged) =
+                capture(|| log.record(BTC, at(event), &printed(dec!(1)), false, true));
             assert_eq!(logged.len(), warned, "event {event}");
         }
         assert_eq!(log.unlisted, 2);
@@ -344,11 +459,14 @@ mod tests {
     #[test]
     fn a_bar_is_compared_with_the_range_the_feed_traded_over_it() {
         let mut log = begun();
-        log.record(BTC, &observed(bar(dec!(98), dec!(101), SECOND)), true);
-        log.record(BTC, &printed(dec!(97)), true);
-        log.record(BTC, &printed(dec!(103)), true);
-        let shown = |log: &mut VenueFeedLog, low, high| {
-            log.fit(BTC, at(7200), &bar(low, high, HOUR)).unwrap().shown
+        fed(&mut log, 3601, observed(bar(dec!(98), dec!(101), SECOND)));
+        fed(&mut log, 3602, printed(dec!(97)));
+        fed(&mut log, 3603, printed(dec!(103)));
+        let mut hour = 1;
+        let mut shown = |log: &mut VenueFeedLog, low, high| {
+            hour += 1;
+            let bar = bar(low, high, HOUR);
+            log.fit(BTC, at(hour * 3600), &bar).unwrap().shown
         };
         assert_eq!(shown(&mut log, dec!(97), dec!(103)), Shown::Enough);
         assert_eq!(
@@ -361,8 +479,11 @@ mod tests {
             low: dec!(100),
             high: dec!(100),
         };
-        for (low, high) in [(dec!(99), dec!(100)), (dec!(100), dec!(101))] {
-            log.record(BTC, &printed(dec!(100)), true);
+        for (at, low, high) in [
+            (3 * 3600 + 1, dec!(99), dec!(100)),
+            (4 * 3600 + 1, dec!(100), dec!(101)),
+        ] {
+            fed(&mut log, at, printed(dec!(100)));
             assert_eq!(shown(&mut log, low, high), within);
         }
     }
@@ -371,29 +492,131 @@ mod tests {
     fn each_timeframe_the_strategy_reads_is_compared_on_its_own() {
         let mut log = begun();
         let minute = Duration::from_secs(60);
-        let _ = log.fit(BTC, at(3600), &bar(dec!(100), dec!(100), minute));
-        log.record(BTC, &printed(dec!(100)), true);
+        assert_eq!(shown(&mut log, 3600, minute), Shown::Enough);
+        fed(&mut log, 3630, printed(dec!(100)));
 
-        for period in [minute, HOUR] {
-            assert_eq!(
-                log.fit(BTC, at(7200), &bar(dec!(100), dec!(100), period)),
-                Ok(Fit::default()),
-                "the bar before it at this instant did not use up what the feed showed"
-            );
+        assert_eq!(shown(&mut log, 3660, minute), Shown::Enough);
+        assert_eq!(shown(&mut log, 3720, minute), Shown::Nothing);
+        assert_eq!(
+            shown(&mut log, 7200, HOUR),
+            Shown::Enough,
+            "the minutes did not use up what the feed showed"
+        );
+    }
+
+    /// Bars cut by volume each have a length of their own, and calendar months a few.
+    #[test]
+    fn bars_of_varying_length_are_compared_from_where_the_last_one_ended() {
+        let day = 24 * 3600;
+        for lengths in [vec![31 * day, 28 * day, 31 * day], (60..100).collect()] {
+            let mut log = begun();
+            let mut time = 3600;
+            for (index, length) in lengths.into_iter().enumerate() {
+                let fed_over_it = index % 3 != 2;
+                if fed_over_it {
+                    fed(&mut log, time + 1, printed(dec!(100)));
+                }
+                time += length;
+                let expected = if fed_over_it {
+                    Shown::Enough
+                } else {
+                    Shown::Nothing
+                };
+                let period = Duration::from_secs(length.unsigned_abs());
+                assert_eq!(shown(&mut log, time, period), expected, "bar {index}");
+            }
+            assert!(log.covered[&BTC].timeframes.len() <= MAX_TIMEFRAMES);
         }
     }
 
+    /// The timeframe dropped for a new one is the one whose last bar is the oldest.
     #[test]
-    fn a_bar_nothing_traded_in_and_quotes_alone_show_no_trading() {
+    fn a_timeframe_still_read_is_kept_when_others_are_dropped() {
+        let mut log = begun();
+        for index in 1..=20 {
+            let time = 3600 + index * 3600;
+            // Began at no earlier bar's end.
+            shown(
+                &mut log,
+                time - 7,
+                Duration::from_secs(60 + index.unsigned_abs()),
+            );
+            assert_eq!(shown(&mut log, time, HOUR), Shown::Nothing, "hour {index}");
+        }
+        assert_eq!(log.covered[&BTC].timeframes.len(), MAX_TIMEFRAMES);
+    }
+
+    /// A bar holds its opening instant and not its closing one.
+    #[test]
+    fn a_trade_at_the_instant_a_bar_ends_is_the_next_bar_s() {
+        let mut log = begun();
+        fed(&mut log, 7200, printed(dec!(99)));
+        fed(&mut log, 7200, printed(dec!(101)));
+        shown(&mut log, 7200, HOUR);
+        let next = bar(dec!(99), dec!(101), HOUR);
+        assert_eq!(log.fit(BTC, at(10_800), &next), Ok(Fit::default()));
+
+        fed(&mut log, 10_801, printed(dec!(100)));
+        shown(&mut log, 14_400, HOUR);
+        assert_eq!(shown(&mut log, 18_000, HOUR), Shown::Nothing);
+    }
+
+    #[test]
+    fn a_bar_delivered_again_is_not_compared_again() {
+        let mut log = begun();
+        fed(&mut log, 3601, printed(dec!(100)));
+        assert_eq!(shown(&mut log, 7200, HOUR), Shown::Enough);
+        assert_eq!(shown(&mut log, 7200, HOUR), Shown::Enough);
+        assert_eq!(shown(&mut log, 10_800, HOUR), Shown::Nothing);
+    }
+
+    #[test]
+    fn a_bar_nothing_traded_in_is_not_missed() {
         let mut log = begun();
         let quiet = bar(dec!(100), dec!(100), HOUR).with_volume(Some(Decimal::ZERO));
         assert_eq!(log.fit(BTC, at(7200), &quiet), Ok(Fit::default()));
+        assert_eq!(shown(&mut log, 10_800, HOUR), Shown::Nothing);
+    }
 
+    #[test]
+    fn quotes_and_trades_the_venue_does_not_take_are_not_trading() {
+        let mut log = begun();
         let quote =
             MarketObservation::new(MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), None));
-        log.record(BTC, &quote, true);
-        let fit = log.fit(BTC, at(7200), &bar(dec!(100), dec!(100), HOUR));
-        assert_eq!(fit.unwrap().shown, Shown::Nothing);
+        fed(&mut log, 3601, quote);
+        log.record(BTC, at(3602), &printed(dec!(100)), true, false);
+        log.record(BTC, at(7200), &printed(dec!(100)), true, false);
+        assert_eq!(shown(&mut log, 7200, HOUR), Shown::Nothing);
+        assert_eq!(shown(&mut log, 10_800, HOUR), Shown::Nothing);
+    }
+
+    /// Orders were matched against the strategy's bars until the feed began. The first bar is not
+    /// counted: no order comes before it.
+    #[test]
+    fn a_feed_that_begins_after_the_strategy_s_bars_is_reported_once() {
+        let minute = Duration::from_secs(60);
+        for (bars, reported) in [
+            (vec![], vec![]),
+            (vec![60, 60], vec![]),
+            (vec![60, 120, 180], vec!["2".to_string()]),
+        ] {
+            let mut log = VenueFeedLog::default();
+            for secs in bars {
+                assert_eq!(shown(&mut log, secs, minute), Shown::Enough);
+            }
+            let ((), logged) = capture(|| {
+                fed(&mut log, 190, printed(dec!(100)));
+                fed(&mut log, 191, printed(dec!(100)));
+            });
+            let counts = logged
+                .iter()
+                .flat_map(|event| &event.fields)
+                .filter(|(name, _)| *name == "bars")
+                .map(|(_, count)| count.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(counts, reported);
+            assert_eq!(logged.len(), reported.len());
+        }
     }
 
     #[test]
@@ -404,8 +627,8 @@ mod tests {
             (HOUR * 2, Some(HOUR * 2)),
         ] {
             let mut log = VenueFeedLog::default();
-            log.record(BTC, &observed(bar(dec!(90), dec!(110), feed)), true);
-            log.record(BTC, &printed(dec!(100)), true);
+            fed(&mut log, 0, observed(bar(dec!(90), dec!(110), feed)));
+            fed(&mut log, 0, printed(dec!(100)));
             let strategy = bar(dec!(100), dec!(100), HOUR);
             assert_eq!(log.fit(BTC, at(1), &strategy).unwrap().no_finer, reported);
             assert_eq!(log.fit(BTC, at(2), &strategy).unwrap().no_finer, None);
@@ -425,8 +648,7 @@ mod tests {
         );
 
         let other = InstrumentIndex(1);
-        log.record(other, &printed(dec!(1)), false);
-        assert!(!log.covers(other));
+        log.record(other, at(7200), &printed(dec!(1)), false, true);
         assert_eq!(log.fit(other, at(7200), &bare), Ok(Fit::default()));
     }
 }
