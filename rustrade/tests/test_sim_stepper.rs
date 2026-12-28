@@ -155,17 +155,11 @@ fn bar_from(instrument: usize, secs: i64, open: Decimal, close: Decimal) -> Engi
         time_received: at(secs),
         exchange: EXCHANGE,
         instrument: InstrumentIndex::new(instrument),
-        kind: DataKind::Candle(Candle {
-            close_time: at(secs),
-            open,
-            high: open.max(close),
-            low: open.min(close),
-            close,
-            volume: Some(dec!(10)),
-            trade_count: Some(5),
-            spread: None,
-            period: None,
-        }),
+        kind: DataKind::Candle(
+            Candle::new(at(secs), open, open.max(close), open.min(close), close)
+                .with_volume(Some(dec!(10)))
+                .with_trade_count(Some(5)),
+        ),
     }))
 }
 

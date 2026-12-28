@@ -144,17 +144,16 @@ fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
 
             // A gentle deterministic drift so the demo has price movement.
             let close = Decimal::from(60_000) + Decimal::from(i * 25);
-            let candle = Candle {
+            let candle = Candle::new(
                 close_time,
-                open: close - Decimal::from(10),
-                high: close + Decimal::from(20),
-                low: close - Decimal::from(20),
+                close - Decimal::from(10),
+                close + Decimal::from(20),
+                close - Decimal::from(20),
                 close,
-                volume: Some(Decimal::from(5)),
-                trade_count: Some(100),
-                spread: None,
-                period: candle_period(open_time, close_time),
-            };
+            )
+            .with_volume(Some(Decimal::from(5)))
+            .with_trade_count(Some(100))
+            .with_period(candle_period(open_time, close_time));
 
             MarketStreamEvent::Item(MarketEvent {
                 // Period END — see the module docs. Stamping `open_time` here would

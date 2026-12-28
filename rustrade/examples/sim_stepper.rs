@@ -195,17 +195,12 @@ fn bar(close_time: Timestamp, close: Decimal) -> EngineEvent<DataKind> {
         time_received: close_time,
         exchange: EXCHANGE,
         instrument: BTC,
-        kind: DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-            period: Some(Duration::from_secs(3)),
-        }),
+        kind: DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1))
+                .with_period(Some(Duration::from_secs(3))),
+        ),
     }))
 }
 

@@ -102,17 +102,11 @@ fn candle_at(close_time: Timestamp, close: Decimal) -> ScriptItem {
         time_received: close_time,
         exchange: ExchangeId::BinanceSpot,
         instrument: InstrumentIndex::new(0),
-        kind: DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-            period: None,
-        }),
+        kind: DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1)),
+        ),
     }))
 }
 
