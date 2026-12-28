@@ -104,7 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fill of the replacement before it answers the amend. In `OmsMode::Hedging`, such a fill opened a
   position of its own or, while another order awaited its venue order id, waited for a report that
   never replayed it, so it was not booked at all. A fill that names its client order id is now
-  booked to the order's position at once, and one that waited is booked by the amend's answer.
+  booked to the order's position at once, and one that waited is booked by the amend's answer. A
+  fill on the id the order still held could be lost the same way, if the order had no `PositionId`.
   - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
     what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
   - Still open: a fill that names no client order id, when no other order awaits an id, and one

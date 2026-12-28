@@ -1178,8 +1178,7 @@ pub struct InstrumentState<
     /// spurious position under the raw exchange `OrderId` instead of the strategy's chosen
     /// `PositionId`, splitting PnL permanently across two position slots.
     ///
-    /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
-    /// `OrderId`, but at least one order awaits its exchange `OrderId` (its open unanswered, or
+    /// When a fill arrives and no order reported working matches the exchange `OrderId`, but at least one order awaits its exchange `OrderId` (its open unanswered, or
     /// cancelled before that answer), the fill is buffered here. When a report names an exchange
     /// `OrderId` not yet indexed to its order -- the order's ack, reporting it `Open`, fully
     /// filled, cancelled or expired; a later report of an order the venue accepted without one;
@@ -2184,7 +2183,6 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // the order had stays indexed, for a fill on it still to come.
         if let Ok(amended) = &response.state
             && let Some(id) = amended.open.id.assigned()
-            && self.exchange_id_to_cid.get(id) != Some(cid)
             // An order no longer tracked was retired by this answer: one that leaves nothing to
             // fill.
             && self.venue_id_applied(cid, id, tracked)
@@ -3033,7 +3031,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         //
         // In Netting mode the ID is always NETTING. In Hedging mode we use a two-level
         // lookup: first an O(1) reverse index (exchange_id → CID → PositionId), then a
-        // fallback O(n) scan for CancelInFlight orders and orders not yet indexed.
+        // fallback O(n) scan for orders not indexed.
         let position_id: PositionId = match self.position.mode {
             OmsMode::Netting => PositionId::NETTING,
             OmsMode::Hedging => {
@@ -3045,31 +3043,20 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                     pos_id
                 } else {
                     // Slow path: O(active_orders) scan via find_map with early exit.
-                    // Needed for CancelInFlight orders and any orders not yet in the index
-                    // (e.g., pre-existing at startup, or external orders).
+                    // Needed for any order not in the index (e.g., pre-existing at startup, or
+                    // external orders). Covers every order reported working, whatever request of
+                    // it is in flight: a fill on the id such an order holds is its fill, and one
+                    // parked instead would wait for a report that has nothing to settle.
                     //
                     // Returns Option<Option<PositionId>>:
                     //   - None: no matching order found
                     //   - Some(None): match found but no position_id mapping
                     //   - Some(Some(pos_id)): match found with position_id
-                    let matched =
-                        self.orders
-                            .iter()
-                            .find_map(|(cid, order)| match &order.state {
-                                ActiveOrderState::Open(open)
-                                    if open.id.assigned() == Some(&trade.order_id) =>
-                                {
-                                    Some(self.position_ids.get(cid).cloned())
-                                }
-                                ActiveOrderState::CancelInFlight(cf)
-                                    if cf.order.as_ref().is_some_and(|o| {
-                                        o.id.assigned() == Some(&trade.order_id)
-                                    }) =>
-                                {
-                                    Some(self.position_ids.get(cid).cloned())
-                                }
-                                _ => None,
-                            });
+                    let matched = self.orders.iter().find_map(|(cid, order)| {
+                        let open = order.state.open_meta()?;
+                        (open.id.assigned() == Some(&trade.order_id))
+                            .then(|| self.position_ids.get(cid).cloned())
+                    });
 
                     match matched {
                         Some(Some(pos_id)) => pos_id,
@@ -3105,7 +3092,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                             {
                                 pos_id
                             } else {
-                                // No Open/CancelInFlight order matched. Two cases:
+                                // No working order matched. Two cases:
                                 //
                                 // (a) Fill-before-ack race: fill arrived before the REST ack
                                 //     that maps its exchange OrderId to this order's ClientOrderId.
@@ -3374,9 +3361,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                 .get(cid)
                 .map(|position_id| ClientIdRoute::Tracked(cid.clone(), position_id.clone()))
         };
+        // Not the fill's own venue order id: a tracked order holding that was found before this.
         match order.state.open_meta().and_then(|open| open.id.assigned()) {
-            // The tracked order's own id, which the lookups above already placed.
-            Some(id) if *id == trade.order_id => None,
             // The venue may have moved the order to a new id and filled it there before answering
             // the amend.
             _ if is_amending(&order.state) => tracked(),
@@ -4734,10 +4720,10 @@ mod tests {
     }
 
     /// The venue order id wins over the client order id: a fill whose venue id is indexed to
-    /// another order is not routed by the client order id it names. A resting order holding it
-    /// is found by the scan of resting orders first. One the scan does not cover, such as one
-    /// with an amend in flight, reaches the routing by client order id, which declines and says
-    /// so; the fill is then parked, as before, while the order it names awaits its venue id.
+    /// another order is not routed by the client order id it names. An order still holding it is
+    /// found by the scan of working orders first. An id its order was moved from reaches the
+    /// routing by client order id, which declines and says so; the fill is then parked while the
+    /// order it names awaits its venue id.
     #[test]
     fn a_fill_whose_venue_id_is_another_orders_is_not_routed_by_its_client_order_id() {
         let (cid, other, exchange_id, position_id) = (
@@ -4746,23 +4732,21 @@ mod tests {
             OrderId::new("oid-1"),
             PositionId::new("strategy-chosen"),
         );
-        for amending in [false, true] {
+        for moved in [false, true] {
             let mut state = instrument_state(OmsMode::Hedging);
             // An order with no position chosen holds the venue id.
             rest_order_at_exchange(&mut state, &other, &exchange_id, None);
-            if amending {
-                state.orders.0.get_mut(&other).expect("tracked").order.state =
-                    ActiveOrderState::AmendInFlight(
-                        rustrade_execution::order::state::AmendInFlight {
-                            order: Open::new(
-                                VenueOrderId::Assigned(exchange_id.clone()),
-                                TIME,
-                                Decimal::ZERO,
-                            ),
-                            patch: AmendPatch::default().with_price(dec!(101)),
-                            time_sent: TIME_SENT,
-                        },
-                    );
+            if moved {
+                let report = OrderReport::state_only(order(
+                    other.clone(),
+                    OrderState::active(Open::new(
+                        VenueOrderId::Assigned(OrderId::new("oid-2")),
+                        TIME,
+                        Decimal::ZERO,
+                    )),
+                ))
+                .with_replaces(Replaces::new(exchange_id.clone()));
+                state.update_from_order_snapshot(Snapshot(&report));
             }
             state.update_from_state_only_snapshot(Snapshot(&order(
                 cid.clone(),
@@ -4781,12 +4765,12 @@ mod tests {
 
             assert!(
                 !open_position_ids(&state).contains(&position_id),
-                "{amending}: not routed to the order it names"
+                "{moved}: not routed to the order it names"
             );
             assert_eq!(
                 state.exchange_id_to_cid.get(&exchange_id),
                 Some(&other),
-                "{amending}"
+                "{moved}"
             );
             let declined = events.iter().any(|event| {
                 event.level == tracing::Level::WARN
@@ -4794,8 +4778,8 @@ mod tests {
                         .message()
                         .contains("names a client order id other than")
             });
-            assert_eq!(declined, amending, "{amending}: {events:?}");
-            if amending {
+            assert_eq!(declined, moved, "{moved}: {events:?}");
+            if moved {
                 assert_eq!(state.pending_fills.len(), 1, "parked as before");
             } else {
                 assert_eq!(
@@ -4850,10 +4834,9 @@ mod tests {
         }
     }
 
-    /// A fill naming its tracked order's own venue id, which no lookup by venue id found, is not
-    /// sent to an earlier order retired under the same client order id. Reached only by an order
-    /// the index has lost, as here, and one the scan of resting orders does not cover, such as
-    /// one with an amend in flight.
+    /// A fill on its tracked order's own venue id reaches that order's position though the index
+    /// has lost the order and an amend of it is in flight, and not an earlier order's retired under
+    /// the same client order id.
     #[test]
     fn a_fill_naming_its_tracked_orders_own_venue_id_is_not_routed_to_a_retired_order() {
         let (cid, exchange_id, position_id) = (
@@ -4878,12 +4861,9 @@ mod tests {
             .retired_client_routing
             .insert(cid.clone(), PositionId::new("position-old"));
 
-        state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(4)));
+        state.update_from_trade(&fill_naming(exchange_id, &cid, Side::Buy, dec!(4)));
 
-        assert_eq!(
-            open_position_ids(&state),
-            vec![PositionId::new(exchange_id.0.clone())]
-        );
+        assert_eq!(open_position_ids(&state), vec![position_id]);
     }
 
     /// An open the venue refused can have no fill, so nothing is kept for it by client order id:
@@ -6162,6 +6142,25 @@ mod tests {
                 "{quantity}"
             );
         }
+    }
+
+    /// A fill on the venue order id an order with an amend in flight still holds is that order's,
+    /// as one of a resting order is: with no position chosen for the order, it is booked under the
+    /// raw id and counted, not parked for a report that would never replay it.
+    #[test]
+    fn a_fill_on_the_held_id_of_an_order_being_amended_is_booked_not_parked() {
+        let (cid, old_id, _, _) = amended_order();
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &old_id, None);
+        send_amend(&mut state, &cid, &old_id, dec!(6));
+        await_another_open(&mut state);
+
+        let applied = state.update_from_trade(&fill(old_id.clone(), Side::Buy, dec!(1)));
+
+        assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
+        assert!(state.pending_fills.is_empty());
+        assert_eq!(open_position_ids(&state), vec![PositionId::new(old_id.0)]);
+        assert_eq!(state.tear_sheet.fills_routed_by_fallback, 1);
     }
 
     /// A report naming the new id that comes between a parked fill and the amend's answer replays
