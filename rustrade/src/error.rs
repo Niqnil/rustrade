@@ -2,7 +2,7 @@ use crate::{
     engine::{in_flight::InFlightDeadlineError, state::builder::EngineStateBuildError},
     execution::{
         error::ExecutionError,
-        sim::{SimStartError, SimStepError},
+        sim::{SimStartError, SimStepError, VenueFeedError},
     },
 };
 use jiff::Timestamp;
@@ -147,6 +147,12 @@ pub enum RustradeError {
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
     #[error("simulation step: {0}")]
     SimStep(#[from] SimStepError),
+    /// A simulation could not use its venue feed — see [`VenueFeedError`].
+    ///
+    /// # Appended deliberately
+    /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
+    #[error("venue feed: {0}")]
+    VenueFeed(#[from] VenueFeedError),
 }
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 #[error("RxDropped")]

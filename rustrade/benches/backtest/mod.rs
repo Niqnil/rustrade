@@ -8,7 +8,6 @@ use rustrade::{
     backtest,
     backtest::{
         BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
         market_data::{BacktestMarketData, MarketDataInMemory},
         summary::BacktestSummary,
     },
@@ -725,15 +724,13 @@ fn args_constant_seam(
     .build();
 
     (
-        Arc::new(BacktestArgsConstant {
+        Arc::new(BacktestArgsConstant::new(
             instruments,
-            venue_options: Default::default(),
             executions,
             market_data,
-            summary_interval: Daily,
+            Daily,
             engine_state,
-            aux_events: NoAuxEvents,
-        }),
+        )),
         market_events,
     )
 }
@@ -962,15 +959,13 @@ fn args_constant(
     .trading_state(TradingState::Enabled)
     .build();
 
-    Arc::new(BacktestArgsConstant {
+    Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    })
+    ))
 }
 
 pub fn market_data_from_file<InstrumentKey, Kind>(

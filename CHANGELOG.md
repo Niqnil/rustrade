@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `aggregate_candles` sets it. A candle stored without it still loads, as `None`, from a
   self-describing format such as JSON.
   `MassiveAggregate` gains `start_timestamp`, which the period of a streamed candle comes from.
+- **A backtest can match orders against finer data than its strategy sees** (`rustrade`, #1384).
+  `BacktestArgsConstant::with_venue_feed` takes market data for the simulated venues alone, such as
+  one-second bars or trades beside a strategy's hourly bars. Any `BacktestMarketData` serves. Orders
+  fill at the feed's instants, and the strategy is shown the fills but never the feed.
+  `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
+  has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. A run
+  fails with the new `RustradeError::VenueFeed` if the feed is out of order or reaches no venue, or
+  if the strategy's data has a bar with no period on an instrument the feed covers.
 
 ### Changed
 
@@ -26,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_spread` and `with_period`, in place of a struct literal (`..candle` included). A pattern
   that names the fields of either ends with `..`. Reading and assigning the fields still works. A
   serialised `Candle` gains the `period` key.
+- **Breaking: `BacktestArgsConstant` is `#[non_exhaustive]`** (`rustrade`, #1384), so that the next
+  optional input breaks no caller. Build one with the new
+  `BacktestArgsConstant::new(instruments, executions, market_data, summary_interval, engine_state)`
+  and `with_venue_options`, `with_aux_events` and `with_venue_feed`, in place of a struct literal.
+  `backtest` and `run_backtests` have one more type parameter, which matters only to a call that
+  names them.
 - **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
   changes the results of some candle backtests:
   - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its

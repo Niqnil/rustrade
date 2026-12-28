@@ -15,12 +15,13 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
-use rustrade_data::streams::consumer::MarketStreamEvent;
+use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
     error::OrderError,
     exchange::mock::{CorporateActionResponse, SimulatedVenue, VenueOutcome},
     indexer::AccountEventIndexer,
+    market::MarketObservation,
     order::{
         Order, OrderEvent, UnindexedOrderKey,
         deadline::OrderDeadline,
@@ -49,6 +50,7 @@ use std::{
     task::{Context, Poll},
 };
 use tracing::info;
+use venue_feed::VenueFeedLog;
 
 /// Builds the execution half of a deterministic simulation.
 pub mod builder;
@@ -57,11 +59,13 @@ pub mod market;
 pub mod start;
 /// Drives a simulation from outside, one instant at a time.
 pub mod stepper;
+mod venue_feed;
 
 pub use builder::{SimExecutionBuild, SimExecutionBuilder, SimVenueOptions};
 pub use market::VenueMarketUpdate;
 pub use start::{SimStart, SimStartError, StartBalance};
 pub use stepper::{SimEngine, SimStepError, SimStepper, StepAudit};
+pub use venue_feed::VenueFeedError;
 
 /// One simulated venue and everything needed to drive it deterministically.
 ///
@@ -335,8 +339,13 @@ const CLASS_ACCOUNT: u8 = 2;
 /// [`cancel_after`]: rustrade_execution::order::request::RequestOpen::cancel_after
 const CLASS_DEADLINE: u8 = 3;
 
+/// Precedence of a venue feed's event within one instant: after the deadlines, as any market data
+/// is, and before the market data the `Engine` is shown, so a strategy decides on a bar with the
+/// venues already at its close.
+const CLASS_VENUE: u8 = 4;
+
 /// Precedence of a market data event within one instant.
-const CLASS_MARKET: u8 = 4;
+const CLASS_MARKET: u8 = 5;
 
 /// Precedence of a source event within one instant. See [`SimRunner`]'s ordering contract.
 fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
@@ -418,7 +427,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// | 1 | auxiliary and control — corporate actions, contract expiries |
 /// | 2 | account — balances, trades, order responses |
 /// | 3 | order deadlines — an order's `cancel_after` running out |
-/// | 4 | market data |
+/// | 4 | the venue feed, if there is one: see `# A venue feed` |
+/// | 5 | market data |
 ///
 /// Actions leading is the tie-break described above: of the things stamped `T`, a venue acts on
 /// what it was handed before the `Engine` is shown anything. Auxiliary events keeping the next tie
@@ -455,12 +465,13 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// produced precedes that request's response, so "the `Engine` has the response" implies "the
 /// `Engine` has already seen every account event for that order".
 ///
-/// ## Only four of the five classes are ever emitted
+/// ## Only four of the six classes are ever emitted
 ///
 /// An action is a queue entry, not an event: it is run against its venue and produces the next
 /// entries, and the `Engine` never sees it. It shares the queue because both directions are events
 /// on one simulated timeline and their relative order is precisely the thing that has to be
-/// decided.
+/// decided. An event of the venue feed is never emitted either: it goes to the venues, and only
+/// what they do with it reaches the `Engine`.
 ///
 /// ## A fill caused by market data does not add a class of its own
 ///
@@ -513,6 +524,36 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) is no exception
 /// either. The next fresh observation releases it, but fills it at the market that observation
 /// leaves, so the fill follows the observation as a resting fill does.
+///
+/// # A venue feed
+/// [`with_venue_feed`](Self::with_venue_feed) gives the venues market data the `Engine` is never
+/// shown, so a strategy can decide on coarse bars while its orders are matched against finer data:
+/// hourly bars for the strategy, say, and one-second bars or trades for the venues. An event of it
+/// is handed to the venues exactly as a source event is, at its own instant, between the source's
+/// events, and drives everything a source event drives there: fills, held market orders, margin
+/// checks, option expiry.
+///
+/// - **At one instant the venue feed goes first,** then the source's market data. A strategy
+///   deciding on a bar's close trades against a venue already at that instant.
+/// - **The venues still see the source's market data.** A bar that repeats trading a venue already
+///   matched is left out for resting orders, as for any two feeds of one instrument. Where the
+///   venue feed has nothing over a whole bar, the bar is matched itself, and a warning says so. A
+///   gap shorter than the bar is not filled in: nothing is matched there, and a warning says so if
+///   the bar reached prices the venue feed never showed.
+/// - **A source bar on an instrument the feed covers must have a period.** Without one, a venue
+///   cannot tell what it repeats, and could fill an order from a price that traded before it
+///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
+/// - **The session is the source's.** An event before the session start is left out, and none is
+///   drawn after the source's last event, so adding a feed moves neither end of the run. - **A feed
+///   of quotes alone is not trading.** A venue then matches an order against the quotes and also
+///   against the source's bars.
+/// - **Trades alone do not release a market order held for a next bar** (see
+///   [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar)): it
+///   waits for a bar of either feed. The first bar at an instant releases it, which is the venue
+///   feed's where it has one. - The `Engine` marks positions from the source alone, and a fill
+///   between two source events at the fill's price.
+/// - A corporate action in the source acts on the venues before a feed event at its instant. Give a
+///   feed whose prices are adjusted, or not, as the source's are.
 ///
 /// # A venue's own deadlines
 /// A venue has things to do at instants nobody requested: an order reaching its
@@ -623,6 +664,8 @@ where
 {
     #[pin]
     source: futures::stream::Peekable<Source>,
+    /// Market data for the venues alone. See [`with_venue_feed`](Self::with_venue_feed).
+    venue_feed: Option<VenueFeed<MarketKind>>,
     /// The venues and their queue, shared in shape with [`SimStepper`], which drives the same core
     /// from a caller's loop instead of from a source.
     core: SimCore<MarketKind>,
@@ -634,6 +677,17 @@ where
     terminated: bool,
 }
 
+/// A venue feed as [`SimRunner`] holds it. Boxed, so that a runner without one has no type to name
+/// for it.
+type VenueFeed<MarketKind> = futures::stream::Peekable<
+    Pin<
+        Box<
+            dyn Stream<Item = Result<MarketStreamEvent<InstrumentIndex, MarketKind>, RustradeError>>
+                + Send,
+        >,
+    >,
+>;
+
 /// Manual because [`futures::stream::Peekable`] is [`Debug`] only when its `Source` is, and
 /// demanding that of every caller would buy nothing: the field carries no state worth printing.
 impl<Source, MarketKind> std::fmt::Debug for SimRunner<Source, MarketKind>
@@ -644,6 +698,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimRunner")
             .field("source", &"Peekable<Source>")
+            .field("venue_feed", &self.venue_feed.is_some())
             .field("core", &self.core)
             .field("error", &self.error)
             .field("source_done", &self.source_done)
@@ -709,6 +764,7 @@ where
     ) -> Self {
         Self {
             source: futures::StreamExt::peekable(source),
+            venue_feed: None,
             core: SimCore::new(venues, clock, DEFAULT_FEEDBACK_LIMIT)
                 .unwrap_or_else(panic_on_fault),
             error: None,
@@ -738,6 +794,33 @@ where
     /// reporting the configuration described in [`RustradeError::SimFeedbackLoop`].
     pub fn with_feedback_limit(mut self, limit: usize) -> Self {
         self.core.feedback_limit = limit;
+        self
+    }
+
+    /// Give the venues market data of their own, which the `Engine` is never shown. Call it before
+    /// the runner is first polled. See `# A venue feed` in the type's documentation.
+    ///
+    /// `feed` must be ascending by
+    /// [`time_exchange`](rustrade_data::event::MarketEvent::time_exchange). It is read lazily, one
+    /// event ahead. A [`Reconnecting`](MarketStreamEvent::Reconnecting) in it is ignored: a gap in
+    /// the feed leaves the venues with the source's data, rather than marking their market stale.
+    ///
+    /// The run is abandoned, with the reason in [`error`](Self::error), when:
+    /// - the feed yields an error, or an event stamped before the one ahead of it
+    ///   ([`VenueFeedError::NotAscending`]);
+    /// - the source has a bar with no period on an instrument the feed covers
+    ///   ([`VenueFeedError::BarWithoutPeriod`]);
+    /// - the source ends and no event of the feed has reached a venue
+    ///   ([`VenueFeedError::ReachedNoVenue`]).
+    #[must_use]
+    pub fn with_venue_feed<Feed>(mut self, feed: Feed) -> Self
+    where
+        Feed: Stream<Item = Result<MarketStreamEvent<InstrumentIndex, MarketKind>, RustradeError>>
+            + Send
+            + 'static,
+    {
+        self.core.venue_feed.supply();
+        self.venue_feed = Some(futures::StreamExt::peekable(Box::pin(feed)));
         self
     }
 
@@ -798,6 +881,7 @@ where
             // No longer only a question about account events: an entry may be a request its venue
             // has yet to act on, which has to be weighed against the source for the same reason —
             // it is due at an instant, and the market as of that instant is what it acts against.
+            let mut feed_leads = None;
             let queue_leads = if core.has_deferred() {
                 // Not yet due, so what is due before it is in the queue.
                 true
@@ -808,6 +892,12 @@ where
                 // Engine rather than discarding requests here keeps the guarantee that a request
                 // this runner accepted is always answered.
                 if !*this.drain_signalled {
+                    if let Some(error) = core.venue_feed.unused() {
+                        *this.error = Some(error.into());
+                        core.abandon();
+                        *this.terminated = true;
+                        return Poll::Ready(None);
+                    }
                     *this.drain_signalled = true;
                     // The drain is a fresh stretch with no source events left to reset the budget,
                     // so it gets its own. Exceeding it means the Engine is still generating, which
@@ -832,7 +922,26 @@ where
                     Poll::Ready(Some(timed)) => (timed.time, source_class(&timed.value)),
                 };
 
-                core.leads(ordering)
+                // The venue feed is weighed against the source only once the source has a next
+                // event, so nothing is drawn from it after the source ends.
+                if let Some(feed) = this.venue_feed.as_mut() {
+                    match poll_venue_feed(feed, core, cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(time)) => {
+                            feed_leads = time
+                                .map(|time| (time, CLASS_VENUE))
+                                .filter(|feed_ordering| *feed_ordering < ordering);
+                        }
+                        Poll::Ready(Err(error)) => {
+                            *this.error = Some(error);
+                            core.abandon();
+                            *this.terminated = true;
+                            return Poll::Ready(None);
+                        }
+                    }
+                }
+
+                core.leads(feed_leads.unwrap_or(ordering))
             };
 
             if queue_leads {
@@ -863,9 +972,36 @@ where
                 }
             }
 
+            if feed_leads.is_some()
+                && let Some(feed) = this.venue_feed.as_mut()
+            {
+                // The peeked item is buffered, so this returns it synchronously, and
+                // `poll_venue_feed` left nothing but a market event at the front.
+                if let Poll::Ready(Some(Ok(MarketStreamEvent::Item(event)))) =
+                    Pin::new(feed).poll_next(cx)
+                {
+                    if let Err(error) = core.venue_feed.advance(event.time_exchange) {
+                        *this.error = Some(error.into());
+                        core.abandon();
+                        *this.terminated = true;
+                        return Poll::Ready(None);
+                    }
+                    core.route_venue_event(&event)
+                        .unwrap_or_else(panic_on_fault);
+                }
+                continue;
+            }
+
             // The peeked item is buffered, so this returns it synchronously.
             return match this.source.as_mut().poll_next(cx) {
                 Poll::Ready(Some(timed)) => {
+                    if let Err(error) = core.judge_against_venue_feed(&timed.value) {
+                        *this.error = Some(error.into());
+                        core.abandon();
+                        *this.terminated = true;
+                        return Poll::Ready(None);
+                    }
+
                     // Routed BEFORE the event is returned, which is the whole ordering rule: an
                     // order the `Engine` sends in reaction to the tick at `T` must be matched
                     // against the market as of `T`, not `T-1`. Returning first and routing on the
@@ -888,6 +1024,35 @@ where
                 Poll::Pending => Poll::Pending,
             };
         }
+    }
+}
+
+/// The instant of `feed`'s next event to give the venues, or `None` once it has ended, dropping
+/// what comes before it that is not one: a reconnect, or an event before the session start.
+fn poll_venue_feed<MarketKind>(
+    feed: &mut VenueFeed<MarketKind>,
+    core: &mut SimCore<MarketKind>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<Option<Timestamp>, RustradeError>>
+where
+    MarketKind: VenueMarketUpdate,
+{
+    loop {
+        match Pin::new(&mut *feed).poll_peek(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => return Poll::Ready(Ok(None)),
+            Poll::Ready(Some(Ok(MarketStreamEvent::Item(event)))) => {
+                let time = event.time_exchange;
+                if !core.venue_feed.skips(time, core.session_start) {
+                    return Poll::Ready(Ok(Some(time)));
+                }
+            }
+            Poll::Ready(Some(Ok(MarketStreamEvent::Reconnecting(_)))) => {}
+            Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error.clone())),
+        }
+
+        // Drops the peeked item, which is buffered.
+        let _ = Pin::new(&mut *feed).poll_next(cx);
     }
 }
 
@@ -967,6 +1132,10 @@ where
     /// released a held market order whose fill must be shown first, with the `(time, class)` it
     /// is ordered by. See [`Routed::AfterReleased`].
     deferred: Option<((Timestamp, u8), EngineEvent<MarketKind>)>,
+    /// The clock's instant when this was built, which nothing in the venue feed may precede.
+    session_start: Timestamp,
+    /// What the venue feed has given the venues, if there is one.
+    venue_feed: VenueFeedLog,
 }
 
 /// Manual because a derive would demand `MarketKind: Debug`, which the queued events need only to
@@ -1042,6 +1211,8 @@ where
             wakeups,
             held: FnvHashMap::default(),
             deferred: None,
+            session_start: time_engine_start,
+            venue_feed: VenueFeedLog::default(),
         })
     }
 
@@ -1138,6 +1309,54 @@ where
                 None
             }
         })
+    }
+
+    /// Hands an event of the venue feed to the venues, as a source event is, without showing it to
+    /// the `Engine`. The caller has checked its order with [`VenueFeedLog::advance`].
+    ///
+    /// A bar that releases a held market order needs no holding back: it is never shown, and the
+    /// fill is queued for its own instant.
+    pub(crate) fn route_venue_event(
+        &mut self,
+        event: &MarketEvent<InstrumentIndex, MarketKind>,
+    ) -> Result<(), SimFault> {
+        // It moves simulated time forward as a source event does.
+        self.since_source = 0;
+
+        let applied = apply_to_venues(
+            &mut self.venues,
+            &mut self.market,
+            &mut self.pending,
+            &mut self.seq,
+            &mut self.wakeups,
+            event,
+        )?;
+        self.venue_feed
+            .record(event.instrument, &applied.observation, applied.reached);
+
+        Ok(())
+    }
+
+    /// Checks a source event about to be routed against the venue feed: see
+    /// [`VenueFeedLog::judge`]. Does nothing for an instrument the feed has not covered.
+    pub(crate) fn judge_against_venue_feed(
+        &mut self,
+        event: &EngineEvent<MarketKind>,
+    ) -> Result<(), VenueFeedError> {
+        let EngineEvent::Market(MarketStreamEvent::Item(event)) = event else {
+            return Ok(());
+        };
+        if !self.venue_feed.covers(event.instrument) {
+            return Ok(());
+        }
+        // Read against an empty state, not the one folded so far: that one drops a bar with no
+        // period closing where the feed's last did, which is the very bar to report.
+        match MarketKind::bar(&MarketKind::State::default(), event) {
+            Some(bar) => self
+                .venue_feed
+                .judge(event.instrument, event.time_exchange, &bar),
+            None => Ok(()),
+        }
     }
 
     /// The source event held back behind what it released, once nothing in the queue is due
@@ -1279,9 +1498,36 @@ where
         _ => return Ok(Routed::Now),
     };
 
+    apply_to_venues(venues, market, pending, seq, wakeups, event).map(|applied| applied.routed)
+}
+
+/// What [`apply_to_venues`] did with one market event.
+struct Applied {
+    /// When the event is to be shown to the `Engine`, if it is one to show.
+    routed: Routed,
+    /// What the venues were given.
+    observation: MarketObservation,
+    /// Whether any venue lists the instrument.
+    reached: bool,
+}
+
+/// Folds one market event into its instrument's state, hands it to every venue listing the
+/// instrument, and schedules what that filled. See [`route_market`].
+fn apply_to_venues<MarketKind>(
+    venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
+    market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
+    seq: &mut u64,
+    wakeups: &mut Wakeups,
+    event: &MarketEvent<InstrumentIndex, MarketKind>,
+) -> Result<Applied, SimFault>
+where
+    MarketKind: VenueMarketUpdate,
+{
     let state = market.entry(event.instrument).or_default();
     let observation = market::observe(state, event);
     let mut routed = Routed::Now;
+    let mut reached = false;
 
     for (exchange, slot) in venues.iter_mut() {
         // The index holds every exchange's instruments, so a name lookup alone would succeed for
@@ -1293,6 +1539,8 @@ where
         else {
             continue;
         };
+
+        reached = true;
 
         // Cloned because `apply_market` keys on the owned name; the map borrow ends here.
         let name = name.clone();
@@ -1323,7 +1571,11 @@ where
         schedule_events(pending, seq, *exchange, delivers, fills);
     }
 
-    Ok(routed)
+    Ok(Applied {
+        routed,
+        observation,
+        reached,
+    })
 }
 
 /// Hands a corporate action to every venue whose own exchange lists `instrument`, with
@@ -5844,5 +6096,334 @@ mod tests {
 
         let events = harness.rest_events().await;
         assert_eq!(deadline_times(&events), vec![at(710)], "{events:?}");
+    }
+
+    /// A candle closing at `secs` that lasted `period` seconds, or does not say.
+    fn lasting(
+        secs: i64,
+        [open, high, low, close]: [i64; 4],
+        period: Option<u64>,
+    ) -> Timed<EngineEvent<DataKind>> {
+        let time = at(secs * 1000);
+        Timed::new(
+            EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                time_exchange: time,
+                time_received: time,
+                exchange: EXCHANGE,
+                instrument: instrument_key(),
+                kind: DataKind::Candle(
+                    Candle::new(time, open.into(), high.into(), low.into(), close.into())
+                        .with_volume(Some(dec!(1)))
+                        .with_period(period.map(std::time::Duration::from_secs)),
+                ),
+            })),
+            time,
+        )
+    }
+
+    /// The strategy's minute bar closing at `secs`.
+    fn minute(secs: i64, ohlc: [i64; 4]) -> Timed<EngineEvent<DataKind>> {
+        lasting(secs, ohlc, Some(60))
+    }
+
+    /// The venue feed's one-second bar closing at `secs`.
+    fn second(secs: i64, ohlc: [i64; 4]) -> Timed<EngineEvent<DataKind>> {
+        lasting(secs, ohlc, Some(1))
+    }
+
+    const FLAT: [i64; 4] = [100, 100, 100, 100];
+    const DIP: [i64; 4] = [100, 100, 95, 100];
+
+    type FeedItem = Result<MarketStreamEvent<InstrumentIndex, DataKind>, RustradeError>;
+
+    fn feed_items(events: Vec<Timed<EngineEvent<DataKind>>>) -> Vec<FeedItem> {
+        events
+            .into_iter()
+            .map(|timed| match timed.value {
+                EngineEvent::Market(event) => Ok(event),
+                other => panic!("not market data: {other:?}"),
+            })
+            .collect()
+    }
+
+    impl Harness {
+        /// The same harness, with a venue feed that is not ready the first time each item is asked
+        /// for, as one read from a file or a network is not.
+        fn with_feed(self, items: Vec<FeedItem>) -> Self {
+            let feed = futures::StreamExt::then(stream::iter(items), |item| async move {
+                tokio::task::yield_now().await;
+                item
+            });
+            Self {
+                runner: self.runner.with_venue_feed(feed),
+                ..self
+            }
+        }
+
+        /// Read up to and including the first market event, and advance the clock to it.
+        async fn open_session(&mut self) {
+            assert_eq!(self.next().await, Some("snapshot"));
+            let first = self.runner.next().await.expect("the source has an event");
+            self.follow(&first);
+            assert_eq!(label(&first), "market");
+        }
+
+        /// Move the clock to `event`, as the `Engine` does when it processes one.
+        fn follow(&self, event: &EngineEvent<DataKind>) {
+            match event {
+                EngineEvent::Market(MarketStreamEvent::Item(event)) => {
+                    self.clock.advance_to(event.time_exchange);
+                }
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => self.clock.advance_to(trade.time_exchange),
+                _ => {}
+            }
+        }
+    }
+
+    /// The price and time of every trade in a run, in seconds.
+    fn trades(events: &[EngineEvent<DataKind>]) -> Vec<(Decimal, i64)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => Some((trade.price, trade.time_exchange.as_second())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An order is matched against the venue feed at the feed's own instants, by bar or by trade,
+    /// and the strategy's bar over the same trading fills nothing more. The `Engine` is shown the
+    /// fill and never the feed.
+    #[tokio::test]
+    async fn an_order_is_matched_against_the_venue_feed_which_the_engine_is_never_shown() {
+        let bars = vec![second(70, FLAT), second(80, DIP), second(120, FLAT)];
+        let trades_only = vec![market(70_000, dec!(100)), market(80_000, dec!(95))];
+        for feed in [bars, trades_only] {
+            let mut harness = Harness::new(0, vec![minute(60, FLAT), minute(120, DIP)])
+                .with_feed(feed_items(feed));
+            harness.open_session().await;
+            harness.send_limit(dec!(97));
+
+            let events = harness.rest_events().await;
+            assert_eq!(trades(&events), [(dec!(97), 80)]);
+            assert_eq!(
+                events.iter().map(label).collect::<Vec<_>>(),
+                [
+                    "balance",
+                    "order",
+                    "balance",
+                    "balance",
+                    "trade",
+                    "order",
+                    "market",
+                    "after_drain"
+                ]
+            );
+            assert_eq!(harness.runner.error(), None);
+        }
+    }
+
+    /// An order that arrives between two events of the feed is matched against the later one only.
+    #[tokio::test]
+    async fn an_order_meets_only_the_venue_feed_after_it_arrives() {
+        // Ten seconds each way: an order sent at 60 arrives at 70.
+        let run = |dip_at| async move {
+            let feed = (61..=120)
+                .map(|secs| second(secs, if secs == dip_at { DIP } else { FLAT }))
+                .collect();
+            let mut harness = Harness::new(20_000, vec![minute(60, FLAT), minute(120, DIP)])
+                .with_feed(feed_items(feed));
+            harness.open_session().await;
+            harness.send_limit(dec!(97));
+            trades(&harness.rest_events().await)
+        };
+        assert_eq!(run(65).await, []);
+        assert_eq!(run(75).await, [(dec!(97), 75)]);
+    }
+
+    /// An order sent in reply to a fill between two of the strategy's bars meets the feed after it.
+    #[tokio::test]
+    async fn an_order_sent_in_reply_to_a_fill_meets_the_rest_of_the_venue_feed() {
+        let mut harness =
+            Harness::new(0, vec![minute(60, FLAT), minute(120, DIP)]).with_feed(feed_items(vec![
+                second(80, DIP),
+                second(90, FLAT),
+                second(100, DIP),
+            ]));
+        harness.open_session().await;
+        harness.send_limit(dec!(97));
+
+        let mut events = Vec::new();
+        while let Some(event) = harness.runner.next().await {
+            harness.follow(&event);
+            if label(&event) == "trade" && trades(&events).is_empty() {
+                harness.send_limit(dec!(96));
+            }
+            events.push(event);
+        }
+        assert_eq!(trades(&events), [(dec!(97), 80), (dec!(96), 100)]);
+    }
+
+    /// At one instant the venues are given their feed before the strategy's bar, so the feed's bar
+    /// is the next bar a held market order fills at.
+    #[tokio::test]
+    async fn the_venue_feed_goes_ahead_of_the_source_at_one_instant() {
+        let mut harness = Harness::with_config(
+            next_bar_config(0),
+            vec![minute(60, FLAT), minute(120, [99, 110, 90, 105])],
+        )
+        .with_feed(feed_items(vec![second(120, [103, 105, 103, 105])]));
+        harness.open_session().await;
+        harness.send_open(dec!(100));
+
+        let events = harness.rest_events().await;
+        assert_eq!(trades(&events), [(dec!(103), 120)]);
+    }
+
+    /// Where the feed has nothing over a whole bar, the strategy's bar is matched itself.
+    #[tokio::test]
+    async fn a_bar_the_venue_feed_has_nothing_over_is_matched_itself() {
+        let mut harness = Harness::new(0, vec![minute(60, FLAT), minute(120, DIP)])
+            .with_feed(feed_items(vec![second(60, FLAT)]));
+        harness.open_session().await;
+        harness.send_limit(dec!(97));
+        assert_eq!(trades(&harness.rest_events().await), [(dec!(97), 120)]);
+        assert_eq!(harness.runner.error(), None);
+    }
+
+    /// The session is the source's at both ends, and a gap the feed reports changes nothing.
+    #[tokio::test]
+    async fn the_venue_feed_is_read_within_the_source_s_session() {
+        let mut items = feed_items(vec![second(-10, DIP), second(-20, DIP), second(60, FLAT)]);
+        items.push(Ok(MarketStreamEvent::Reconnecting(EXCHANGE)));
+        items.extend(feed_items(vec![second(120, FLAT), second(130, DIP)]));
+        let mut harness =
+            Harness::new(0, vec![minute(60, FLAT), minute(120, FLAT)]).with_feed(items);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.venue_market(), None);
+        let first = harness.runner.next().await.unwrap();
+        harness.follow(&first);
+        harness.send_limit(dec!(97));
+
+        assert_eq!(
+            harness.rest().await,
+            ["balance", "order", "market", "after_drain"],
+            "the feed's dip at 130 is after the last source event"
+        );
+        assert_eq!(harness.runner.error(), None);
+    }
+
+    /// Each event of the feed moves simulated time on, so fills spread over a long gap in the
+    /// source are not a feedback cycle.
+    #[tokio::test]
+    async fn an_event_of_the_venue_feed_starts_a_fresh_feedback_budget() {
+        let feed = (1..=5).map(|n| second(60 + n, [100, 100, 100 - 2 * n, 100 - 2 * n]));
+        let mut harness = Harness::new(0, vec![minute(60, FLAT), minute(120, FLAT)])
+            .with_feed(feed_items(feed.collect()))
+            .with_feedback_limit(12);
+        harness.open_session().await;
+        for n in 1..=5 {
+            harness.send_limit(Decimal::from(101 - 2 * n));
+        }
+
+        let events = harness.rest_events().await;
+        assert_eq!(harness.runner.error(), None);
+        assert_eq!(
+            trades(&events)
+                .iter()
+                .map(|trade| trade.1)
+                .collect::<Vec<_>>(),
+            [61, 62, 63, 64, 65]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_venue_feed_that_cannot_be_used_abandons_the_run() {
+        let elsewhere = {
+            let mut items = feed_items(vec![second(70, FLAT)]);
+            if let Ok(MarketStreamEvent::Item(event)) = &mut items[0] {
+                event.instrument = InstrumentIndex::new(7);
+            }
+            items
+        };
+        let failure = RustradeError::BacktestMarketData("page 3 failed".to_string());
+        let bare = |secs: i64| VenueFeedError::BarWithoutPeriod {
+            instrument: instrument_key(),
+            time: at(secs * 1000),
+        };
+        let unreached = |early, unlisted| VenueFeedError::ReachedNoVenue { early, unlisted };
+        let source = || vec![minute(60, FLAT), minute(120, DIP)];
+        let cases: Vec<(&str, Vec<_>, Vec<FeedItem>, RustradeError)> = vec![
+            (
+                "a bar with no period, at the instant of the feed's last bar",
+                vec![minute(60, FLAT), lasting(120, DIP, None)],
+                feed_items(vec![second(120, FLAT)]),
+                bare(120).into(),
+            ),
+            (
+                "a bar with no period, after the feed's last bar",
+                vec![minute(60, FLAT), lasting(120, DIP, None)],
+                feed_items(vec![second(119, FLAT)]),
+                bare(120).into(),
+            ),
+            (
+                "a feed out of order",
+                source(),
+                feed_items(vec![second(80, FLAT), second(70, FLAT)]),
+                VenueFeedError::NotAscending {
+                    time: at(70_000),
+                    previous: at(80_000),
+                }
+                .into(),
+            ),
+            (
+                "a feed that fails",
+                source(),
+                vec![Err(failure.clone())],
+                failure,
+            ),
+            (
+                "a feed of earlier dates",
+                source(),
+                feed_items(vec![second(-20, FLAT), second(-10, FLAT)]),
+                unreached(2, 0).into(),
+            ),
+            (
+                "a feed of later dates",
+                source(),
+                feed_items(vec![second(121, FLAT)]),
+                unreached(0, 0).into(),
+            ),
+            (
+                "a feed of another instrument",
+                source(),
+                elsewhere,
+                unreached(0, 1).into(),
+            ),
+            ("an empty feed", source(), vec![], unreached(0, 0).into()),
+        ];
+        for (name, source, feed, expected) in cases {
+            let mut harness = Harness::new(0, source).with_feed(feed);
+            let labels = harness.rest().await;
+            assert_eq!(harness.runner.error(), Some(&expected), "{name}");
+            assert!(!labels.contains(&"after_drain"), "{name}: {labels:?}");
+            assert_eq!(harness.next().await, None, "{name}");
+        }
+    }
+
+    /// A bar with no period is the caller's choice where there is no feed on its instrument.
+    #[tokio::test]
+    async fn a_bar_with_no_period_is_taken_without_a_venue_feed() {
+        let source = vec![lasting(60, FLAT, None), lasting(120, DIP, None)];
+        let mut harness = Harness::new(0, source);
+        harness.open_session().await;
+        assert_eq!(harness.rest().await, ["market", "after_drain"]);
+        assert_eq!(harness.runner.error(), None);
     }
 }

@@ -1,8 +1,8 @@
 //! Drives a simulation from outside, one instant at a time.
 
 use super::{
-    DEFAULT_FEEDBACK_LIMIT, RequestDrain, SimCore, SimFault, SimVenue, Step, VenueMarketUpdate,
-    source_class,
+    CLASS_VENUE, DEFAULT_FEEDBACK_LIMIT, RequestDrain, SimCore, SimFault, SimVenue, Step,
+    VenueMarketUpdate, source_class,
 };
 use crate::{
     EngineEvent,
@@ -17,9 +17,11 @@ use crate::{
 };
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use rustrade_data::streams::consumer::MarketStreamEvent;
+use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_instrument::{
-    Side, exchange::ExchangeIndex, instrument::name::InstrumentNameInternal,
+    Side,
+    exchange::ExchangeIndex,
+    instrument::{InstrumentIndex, name::InstrumentNameInternal},
 };
 use rustrade_integration::{Terminal, collection::FnvIndexMap};
 use serde::{Deserialize, Serialize};
@@ -96,6 +98,16 @@ pub type StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind> = <Si
 /// `ClientOrderId`, so every request is answered in the same call.
 ///
 /// An instant may carry events for only some instruments.
+///
+/// # Matching orders against finer data than the steps
+/// [`step_with_venue_events`](Self::step_with_venue_events) also takes market data for the venues
+/// alone, from after the previous step up to this one: one-second bars or trades between two hourly
+/// steps, say. The venues match resting orders against each at its own instant, and the `Engine` is
+/// shown what that filled but never the data. See `# A venue feed` on
+/// [`SimRunner`](super::SimRunner), which this follows.
+///
+/// A caller still acts only at a step's instant. Only the `Engine`'s own strategy can reply to a
+/// fill inside one, and its orders then meet the venue events after it.
 ///
 /// # Acting between steps
 /// Orders the caller decides after observing a step go through the `Engine`, for example with
@@ -229,6 +241,14 @@ pub enum SimStepError {
     /// An event passed to a step is stamped at another instant.
     #[error("an event stamped {found} was passed to the step at {time}")]
     OffInstant { time: Timestamp, found: Timestamp },
+    /// A venue event passed to a step is not after the previous step's instant, or is after the
+    /// step's own. On the first step, it is before the session start.
+    #[error("a venue event stamped {found} was passed to the step from {previous} to {time}")]
+    VenueEventOffStep {
+        time: Timestamp,
+        previous: Timestamp,
+        found: Timestamp,
+    },
     /// The simulation is misconfigured in a way that would otherwise drop or misplace an event,
     /// such as a key absent from a venue's own index.
     #[error("{0}")]
@@ -334,6 +354,33 @@ where
         SimEngine<GlobalData, InstrumentData, Strategy, Risk>:
             Processor<EngineEvent<MarketKind>, Audit: Terminal + Debug>,
     {
+        self.step_with_venue_events(engine, time, events, std::iter::empty())
+    }
+
+    /// [`step`](Self::step), with market data for the venues alone in `venue_events`, which the
+    /// `Engine` is never shown. See the type's
+    /// `# Matching orders against finer data than the steps`.
+    ///
+    /// `venue_events` must be ascending by `time_exchange`, after the previous step's instant and
+    /// no later than `time`. On the first step they may start at the session start.
+    ///
+    /// # Errors
+    /// Those of [`step`](Self::step), and:
+    /// - [`SimStepError::VenueEventOffStep`] if a venue event is outside that range;
+    /// - [`RustradeError::VenueFeed`] if venue events are not ascending, or if a bar in `events`
+    ///   has no period, on an instrument that has had venue events. [`finish`](Self::finish)
+    ///   returns it too, if venue events were given and none reached a venue.
+    pub fn step_with_venue_events<GlobalData, InstrumentData, Strategy, Risk>(
+        &mut self,
+        engine: &mut SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+        time: Timestamp,
+        events: impl IntoIterator<Item = EngineEvent<MarketKind>>,
+        venue_events: impl IntoIterator<Item = MarketEvent<InstrumentIndex, MarketKind>>,
+    ) -> Result<Vec<StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind>>, RustradeError>
+    where
+        SimEngine<GlobalData, InstrumentData, Strategy, Risk>:
+            Processor<EngineEvent<MarketKind>, Audit: Terminal + Debug>,
+    {
         self.guarded(|this| {
             this.check_engine(engine)?;
             this.core.since_source = 0;
@@ -350,10 +397,33 @@ where
             // Stable, so events of one class keep the caller's order.
             batch.sort_by_key(source_class);
 
+            let mut venue_events = venue_events.into_iter().collect::<VecDeque<_>>();
+            if let Some(found) =
+                venue_events
+                    .iter()
+                    .map(|event| event.time_exchange)
+                    .find(|found| {
+                        *found > time
+                            || *found < previous
+                            || (this.instant.is_some() && *found == previous)
+                    })
+            {
+                return Err(SimStepError::VenueEventOffStep {
+                    time,
+                    previous,
+                    found,
+                }
+                .into());
+            }
+            if !venue_events.is_empty() {
+                this.core.venue_feed.supply();
+            }
+
             let mut audits = Vec::with_capacity(batch.len());
             this.run(
                 engine,
                 &mut VecDeque::from(batch),
+                &mut venue_events,
                 Until::Instant(time),
                 &mut audits,
             )?;
@@ -404,6 +474,7 @@ where
             this.run(
                 engine,
                 &mut VecDeque::new(),
+                &mut VecDeque::new(),
                 Until::Instant(engine.clock.time()),
                 &mut audits,
             )?;
@@ -419,7 +490,8 @@ where
     /// sent. A venue deadline after the last instant is never reached.
     ///
     /// # Errors
-    /// Those of [`settle`](Self::settle).
+    /// Those of [`settle`](Self::settle), and [`RustradeError::VenueFeed`] if venue events were
+    /// given and none reached a venue.
     pub fn finish<GlobalData, InstrumentData, Strategy, Risk>(
         &mut self,
         engine: &mut SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
@@ -430,6 +502,10 @@ where
     {
         self.guarded(|this| {
             this.check_engine(engine)?;
+
+            if let Some(error) = this.core.venue_feed.unused() {
+                return Err(error.into());
+            }
 
             // As on source exhaustion in `SimRunner`: no deadline past the last instant, and a
             // fresh feedback budget for the drain.
@@ -442,7 +518,13 @@ where
                 EngineEvent::Shutdown(Shutdown::AfterDrain),
                 &mut audits,
             )?;
-            this.run(engine, &mut VecDeque::new(), Until::Drained, &mut audits)?;
+            this.run(
+                engine,
+                &mut VecDeque::new(),
+                &mut VecDeque::new(),
+                Until::Drained,
+                &mut audits,
+            )?;
 
             this.ended = Some(Ended::Finished);
             Ok(audits)
@@ -485,12 +567,14 @@ where
         Ok(())
     }
 
-    /// Deliver `batch`, merged with the queue on `(time, class)` as [`SimRunner`](super::SimRunner)
-    /// merges its source, then whatever else is due by `until`.
+    /// Deliver `batch` and `venue_events`, merged with the queue on `(time, class)` as
+    /// [`SimRunner`](super::SimRunner) merges its source and venue feed, then whatever else is due
+    /// by `until`.
     fn run<Processed>(
         &mut self,
         engine: &mut Processed,
         batch: &mut VecDeque<EngineEvent<MarketKind>>,
+        venue_events: &mut VecDeque<MarketEvent<InstrumentIndex, MarketKind>>,
         until: Until,
         audits: &mut Vec<Processed::Audit>,
     ) -> Result<(), RustradeError>
@@ -520,13 +604,25 @@ where
                 continue;
             }
 
-            let queue_leads = match (batch.front(), until) {
+            // The venue event ahead of the rest of the batch, if one is.
+            let feed_ordering = venue_events
+                .front()
+                .map(|event| (event.time_exchange, CLASS_VENUE));
+            let (queue_leads, feed_leads) = match (batch.front(), until) {
                 // Not yet due, so what is due before it is in the queue.
-                _ if self.core.has_deferred() => true,
-                (Some(event), Until::Instant(time)) => self.core.leads((time, source_class(event))),
-                (None, Until::Instant(time)) => self.core.due_by(time),
+                _ if self.core.has_deferred() => (true, false),
+                (event, Until::Instant(time)) => {
+                    let ordering = event.map(|event| (time, source_class(event)));
+                    match (feed_ordering, ordering) {
+                        (Some(feed), ordering) if ordering.is_none_or(|event| feed < event) => {
+                            (self.core.leads(feed), true)
+                        }
+                        (_, Some(event)) => (self.core.leads(event), false),
+                        (_, None) => (self.core.due_by(time), false),
+                    }
+                }
                 // Until the queue pops empty, which ends the run below.
-                (_, Until::Drained) => true,
+                (_, Until::Drained) => (true, false),
             };
 
             if queue_leads {
@@ -553,10 +649,18 @@ where
                 continue;
             }
 
+            if feed_leads && let Some(event) = venue_events.pop_front() {
+                self.core.venue_feed.advance(event.time_exchange)?;
+                self.core.route_venue_event(&event).map_err(misconfigured)?;
+                continue;
+            }
+
             // A drain carries no batch: the queue leads it until it pops empty, above.
             let (Some(event), Until::Instant(time)) = (batch.pop_front(), until) else {
                 return Ok(());
             };
+
+            self.core.judge_against_venue_feed(&event)?;
 
             // Routed before the Engine sees the event, so an order it sends in reply is matched
             // against the market as of this instant. A bar that released a held market order is
