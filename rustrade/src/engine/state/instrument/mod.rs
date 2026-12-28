@@ -1178,13 +1178,14 @@ pub struct InstrumentState<
     /// spurious position under the raw exchange `OrderId` instead of the strategy's chosen
     /// `PositionId`, splitting PnL permanently across two position slots.
     ///
-    /// When a fill arrives and no order reported working matches the exchange `OrderId`, but at least one order awaits its exchange `OrderId` (its open unanswered, or
-    /// cancelled before that answer), the fill is buffered here. When a report names an exchange
-    /// `OrderId` not yet indexed to its order -- the order's ack, reporting it `Open`, fully
-    /// filled, cancelled or expired; a later report of an order the venue accepted without one;
-    /// or one moving the order to a new `OrderId` (a replace followed, or an order adopted) -- or
-    /// the answer to an amend, or to a cancel sent before the ack, names it, fills with that
-    /// `OrderId` are replayed in order through the normal routing path.
+    /// When a fill arrives and no order reported working matches the exchange `OrderId`, but at
+    /// least one order awaits its exchange `OrderId` (its open unanswered, or cancelled before that
+    /// answer), the fill is buffered here. When a report names an exchange `OrderId` not yet
+    /// indexed to its order -- the order's ack, reporting it `Open`, fully filled, cancelled or
+    /// expired; a later report of an order the venue accepted without one; or one moving the order
+    /// to a new `OrderId` (a replace followed, or an order adopted) -- or the answer to an amend,
+    /// or to a cancel sent before the ack, names it, fills with that `OrderId` are replayed in
+    /// order through the normal routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
@@ -2055,9 +2056,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// - **Outcome unknown**: the cancel stays in flight, and so do the parked fills.
     ///
     /// Parked fills that no tracked order can still claim (none awaits its venue id, or the answer
-    /// to an amend, which may name a new one) are then dropped with a warning, preventing unbounded accumulation: they name no order this
-    /// engine sent, or one that ended with no venue order named. A fill replayed here is not cut
-    /// as reduce-only.
+    /// to an amend, which may name a new one) are then dropped with a warning, preventing unbounded
+    /// accumulation: they name no order this engine sent, or one that ended with no venue order
+    /// named. A fill replayed here is not cut as reduce-only.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -2777,8 +2778,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// - a fill whose venue `OrderId` is indexed to another order is not routed by its client order
     ///   id, and is logged at `warn!`;
     /// - a tracked order whose venue `OrderId` is known, from a report or an earlier fill, and
-    ///   differs from the fill's does not take it, unless its amend is unanswered; the fill goes to an earlier order retired under
-    ///   that client order id, if one is kept.
+    ///   differs from the fill's does not take it, unless its amend is unanswered; the fill goes to
+    ///   an earlier order retired under that client order id, if one is kept.
     ///
     /// Known limitation: while the later order's venue `OrderId` is not known at all, or an amend
     /// that may change it is unanswered, nothing tells its fill from an earlier order's late fill

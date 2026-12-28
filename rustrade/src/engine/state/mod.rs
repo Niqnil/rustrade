@@ -1252,13 +1252,10 @@ mod tests {
                 OrderState::active(open("oid-opening", Decimal::ZERO)),
             )));
             let _ = instrument.update_from_trade(&fill("oid-opening", Side::Buy, Decimal::ONE));
-            instrument
-                .orders
-                .0
-                .get_mut(&ClientOrderId::new("closing"))
-                .expect("tracked")
-                .order
-                .state = closing;
+            let Some(tracked) = instrument.orders.0.get_mut(&ClientOrderId::new("closing")) else {
+                panic!("the closing order is tracked");
+            };
+            tracked.order.state = closing;
             let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell, Decimal::TWO));
             assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
             let mut replica = state.clone();
