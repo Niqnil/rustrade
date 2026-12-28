@@ -775,13 +775,13 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 ///   quote amount, so where the venue charged another asset, [`AssetFees::fees`] mixes the two;
 /// - a fee in a third asset has its quote equivalent, if the engine could value it (see
 ///   [`FeeConversion`]);
-/// - the quantity of a spot fill charged in the base asset is net of that fee, and rounded to the
-///   instrument's quantity step. A fee larger than the fill turns its side around;
+/// - the quantity of a spot fill charged in the base asset is net of that fee, and lands the
+///   position on the instrument's quantity step. A fee larger than a buy turns it into a sell;
 /// - a reduce-only fill is cut so it neither grows nor flips the position, and keeps the share of
 ///   the fees that the quantity booked is of the whole. The rest of them is on
 ///   [`ReduceOnlyCapped::fees_unattributed`];
-/// - a venue settlement larger than the position it reduces is cut to that position, its fees in
-///   proportion.
+/// - in [`OmsMode::Hedging`], a venue settlement that matches no order and is larger than the
+///   position it reduces is cut to that position, its fees in proportion.
 ///
 /// See [`InstrumentState::update_from_trade`] for each. The IDs, the times and the price are the
 /// venue's. The fee PnL charges is [`AssetFees::fees_quote`], and a fee with none is not charged.
@@ -797,8 +797,8 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 /// none, not even when it leaves nothing of the position and so closes it.
 ///
 /// Not every fill reported is booked:
-/// - A venue settlement that fits no position, or the part of one larger than its position, is
-///   counted on
+/// - In [`OmsMode::Hedging`], a venue settlement that matches no order and fits no position, or the
+///   part of one larger than its position, is counted on
 ///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
 /// - In [`OmsMode::Hedging`], a fill still waiting for the report that names its order is counted
 ///   nowhere. One is dropped if its instrument expires first, or if a cancel answer leaves no order
@@ -810,8 +810,8 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct FillBooked<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
-    /// The fill as booked. Its quantity is zero when nothing was left to move a position, after a
-    /// reduce-only cut or a base-asset fee as large as the fill.
+    /// The fill as booked. Its quantity is zero when nothing was left to move a position: after a
+    /// reduce-only cut, a base-asset fee as large as a buy, or rounding to the quantity step.
     pub trade: Trade<AssetKey, InstrumentKey>,
     /// The position the fill was booked to.
     pub position_id: PositionId,
@@ -886,8 +886,8 @@ pub struct AccountEventApplied<
     /// Each fill the engine booked, in the order booked: see [`FillBooked`].
     ///
     /// `#[serde(default)]` so outputs serialised before this field existed still load, and last so
-    /// that formats that store fields by position load them too. Named `Vec::new`, as `orders`
-    /// names its default, so serde adds no `Default` bound.
+    /// that formats that store fields by position, but record how many, load them too. Named
+    /// `Vec::new`, as `orders` names its default, so serde adds no `Default` bound.
     #[serde(default = "Vec::new")]
     pub fills: Vec<FillBooked<AssetKey, InstrumentKey>>,
 }
