@@ -287,6 +287,7 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use rustrade_execution::market::{MarketSnapshot, MarketTrade};
+    use rustrade_instrument::test_utils::logs::capture;
 
     const BTC: InstrumentIndex = InstrumentIndex(0);
     const HOUR: Duration = Duration::from_secs(3600);
@@ -320,6 +321,24 @@ mod tests {
             "the feed may have begun inside the first bar, so nothing is said of it"
         );
         log
+    }
+
+    #[test]
+    fn an_event_at_the_session_start_is_kept_and_one_before_it_is_counted_out() {
+        let mut log = VenueFeedLog::default();
+        assert!(log.skips(at(9), at(10)));
+        assert!(!log.skips(at(10), at(10)));
+        assert_eq!(log.early, 1);
+    }
+
+    #[test]
+    fn events_on_instruments_no_venue_lists_are_warned_about_once() {
+        let mut log = VenueFeedLog::default();
+        for (event, warned) in [(1, 1), (2, 0)] {
+            let ((), logged) = capture(|| log.record(BTC, &printed(dec!(1)), false));
+            assert_eq!(logged.len(), warned, "event {event}");
+        }
+        assert_eq!(log.unlisted, 2);
     }
 
     #[test]

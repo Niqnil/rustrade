@@ -2609,6 +2609,42 @@ fn a_step_matches_orders_against_the_venue_events_since_the_last() {
     s.stepper.finish(&mut s.engine).unwrap();
 }
 
+/// A split acts on the venue before a venue event at its instant, so an order priced before the
+/// split is cancelled by it, not filled by a price after it.
+#[test]
+fn a_split_reaches_the_venue_before_a_venue_event_at_its_instant() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+        .unwrap();
+    s.engine
+        .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(95), "limit"));
+    s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(tracked(&s.engine, BTC), [ClientOrderId::new("limit")]);
+
+    let split = EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(BTC),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(2)).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(4),
+    };
+    let audits = s
+        .stepper
+        .step_with_venue_events(
+            &mut s.engine,
+            at(4),
+            [split],
+            [lasting(BTC, 4, dec!(50), dec!(50), 1)],
+        )
+        .unwrap();
+
+    assert_eq!(fills(events(&audits)), []);
+    assert!(tracked(&s.engine, BTC).is_empty(), "the split cancelled it");
+}
+
 /// Stepped and streamed, a strategy that replies to its fills between two bars books the same
 /// trades, against the venue feed rather than its own bars.
 #[tokio::test]
