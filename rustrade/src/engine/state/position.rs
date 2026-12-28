@@ -948,8 +948,8 @@ pub enum PositionSeedError {
 /// that pays funding) and understates that of one that receives it. A venue charges carry to the
 /// account's cash or collateral, so its balances can include carry that no `Position` shows.
 /// Each execution client's rustdoc says what its balances include, how fresh they are, and which
-/// payments it reports. The simulated venue charges no carry at all (see
-/// [`SimulatedVenue`](rustrade_execution::exchange::mock::SimulatedVenue)).
+/// payments it reports. The simulated venue charges only the carry it is configured to, and none
+/// by default (see [`SimulatedVenue`](rustrade_execution::exchange::mock::SimulatedVenue)).
 ///
 /// A fill's fee reaches PnL only as its quote equivalent,
 /// [`AssetFees::fees_quote`]. A fee in a third asset, such as BNB on a `BTCUSDT` fill, gets one
