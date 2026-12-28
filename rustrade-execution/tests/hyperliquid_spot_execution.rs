@@ -46,7 +46,7 @@ use rustrade_execution::{
     order::{
         OrderEvent, OrderKey, OrderKind, TimeInForce,
         amend::{AmendPatch, AmendTarget, RequestAmend},
-        id::{ClientOrderId, StrategyId},
+        id::{ClientOrderId, StrategyId, VenueOrderId},
         request::{ReduceOnly, RequestCancel, RequestOpen},
         state::{ActiveOrderState, InactiveOrderState, OrderState},
     },
@@ -508,7 +508,8 @@ async fn test_a_spot_lookup_finds_an_amended_order() {
     let amended = match response.state {
         Ok(amended) => amended,
         Err(error) => {
-            let cancelled = cancel(open.id).await;
+            // By cloid: the outcome may be unknown, so either order may rest under it.
+            let cancelled = cancel(VenueOrderId::ClientAssigned).await;
             panic!(
                 "the amend is not made: {error:?}; cancelled: {:?}",
                 cancelled.state

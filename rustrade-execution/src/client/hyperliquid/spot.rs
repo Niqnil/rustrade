@@ -1282,7 +1282,7 @@ impl OrderStatusClient for HyperliquidSpotClient {
     /// # Errors
     ///
     /// When the lookup fails, the order is on a spot coin missing from `spotMeta`, or
-    /// Hyperliquid's record of the order does not convert.
+    /// Hyperliquid's record or open orders row of the order does not convert.
     async fn fetch_order_status(
         &self,
         key: &UnindexedOrderKey,

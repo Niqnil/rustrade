@@ -1223,8 +1223,9 @@ pub(crate) fn ended_status(
 /// [`OrderStatusClient::fetch_order_status`] reads it.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum VenueOrderStatus {
-    /// The order is live at the venue, in this state and on the terms the venue lists for it now.
-    /// The engine's execution manager adopts those of an order that an amend it sent has changed.
+    /// The order is live at the venue, in this state and on the terms the venue lists for it now. A
+    /// term the venue does not list is a stand-in, as the client's docs say. The engine's execution
+    /// manager adopts the terms of an order an amend has replaced under another venue order id.
     /// Boxed, as `Unknown` carries nothing.
     Live(Box<Order<ExchangeId, InstrumentNameExchange, Open>>),
     /// The order has ended, as this says.

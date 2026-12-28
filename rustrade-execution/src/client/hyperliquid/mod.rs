@@ -1556,7 +1556,8 @@ impl OrderStatusClient for HyperliquidClient {
     ///
     /// # Errors
     ///
-    /// When the lookup fails, or Hyperliquid's record of the order does not convert.
+    /// When the lookup fails, or Hyperliquid's record or open orders row of the order does not
+    /// convert.
     async fn fetch_order_status(
         &self,
         key: &UnindexedOrderKey,

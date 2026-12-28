@@ -2136,7 +2136,7 @@ mod amend_tests {
             trigger_price: setup.price(dec!(0.89)),
         };
         // Judged once every order is cancelled, so a failure leaves none open: an amend not made
-        // cancels the order as placed.
+        // cancels whichever order rests under the cloid, as its outcome may be unknown.
         let mut found = Vec::new();
         for (kind, time_in_force) in [(OrderKind::Limit, post_only), (take_profit, gtc)] {
             let cid = ClientOrderId::uuid();
@@ -2149,7 +2149,7 @@ mod amend_tests {
             let amended = match response.state {
                 Ok(amended) => amended,
                 Err(error) => {
-                    setup.cancel(&cid, open.id).await;
+                    setup.cancel(&cid, VenueOrderId::ClientAssigned).await;
                     panic!("the {kind} amend is not made: {error:?}");
                 }
             };

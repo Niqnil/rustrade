@@ -38,7 +38,7 @@ use rustrade_execution::{
     indexer::{AccountEventIndexer, AccountIndexError, PartitionedSnapshot},
     map::ExecutionInstrumentMap,
     order::{
-        Order, OrderEvent, OrderKey, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, OrderKind, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::Amended,
         deadline::OrderDeadline,
         id::{ClientOrderId, VenueOrderId},
@@ -1626,7 +1626,10 @@ where
             ..
         } = order;
         let exchange = key.exchange;
-        let terms = ReportedTerms::from_read(&kind, price, quantity);
+        // A replace keeps the kind, and a listing may give `Limit` as a stand-in for one it does not
+        // name, such as that of a trigger order that has triggered.
+        let terms =
+            ReportedTerms::from_read(&kind, price, quantity).with_kind(kind != OrderKind::Limit);
         let order = Order {
             key,
             side,
@@ -4961,16 +4964,20 @@ mod tests {
                         kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
                         ..
                     }) => format!(
-                        "snapshot {} {}{}",
+                        "snapshot {} {}{}{}",
                         order.order.key.cid,
                         match order.order.state {
                             OrderState::Active(_) => "active".to_string(),
                             OrderState::Inactive(state) => format!("{state:?}"),
                         },
                         order.replaces.map_or_else(String::new, |replaced| {
-                            let quantity = order.reported.quantity.then_some(order.order.quantity);
-                            format!(" replacing {}, quantity {quantity:?}", replaced.id)
+                            format!(" replacing {}", replaced.id)
                         }),
+                        if order.reported.is_none() {
+                            String::new()
+                        } else {
+                            format!(" stating {:?}", order.reported)
+                        },
                     ),
                     other => panic!("unexpected event: {other:?}"),
                 })
@@ -5133,10 +5140,54 @@ mod tests {
             assert_eq!(
                 events[1..],
                 [
-                    "snapshot stop active replacing old-venue-id, quantity Some(1)".to_string(),
+                    // The scripted venue lists a market order.
+                    format!(
+                        "snapshot stop active replacing old-venue-id stating {:?}",
+                        ReportedTerms::ALL
+                    ),
                     not_applied("stop"),
                 ]
             );
+        }
+
+        /// A replacement listed as `Limit` states no kind, which may be a stand-in for a trigger
+        /// kind the listing no longer names. One listed with a trigger states it, as an amend may
+        /// have moved it.
+        #[test]
+        fn a_replacement_listed_as_limit_does_not_state_its_kind() {
+            type Manager =
+                ExecutionManager<futures::stream::Empty<ExecutionRequest>, ScriptedClient>;
+            let trigger_price = dec!(90);
+            for (kind, stated) in [
+                (OrderKind::Limit, false),
+                (OrderKind::StopLimit { trigger_price }, true),
+            ] {
+                let unindexed = UnindexedOrderKey {
+                    exchange: EXCHANGE,
+                    instrument: InstrumentNameExchange::new("btc_usdt"),
+                    strategy: StrategyId::new("test"),
+                    cid: ClientOrderId::new("stop"),
+                };
+                let mut listed = venue_order(&unindexed, resting());
+                listed.kind = kind;
+                listed.price = Some(dec!(100));
+                let replaced = Some(VenueOrderId::Assigned(OrderId::new("old-venue-id")));
+
+                let event = Manager::live_snapshot(key("stop"), listed, replaced);
+
+                let AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::OrderSnapshot(Snapshot(report)),
+                    ..
+                }) = event
+                else {
+                    panic!("expected an order snapshot, got {event:?}");
+                };
+                assert_eq!(
+                    report.reported,
+                    ReportedTerms::ALL.with_kind(stated),
+                    "{kind}"
+                );
+            }
         }
 
         /// A cancel left unknown that the lookup finds cancelled succeeded, so the group's opens
