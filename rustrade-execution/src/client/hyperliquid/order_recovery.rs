@@ -219,7 +219,7 @@ pub(super) enum FoundOrder {
     Record(OrderRecord),
     /// The order rests as `row`, placed by a modify in place of the order `replaced` records.
     Replacement {
-        row: OpenOrder,
+        row: Box<OpenOrder>,
         replaced: OrderRecord,
     },
 }
@@ -283,7 +283,7 @@ pub(super) async fn find_orders<'a>(
     for (cid, replaced) in doubtful {
         match rows.iter().find(|row| is_replacement(row, &replaced)) {
             Some(row) => {
-                let row = row.clone();
+                let row = Box::new(row.clone());
                 found.insert(cid, FoundOrder::Replacement { row, replaced });
             }
             None => unlisted.push(cid),
@@ -1318,7 +1318,7 @@ pub(super) mod tests {
     #[test]
     fn a_replacement_is_live_with_what_filled_before_the_modify() {
         let found = FoundOrder::Replacement {
-            row: open_order_row("BTC", 43, Some(CLOID)),
+            row: Box::new(open_order_row("BTC", 43, Some(CLOID))),
             replaced: record("BTC", "canceled", "0.004"),
         };
         let nothing = CarriedFills::default();
@@ -1352,7 +1352,10 @@ pub(super) mod tests {
         let mut row = open_order_row("BTC", 43, Some(CLOID));
         row.sz = "not a number".to_owned();
         let replaced = record("BTC", "canceled", "0.01");
-        let found = FoundOrder::Replacement { row, replaced };
+        let found = FoundOrder::Replacement {
+            row: Box::new(row),
+            replaced,
+        };
         let status = status_from_found(key(CID), &found, Some(btc()), &CarriedFills::default());
         assert_eq!(status, None);
     }
