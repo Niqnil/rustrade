@@ -888,17 +888,11 @@ mod tests {
 
     /// A candle closing at `close_time` with `close` as its close price.
     fn candle(close_time: Timestamp, close: Decimal) -> DataKind {
-        DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-            period: None,
-        })
+        DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1)),
+        )
     }
 
     /// An L1 with a symmetric book, so the volume-weighted mid-price is exactly `price`.
@@ -928,10 +922,7 @@ mod tests {
         let DataKind::Candle(candle) = candle(close_time, close) else {
             unreachable!("`candle` builds a candle")
         };
-        DataKind::Candle(Candle {
-            spread: Some(spread),
-            ..candle
-        })
+        DataKind::Candle(candle.with_spread(Some(spread)))
     }
 
     #[test]

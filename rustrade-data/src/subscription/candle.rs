@@ -1296,6 +1296,54 @@ mod tests {
         assert_eq!(encoded["trade_count"], serde_json::Value::Null);
         assert_eq!(serde_json::from_value::<Candle>(encoded).unwrap(), unknown);
     }
+
+    /// Each value lands in its own field, and `new` leaves the rest unknown.
+    #[test]
+    fn a_candle_is_built_from_its_prices_and_the_facts_given() {
+        let candle = Candle::new(
+            dt("2024-01-15T12:00:00Z"),
+            dec!(10),
+            dec!(12),
+            dec!(9),
+            dec!(11),
+        );
+        let bare = Candle {
+            close_time: dt("2024-01-15T12:00:00Z"),
+            open: dec!(10),
+            high: dec!(12),
+            low: dec!(9),
+            close: dec!(11),
+            volume: None,
+            trade_count: None,
+            spread: None,
+            period: None,
+        };
+        assert_eq!(candle, bare);
+
+        let period = Some(Duration::from_secs(60));
+        let full = candle
+            .with_volume(Some(dec!(5)))
+            .with_trade_count(Some(3))
+            .with_spread(Some(dec!(0.5)))
+            .with_period(period);
+        assert_eq!(
+            full,
+            Candle {
+                volume: Some(dec!(5)),
+                trade_count: Some(3),
+                spread: Some(dec!(0.5)),
+                period,
+                ..bare
+            }
+        );
+        assert_eq!(
+            full.with_volume(None)
+                .with_trade_count(None)
+                .with_spread(None)
+                .with_period(None),
+            bare
+        );
+    }
 }
 
 /// Normalised OHLCV [`Candle`] model.
@@ -1344,6 +1392,27 @@ mod tests {
 /// lookahead (see that field's contract). The library's own candle producers
 /// already do this.
 ///
+/// # Building one
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new) and the `with_*` methods, and end a
+/// pattern that names its fields with `..`. The fields stay public to read and assign.
+///
+/// ```
+/// use rust_decimal::Decimal;
+/// use rustrade_data::subscription::candle::{Candle, candle_period};
+///
+/// let open_time = "2026-01-05T14:30:00Z".parse().unwrap();
+/// let close_time = "2026-01-05T14:31:00Z".parse().unwrap();
+/// let [open, high, low, close] = [100, 103, 99, 102].map(Decimal::from);
+///
+/// let candle = Candle::new(close_time, open, high, low, close)
+///     .with_volume(Some(Decimal::from(250)))
+///     .with_period(candle_period(open_time, close_time));
+///
+/// assert_eq!(candle.high, high);
+/// assert_eq!(candle.trade_count, None);
+/// ```
+#[non_exhaustive]
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Deserialize, Serialize)]
 pub struct Candle {
     pub close_time: Timestamp,
@@ -1432,6 +1501,64 @@ pub struct Candle {
     /// bincode, reads only the fields it wrote. `None` serialises as `"period": null`, as for
     /// [`volume`](Self::volume).
     pub period: Option<Duration>,
+}
+
+impl Candle {
+    /// A candle that closed at `close_time`, from its four prices. Its volume, trade count, spread
+    /// and period are unknown (`None`) until the `with_*` methods give them.
+    ///
+    /// The prices are in the order open, high, low, close. They are not checked against each
+    /// other, so two that are swapped go unnoticed.
+    pub fn new(
+        close_time: Timestamp,
+        open: Decimal,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+    ) -> Self {
+        Self {
+            close_time,
+            open,
+            high,
+            low,
+            close,
+            volume: None,
+            trade_count: None,
+            spread: None,
+            period: None,
+        }
+    }
+
+    /// This candle, in which `volume` traded, or whose volume is unknown for `None`. See
+    /// [`volume`](Self::volume).
+    #[must_use]
+    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
+        Self { volume, ..self }
+    }
+
+    /// This candle, made of `trade_count` trades, or of an unknown number for `None`. See
+    /// [`trade_count`](Self::trade_count).
+    #[must_use]
+    pub fn with_trade_count(self, trade_count: Option<u64>) -> Self {
+        Self {
+            trade_count,
+            ..self
+        }
+    }
+
+    /// This candle, whose full bid/ask spread at the close was `spread`, or unknown for `None`.
+    /// See [`spread`](Self::spread).
+    #[must_use]
+    pub fn with_spread(self, spread: Option<Decimal>) -> Self {
+        Self { spread, ..self }
+    }
+
+    /// This candle, which lasted `period` up to its close, or an unknown time for `None`:
+    /// [`candle_period`] gives it from the open and close instants. See [`period`](Self::period).
+    #[must_use]
+    pub fn with_period(self, period: Option<Duration>) -> Self {
+        Self { period, ..self }
+    }
 }
 
 /// The [`Candle::period`] of a candle from `open` to `close`, or `None` if `close` is not after

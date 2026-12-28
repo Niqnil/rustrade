@@ -2247,17 +2247,9 @@ mod tests {
                 time_received: at(millis),
                 exchange: EXCHANGE,
                 instrument: instrument_key(),
-                kind: DataKind::Candle(Candle {
-                    close_time: at(millis),
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume: Some(volume),
-                    trade_count: None,
-                    spread: None,
-                    period: None,
-                }),
+                kind: DataKind::Candle(
+                    Candle::new(at(millis), open, high, low, close).with_volume(Some(volume)),
+                ),
             })),
             at(millis),
         )
@@ -2277,17 +2269,11 @@ mod tests {
                 time_received: at(millis),
                 exchange: EXCHANGE,
                 instrument: instrument_key(),
-                kind: DataKind::Candle(Candle {
-                    close_time: at(millis),
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume: Some(volume),
-                    trade_count: None,
-                    spread: Some(spread),
-                    period: None,
-                }),
+                kind: DataKind::Candle(
+                    Candle::new(at(millis), open, high, low, close)
+                        .with_volume(Some(volume))
+                        .with_spread(Some(spread)),
+                ),
             })),
             at(millis),
         )
