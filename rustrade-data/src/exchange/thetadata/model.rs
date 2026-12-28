@@ -5,7 +5,7 @@ use crate::{
     books::Level,
     subscription::{
         book::OrderBookL1,
-        candle::{Candle, CandleInterval, close_time_from_open},
+        candle::{Candle, CandleInterval, candle_period, close_time_from_open},
     },
 };
 use jiff::{
@@ -660,6 +660,7 @@ impl<'a> Row<'a> {
                 volume: Some(Decimal::from(self.u64("volume")?)),
                 trade_count: Some(self.u64("count")?),
                 spread: None,
+                period: candle_period(open_time, close_time),
             },
             closing_nbbo: self.nbbo()?,
         })
@@ -681,6 +682,7 @@ impl<'a> Row<'a> {
                 volume: Some(Decimal::from(self.u64("volume")?)),
                 trade_count: Some(self.u64("count")?),
                 spread: None,
+                period: candle_period(open_time, close_time),
             },
             vwap: self.decimal_opt("vwap")?,
         })
@@ -950,6 +952,7 @@ mod tests {
                 volume: Some(dec!(300)),
                 trade_count: Some(25),
                 spread: None,
+                period: Some(std::time::Duration::from_secs(86_400)),
             }
         );
         assert_eq!(eod.closing_nbbo.bid, dec!(4.55));
@@ -965,6 +968,22 @@ mod tests {
             late.candle.close_time,
             "2024-03-05T00:00:00Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    #[test]
+    fn an_interval_bar_is_a_candle_of_that_interval() {
+        let bar = Row::parse(
+            r#"{"timestamp":"2024-03-04T09:30:00","open":1.0,"high":1.5,"low":0.9,"close":1.2,"volume":300,"count":25,"vwap":1.1}"#,
+        )
+        .unwrap()
+        .bar(SignedDuration::from_mins(5))
+        .unwrap();
+
+        assert_eq!(
+            bar.candle.close_time,
+            bar.open_time + SignedDuration::from_mins(5)
+        );
+        assert_eq!(bar.candle.period, Some(std::time::Duration::from_secs(300)));
     }
 
     /// An end-of-day report closing at `close`, with a closing NBBO of `bid` and `ask`.

@@ -288,18 +288,26 @@ impl VenueMarketUpdate for DataKind {
     /// A [`Candle`](DataKind::Candle) the state will keep, as the bar it describes.
     ///
     /// Decided by the same rule the `Processor` keeps a candle by, so a candle it drops — one
-    /// closing after its event's instant, or no newer than the one held — releases nothing.
-    /// The bar has no period, since a candle carries no interval, so a session gate never holds it.
+    /// closing after its event's instant, or no newer than the one held — releases nothing. The
+    /// exception is a candle dropped only because one of another timeframe closing at the same
+    /// instant came first: it is a bar of its own, and the venue leaves out what it repeats. It
+    /// releases nothing either where its event is stamped at the other's instant, since the venue
+    /// was given a bar at that instant already.
+    /// The bar's period is the candle's. One without a period is never held by a session gate.
     /// Its volume is the candle's, `None` where the candle carries none: unknown, not zero. So is
     /// its spread, which prices a market order held for this bar.
     fn bar(state: &Self::State, event: &MarketEvent<InstrumentIndex, Self>) -> Option<MarketBar> {
         let DataKind::Candle(candle) = &event.kind else {
             return None;
         };
-        state.takes_candle(candle, event.time_exchange).then(|| {
-            MarketBar::new(candle.open, candle.high, candle.low, candle.close)
+        state.counts_candle(candle, event.time_exchange).then(|| {
+            let bar = MarketBar::new(candle.open, candle.high, candle.low, candle.close)
                 .with_volume(candle.volume)
-                .with_spread(candle.spread)
+                .with_spread(candle.spread);
+            match candle.period {
+                Some(period) => bar.with_period(period),
+                None => bar,
+            }
         })
     }
 
@@ -317,7 +325,7 @@ impl VenueMarketUpdate for DataKind {
             DataKind::Trade(_) => state.takes_trade(event.time_exchange),
             DataKind::OrderBookL1(l1) => state.takes_l1(l1),
             DataKind::Candle(candle) => {
-                state.takes_candle(candle, event.time_exchange)
+                state.counts_candle(candle, event.time_exchange)
                     && candle.volume != Some(Decimal::ZERO)
                     && candle.trade_count != Some(0)
             }
@@ -494,6 +502,7 @@ mod tests {
                 volume: None,
                 trade_count: None,
                 spread,
+                period: None,
             }),
             ..book(
                 Some(Level::new(dec!(99), dec!(4))),
@@ -616,6 +625,7 @@ mod tests {
             volume,
             trade_count,
             spread: None,
+            period: None,
         })
     }
 
@@ -898,6 +908,65 @@ mod tests {
         assert_eq!(volume(Some(dec!(12.5))), Some(dec!(12.5)));
         assert_eq!(volume(None), None);
         assert_eq!(volume(Some(Decimal::ZERO)), Some(Decimal::ZERO));
+    }
+
+    /// `kind` as a candle of `seconds`.
+    fn lasting(kind: DataKind, seconds: u64) -> DataKind {
+        let DataKind::Candle(candle) = kind else {
+            panic!("not a candle: {kind:?}");
+        };
+        DataKind::Candle(rustrade_data::subscription::candle::Candle {
+            period: Some(std::time::Duration::from_secs(seconds)),
+            ..candle
+        })
+    }
+
+    #[test]
+    fn a_candles_period_is_its_bars_and_an_unknown_one_stays_unknown() {
+        let state = DefaultInstrumentMarketData::default();
+        let period = |kind| {
+            <DataKind as VenueMarketUpdate>::bar(&state, &event(60, kind))
+                .expect("the state takes the candle")
+                .period
+        };
+        let candle = candle(60, None, None);
+
+        assert_eq!(period(candle.clone()), None);
+        assert_eq!(
+            period(lasting(candle, 60)),
+            Some(std::time::Duration::from_secs(60))
+        );
+    }
+
+    /// Two timeframes close together: the state keeps the first, and the venue is given both, each
+    /// once.
+    #[test]
+    fn candles_of_two_timeframes_closing_together_are_both_bars_and_a_repeat_is_not() {
+        for (first, second) in [(1, 60), (60, 1)] {
+            let mut state = DefaultInstrumentMarketData::default();
+            let traded = |seconds| lasting(candle(60, Some(dec!(1)), None), seconds);
+            assert!(fresh(&mut state, event(60, traded(first))));
+
+            let other = event(60, traded(second));
+            assert!(<DataKind as VenueMarketUpdate>::bar(&state, &other).is_some());
+            assert!(fresh(&mut state, other));
+            assert_eq!(
+                state.candle.and_then(|held| held.period),
+                Some(std::time::Duration::from_secs(first)),
+                "the first is kept"
+            );
+
+            let repeat = event(60, traded(first));
+            assert!(<DataKind as VenueMarketUpdate>::bar(&state, &repeat).is_none());
+            assert!(!fresh(&mut state, repeat));
+            let unsaid = event(60, candle(60, Some(dec!(1)), None));
+            assert!(<DataKind as VenueMarketUpdate>::bar(&state, &unsaid).is_none());
+            let early = event(59, traded(second));
+            assert!(
+                <DataKind as VenueMarketUpdate>::bar(&state, &early).is_none(),
+                "a candle closing after its event is not counted"
+            );
+        }
     }
 
     /// A kind that reports no price bands never limits a venue.

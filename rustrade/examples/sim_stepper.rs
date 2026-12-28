@@ -57,6 +57,7 @@ use rustrade_instrument::{
     instrument::{Instrument, InstrumentIndex},
 };
 use rustrade_integration::collection::one_or_many::OneOrMany;
+use std::time::Duration;
 
 type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 type AgentEngine = SimEngine<
@@ -203,6 +204,7 @@ fn bar(close_time: Timestamp, close: Decimal) -> EngineEvent<DataKind> {
             volume: Some(dec!(1)),
             trade_count: Some(1),
             spread: None,
+            period: Some(Duration::from_secs(3)),
         }),
     }))
 }
