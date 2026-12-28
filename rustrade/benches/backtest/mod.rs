@@ -46,15 +46,17 @@ use rustrade::{
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
-    subscription::trade::PublicTrade,
+    subscription::{candle::Candle, trade::PublicTrade},
 };
 use rustrade_execution::{
     AccountEvent,
     cash_flow::CashFlow,
     order::{
-        OrderKey, OrderKind, TimeInForce,
-        id::{ClientOrderId, StrategyId},
+        Order, OrderKey, OrderKind, TimeInForce,
+        id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+        report::OrderReport,
         request::{OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, RequestOpen},
+        state::{Open, OrderState},
     },
 };
 use rustrade_instrument::{
@@ -203,6 +205,7 @@ fn benchmark_backtest() {
     bench_backtests_concurrent(&mut c, args_constant, args_dynamic);
     bench_aux_seam(&mut c);
     bench_audit_seam(&mut c);
+    bench_venue_feed(&mut c);
 }
 
 fn bench_backtest(
@@ -742,6 +745,164 @@ fn args_dynamic_seam(risk_free_return: Decimal) -> SeamDynamic {
         strategy: NoOpStrategy,
         risk: DefaultRiskManager::default(),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Venue feed benchmark (issue #1384)
+//
+// One hour of one instrument, the strategy deciding on minute bars, and its orders matched against
+// one-second bars that only the venue sees. The strategy does nothing, so what is timed is the path
+// of each one-second bar:
+//   - `Coarse`      — the minute bars alone: what every other case adds to.
+//   - `Feed`        — the one-second bars as the venue feed.
+//   - `FeedResting` — the same, with `RESTING` orders that each bar is matched against and none
+//                     fills.
+//   - `Shown`       — the one-second bars as the strategy's own data: what matching at the second
+//                     costs without a venue feed, before any work of the strategy's.
+// Every case reports the 3,600 one-second bars as its throughput, `Coarse` included, so that the
+// times and the rates compare alike.
+// ---------------------------------------------------------------------------------------------
+
+/// The seconds of the venue feed benchmark's session.
+const FEED_SECONDS: i64 = 3_600;
+/// The orders resting through `FeedResting`.
+const RESTING: usize = 100;
+
+/// Bars of `period` seconds on the first instrument, over the session, which never trade below 99.
+fn feed_bars(period: i64) -> MarketDataInMemory<DataKind> {
+    let bars = (1..=FEED_SECONDS / period)
+        .map(|bar| {
+            let time = feed_time(bar * period);
+            let close = Decimal::from(100 + bar % 7);
+            MarketStreamEvent::Item(MarketEvent {
+                time_exchange: time,
+                time_received: time,
+                exchange: ExchangeId::BinanceSpot,
+                instrument: InstrumentIndex(0),
+                kind: DataKind::Candle(
+                    Candle::new(time, close, close, Decimal::from(99), close)
+                        .with_volume(Some(Decimal::ONE_HUNDRED))
+                        .with_period(Some(std::time::Duration::from_secs(period.unsigned_abs()))),
+                ),
+            })
+        })
+        .collect();
+    MarketDataInMemory::new(Arc::new(bars))
+}
+
+/// `secs` after the session starts.
+fn feed_time(secs: i64) -> Timestamp {
+    Timestamp::from_second(1_742_860_800 + secs).unwrap()
+}
+
+/// The arguments of a run over `market_data`, whose venue starts with `resting` buy limits below
+/// every price of [`feed_bars`].
+fn args_constant_feed(
+    market_data: MarketDataInMemory<DataKind>,
+    resting: usize,
+) -> (SeamConstant, SeamDynamic) {
+    let Config {
+        risk_free_return,
+        system: SystemConfig {
+            instruments,
+            mut executions,
+        },
+    } = serde_json::from_str(CONFIG).unwrap();
+
+    let ExecutionConfig::Mock(venue) = &mut executions[0];
+    let instrument = venue.initial_state.instruments[0].instrument.clone();
+    let orders = (0..resting).map(|index| {
+        OrderReport::state_only(Order {
+            key: OrderKey {
+                exchange: venue.mocked_exchange,
+                instrument: instrument.clone(),
+                strategy: StrategyId::new("resting"),
+                cid: ClientOrderId::new(format!("resting-{index}")),
+            },
+            side: Side::Buy,
+            price: Some(Decimal::from(50)),
+            quantity: Decimal::ONE,
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            state: OrderState::active(Open::new(
+                VenueOrderId::Assigned(OrderId::new((index + 1).to_string())),
+                feed_time(0),
+                Decimal::ZERO,
+            )),
+        })
+    });
+    venue.initial_state.instruments[0].orders = orders.collect();
+
+    let instruments = IndexedInstruments::new(instruments);
+    let engine_state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+        DefaultInstrumentMarketData::default()
+    })
+    .time_engine_start(feed_time(0))
+    .trading_state(TradingState::Enabled)
+    .build();
+
+    (
+        BacktestArgsConstant::new(instruments, executions, market_data, Daily, engine_state),
+        args_dynamic_seam(risk_free_return),
+    )
+}
+
+fn bench_venue_feed(c: &mut Criterion) {
+    let mut group = c.benchmark_group("Backtest VenueFeed");
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(10));
+    group.sample_size(50);
+    group.throughput(Throughput::Elements(FEED_SECONDS.unsigned_abs()));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for (name, bars) in [("Coarse", 60), ("Shown", 1)] {
+        let (constant, dynamic) = args_constant_feed(feed_bars(bars), 0);
+        let constant = Arc::new(constant);
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || (Arc::clone(&constant), dynamic.clone()),
+                |(constant, dynamic)| {
+                    rt.block_on(backtest::backtest(constant, dynamic))
+                        .unwrap()
+                        .summary
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+    }
+
+    for (name, resting) in [("Feed", 0), ("FeedResting", RESTING)] {
+        let (constant, dynamic) = args_constant_feed(feed_bars(60), resting);
+        let constant = Arc::new(constant.with_venue_feed(feed_bars(1)));
+
+        // Orders that filled, or never rested, would leave the feed nothing to be matched against.
+        let result = rt
+            .block_on(backtest::backtest(Arc::clone(&constant), dynamic.clone()))
+            .unwrap();
+        let instrument = result
+            .engine_state
+            .instruments
+            .instrument_index(&InstrumentIndex(0));
+        assert_eq!(instrument.orders.0.len(), resting, "{name}");
+
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || (Arc::clone(&constant), dynamic.clone()),
+                |(constant, dynamic)| {
+                    rt.block_on(backtest::backtest(constant, dynamic))
+                        .unwrap()
+                        .summary
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
 }
 
 #[derive(Debug, Clone)]
