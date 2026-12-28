@@ -3647,7 +3647,9 @@ fn on_borrow_period<AssetKey, InstrumentKey>(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics acceptable
 mod tests {
     use super::*;
-    use crate::engine::state::{EngineState, order::in_flight_recorder::InFlightRequestRecorder};
+    use crate::engine::state::{
+        EngineState, fee::FeeConversionOutcome, order::in_flight_recorder::InFlightRequestRecorder,
+    };
     use jiff::SignedDuration;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
@@ -8406,7 +8408,7 @@ mod tests {
     }
 
     /// Applying several things together keeps every fill, cut and order report in order, the last
-    /// exit, and whichever fee conversion and cash flow there was.
+    /// exit, and the last fee conversion and cash flow there was.
     #[test]
     fn what_was_applied_together_is_kept_in_order_with_the_last_exit() {
         let closed = |id: &str| {
@@ -8414,13 +8416,32 @@ mod tests {
             let _ = state.update_from_trade(&fill(OrderId::new("open"), Side::Buy, dec!(1)));
             state.update_from_trade(&fill(OrderId::new(id), Side::Sell, dec!(1)))
         };
+        let valued = |id: &str| {
+            Some(FeeConversion {
+                instrument: InstrumentIndex(0),
+                trade_id: TradeId::new(id),
+                asset: AssetIndex(2),
+                fees: dec!(1),
+                outcome: FeeConversionOutcome::NoPricingInstrument,
+            })
+        };
+        let routed = CashFlowRouted::Instrument {
+            instrument: InstrumentIndex(0),
+            carry: CarryUpdate::NoOpenPosition,
+        };
         let mut applied: AccountEventApplied<AssetIndex> = AccountEventApplied {
+            fee_conversion: valued("first"),
             cash_flow: Some(CashFlowRouted::Account),
             ..AccountEventApplied::default()
         };
 
         applied.extend(closed("first"));
+        assert_eq!(applied.fee_conversion, valued("first"));
+        assert_eq!(applied.cash_flow, Some(CashFlowRouted::Account));
+
         let mut second = closed("second");
+        second.fee_conversion = valued("second");
+        second.cash_flow = Some(routed);
         if let Some(exited) = &mut second.exited {
             exited.position_id = PositionId::new("second");
         }
@@ -8437,7 +8458,8 @@ mod tests {
             applied.exited.map(|exited| exited.position_id),
             Some(PositionId::new("second"))
         );
-        assert_eq!(applied.cash_flow, Some(CashFlowRouted::Account));
+        assert_eq!(applied.fee_conversion, valued("second"));
+        assert_eq!(applied.cash_flow, Some(routed));
     }
 
     /// A cut serialised before it said what its order was sent as loads as `Position`, the only
