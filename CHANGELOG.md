@@ -99,6 +99,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reduce-only cut were applied but reported nowhere, and a `StateReplicaManager` did not make the
   cut. When one snapshot closes several positions, only the last `PositionExit` is emitted, with a
   warning.
+- **A fill on an amended order's new venue order id reaches the order's position**
+  (`rustrade`, #1394). A venue that amends by replacing the order, as Hyperliquid does, can report a
+  fill of the replacement before it answers the amend. In `OmsMode::Hedging`, such a fill opened a
+  position of its own or, while another order awaited its venue order id, waited for a report that
+  never replayed it, so it was not booked at all. A fill that names its client order id is now
+  booked to the order's position at once, and one that waited is booked by the amend's answer.
+  - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
+    what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
+  - Still open: a fill that names no client order id, when no other order awaits an id, and one
+    of an order cancelled before its amend was answered.
 
 ## [0.26.0] - 2026-12-26
 
