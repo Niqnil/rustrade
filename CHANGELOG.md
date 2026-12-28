@@ -20,11 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking: `Candle` and `MassiveAggregate` have a new public field, and are now
-  `#[non_exhaustive]`** (`rustrade-data`, #1384, #1387), so that the next new field breaks no
-  caller. Build a `Candle` with the new `Candle::new(close_time, open, high, low, close)` and
-  `with_volume`, `with_trade_count`, `with_spread` and `with_period`, in place of a struct literal
-  (`..candle` included). A pattern that names the fields of either ends with `..`. Reading and
-  assigning the fields, and the serialised form, are unchanged.
+  `#[non_exhaustive]`** (`rustrade-data`, #1384, #1387), so that the next new field breaks no code
+  that builds or matches one. Build a `Candle` with the new
+  `Candle::new(close_time, open, high, low, close)` and `with_volume`, `with_trade_count`,
+  `with_spread` and `with_period`, in place of a struct literal (`..candle` included). A pattern
+  that names the fields of either ends with `..`. Reading and assigning the fields still works. A
+  serialised `Candle` gains the `period` key.
 - **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
   changes the results of some candle backtests:
   - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
