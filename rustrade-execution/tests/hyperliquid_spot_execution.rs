@@ -498,7 +498,23 @@ async fn test_a_spot_lookup_finds_an_amended_order() {
             state: RequestAmend::new(open.id.clone(), patch, current, Decimal::ZERO),
         })
         .await;
-    let amended = response.state.expect("the amend is made");
+    let cancel = async |id| {
+        let request = OrderEvent {
+            key: request_key(),
+            state: RequestCancel { id: Some(id) },
+        };
+        client.cancel_order(request).await
+    };
+    let amended = match response.state {
+        Ok(amended) => amended,
+        Err(error) => {
+            let cancelled = cancel(open.id).await;
+            panic!(
+                "the amend is not made: {error:?}; cancelled: {:?}",
+                cancelled.state
+            );
+        }
+    };
 
     // Judged once the order is cancelled, so a failure leaves none open.
     let mut resting = Vec::new();
@@ -506,14 +522,7 @@ async fn test_a_spot_lookup_finds_an_amended_order() {
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         resting.push(client.fetch_order_status(&key).await);
     }
-    let cancelled = client
-        .cancel_order(OrderEvent {
-            key: request_key(),
-            state: RequestCancel {
-                id: Some(amended.open.id.clone()),
-            },
-        })
-        .await;
+    let cancelled = cancel(amended.open.id.clone()).await;
     assert!(cancelled.state.is_ok(), "{:?}", cancelled.state);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let ended = client.fetch_order_status(&key).await;

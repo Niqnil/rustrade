@@ -139,7 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A cancel refused because an amend had replaced the order moves the engine to the new venue
   order id** (`rustrade`, #1399). The `ExecutionManager` looks the order up, and when it found it
   live under a new venue order id, the engine went on holding the old one, so the next cancel named
-  an order the venue no longer had. The report now links the id replaced.
+  an order the venue no longer had. The report now links the id replaced, and states the order's
+  price, quantity and kind, which the amend may have changed.
 - **Some fills of an order with no `PositionId` are no longer lost while another order awaits its
   venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
   never came: one that had waited for the report that retired its order, one on an id its order was

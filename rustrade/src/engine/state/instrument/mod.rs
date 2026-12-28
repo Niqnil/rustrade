@@ -3799,7 +3799,7 @@ mod tests {
             OrderKind, TimeInForce,
             amend::{AmendPatch, AmendTarget, Amended, RequestAmend},
             id::{ClientOrderId, OrderId, PositionId, StrategyId, VenueOrderId},
-            report::Replaces,
+            report::{Replaces, ReportedTerms},
             request::{OrderRequestAmend, OrderRequestCancel, ReduceOnly, RequestCancel},
             state::{CancelInFlight, Cancelled, Expired, Filled, Open, OpenInFlight},
         },
@@ -6088,16 +6088,21 @@ mod tests {
     }
 
     /// A cancel naming the id an amend has replaced is refused, and the order found live under its
-    /// new id: the order follows the link to it, whether or not the amend is known of, so the next
-    /// cancel names an order the venue has.
+    /// new id: the order follows the link to it and takes the terms it now has, whether or not the
+    /// amend is known of, so the next cancel or amend names an order the venue has. One filled past
+    /// its old quantity is still live.
     #[test]
     fn an_order_a_refused_cancel_finds_replaced_works_on_under_its_new_id() {
-        for amend_known in [true, false] {
+        for (amend_known, quantity, filled) in [
+            (true, dec!(6), dec!(0)),
+            (false, dec!(6), dec!(0)),
+            (true, dec!(20), dec!(12)),
+        ] {
             let (cid, old_id, new_id, position_id) = amended_order();
             let mut state = instrument_state(OmsMode::Netting);
             rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
             if amend_known {
-                send_amend(&mut state, &cid, &old_id, dec!(6));
+                send_amend(&mut state, &cid, &old_id, quantity);
             }
             let cancel = OrderRequestCancel {
                 key: order(
@@ -6112,9 +6117,12 @@ mod tests {
             let live = Open::new(
                 VenueOrderId::Assigned(new_id.clone()),
                 TIME + SignedDuration::from_secs(1),
-                Decimal::ZERO,
+                filled,
             );
-            let report = OrderReport::state_only(order(cid.clone(), OrderState::active(live)))
+            let mut listed = order(cid.clone(), OrderState::active(live));
+            listed.price = Some(dec!(99));
+            listed.quantity = quantity;
+            let report = OrderReport::new(listed, ReportedTerms::ALL)
                 .with_replaces(Replaces::new(old_id.clone()));
             state.update_from_order_snapshot(Snapshot(&report));
             state.update_from_cancel_response(&cancel_refused_with(
@@ -6127,6 +6135,11 @@ mod tests {
                 panic!("expected the order open, got {:?}", tracked.state);
             };
             assert_eq!(open.id, VenueOrderId::Assigned(new_id));
+            assert_eq!(open.filled_quantity, filled);
+            assert_eq!(
+                (tracked.price, tracked.quantity),
+                (Some(dec!(99)), quantity)
+            );
         }
     }
 

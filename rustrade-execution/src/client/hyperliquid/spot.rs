@@ -1330,7 +1330,7 @@ async fn spot_order_lookup(
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     let record = fetch_order_record(&info_client, address, &key.cid).await?;
-    let found = record.map(FoundOrder::Record);
+    let found = record.map(FoundOrder::recorded);
     let status = spot_status_of(&spot_coins, &carried, found.as_ref(), key).await?;
     Ok(lookup_of(status))
 }
@@ -1637,8 +1637,8 @@ mod tests {
             assert!(matches!(order.state, InactiveOrderState::Cancelled(_)));
         }
 
-        /// One `orderStatus` answers a lookup without listing the open orders; a record that does
-        /// not convert is an error, never `Unknown`.
+        /// One `orderStatus` answers a lookup without listing the open orders, unless it finds the
+        /// order `canceled`; a record that does not convert is an error, never `Unknown`.
         #[tokio::test]
         async fn a_spot_order_status_is_one_order_status_request() {
             use super::super::super::common::info_tests::{exchange_client_against, test_wallet};

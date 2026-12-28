@@ -2135,7 +2135,8 @@ mod amend_tests {
         let take_profit = OrderKind::TakeProfitLimit {
             trigger_price: setup.price(dec!(0.89)),
         };
-        // Judged once every order is cancelled, so a failure leaves none open.
+        // Judged once every order is cancelled, so a failure leaves none open: an amend not made
+        // cancels the order as placed.
         let mut found = Vec::new();
         for (kind, time_in_force) in [(OrderKind::Limit, post_only), (take_profit, gtc)] {
             let cid = ClientOrderId::uuid();
@@ -2145,7 +2146,13 @@ mod amend_tests {
             let new_price = setup.price(dec!(0.84));
             let patch = AmendPatch::default().with_price(new_price);
             let response = setup.amend(&cid, &open, current, patch).await;
-            let amended = response.state.expect("the amend is made");
+            let amended = match response.state {
+                Ok(amended) => amended,
+                Err(error) => {
+                    setup.cancel(&cid, open.id).await;
+                    panic!("the {kind} amend is not made: {error:?}");
+                }
+            };
             let key = OrderKey {
                 exchange: ExchangeId::HyperliquidPerp,
                 instrument: setup.instrument.clone(),

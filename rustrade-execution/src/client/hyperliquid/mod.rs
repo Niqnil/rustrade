@@ -155,7 +155,8 @@
 //! [`TimeInForce::Unreported`](crate::order::TimeInForce::Unreported). Once a stop-limit or
 //! take-profit-limit order triggers, the listing shows the order it placed, under the same id, as
 //! `Gtc` but without the trigger price, so it is read as that `Limit` order. `orderStatus` keeps
-//! the placement record, with its trigger and its missing time in force. The
+//! the placement record, with its trigger and its missing time in force, but an amended order that
+//! rests is looked up in the listing, so once triggered it too is read as that `Limit` order. The
 //! `orderUpdates` stream carries neither the kind nor the time in force, so the account stream
 //! reports its orders as `OrderKind::Limit` with `TimeInForce::Unreported`. Track the kind from
 //! the placement request.
@@ -185,7 +186,12 @@
 //! learned from the pair, and adds it to each report of the new order, through any number of
 //! modifies, so its quantity and fill are totals. That memory is the client's, shared by its
 //! clones, and starts empty: an order modified while none of its account streams was reading,
-//! or before the process started, is reported without the fills before the modify.
+//! or before the process started, is reported without the fills before the modify, until an order
+//! lookup by cloid reads the order it replaced. Two cases stay short:
+//! - **Several modifies unread:** a lookup reads only the last order replaced, so what filled
+//!   before the earlier modifies is left out.
+//! - **The new order has already ended** when it is first looked up: Hyperliquid then answers with
+//!   that order alone, so what filled before the modify is left out.
 //!
 //! # Time in force
 //!
@@ -1587,7 +1593,7 @@ async fn perp_order_lookup(
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     let record = fetch_order_record(&info_client, address, &key.cid).await?;
-    let found = record.map(FoundOrder::Record);
+    let found = record.map(FoundOrder::recorded);
     Ok(lookup_of(perp_status_of(
         &dexes,
         &carried,

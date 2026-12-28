@@ -302,7 +302,7 @@ fn modify_refusal(reason: String) -> UnindexedOrderError {
 
 /// Record what the answer `state` to the modify `plan` of the order under `key` says: a made
 /// amend moves the order to its new `oid`, carrying what had filled into it unless the account
-/// stream already has; an amend that ended the order ends it.
+/// stream, or a lookup that read more of it, already has; an amend that ended the order ends it.
 pub(super) fn record_amend(
     known_live: &SharedKnownLiveOrders,
     carried: &CarriedFills,
@@ -317,9 +317,8 @@ pub(super) fn record_amend(
                 .id
                 .assigned()
                 .and_then(|OrderId(oid)| oid.parse::<u64>().ok())
-                && !plan.filled.is_zero()
             {
-                carried.carry_if_absent(oid, plan.filled);
+                carried.carry_at_least(oid, plan.filled);
             }
             known_live
                 .lock()
