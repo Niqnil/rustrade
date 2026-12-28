@@ -283,6 +283,44 @@ pub struct VenueInstrumentMarket {
     /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot): a restored venue limits no
     /// instrument until its feed reports a band again.
     pub band: VenuePriceBand,
+
+    /// The last trading its resting orders were matched against, or `None` before any was. What
+    /// tells a bar that repeats trading already matched: see [`Matched::is_repeated_by`].
+    ///
+    /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot), as nothing here is.
+    matched: Option<Matched>,
+}
+
+/// The last trading an instrument's resting orders were matched against: up to when, and what
+/// reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Matched {
+    through: Timestamp,
+    source: MatchedSource,
+}
+
+/// What reported the trading in a [`Matched`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchedSource {
+    /// A trade print.
+    Print,
+    /// A bar, of this [`period`](MarketBar::period).
+    Bar(Option<Duration>),
+}
+
+impl Matched {
+    /// Whether `bar`, which began at `began`, repeats trading already matched: it began before the
+    /// instant matched through, and something other than a bar of its own period reported that.
+    ///
+    /// Bars of one period follow one another, so an overlap between two of them is only in how
+    /// they are labelled: an hourly bar cut short by a session is still labelled an hour long. A
+    /// bar that does not say its period is never taken as a repeat, since when it began is not
+    /// known.
+    fn is_repeated_by(&self, bar: &MarketBar, began: Option<Timestamp>) -> bool {
+        bar.period.is_some()
+            && self.source != MatchedSource::Bar(bar.period)
+            && began.is_some_and(|began| began < self.through)
+    }
 }
 
 impl VenueInstrumentMarket {
@@ -3895,6 +3933,30 @@ impl SimulatedVenue {
         // its session is closed, the observation moves the price the venue holds but neither
         // crosses nor releases an order.
         let matches = entry.matches() && !closed;
+        // Under `Wait`, an observation that shows nothing trading moves the price but fills no one.
+        let crosses_resting =
+            matches && (fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }));
+        // A bar of trading the resting orders were already matched against, print by print or bar
+        // by finer bar, would fill them from the same volume twice.
+        let resting_bar = resting_bar.filter(|bar| !bar.repeats);
+        if crosses_resting {
+            let source = match (&resting_bar, trade) {
+                (Some(resting), _) => Some(MatchedSource::Bar(resting.bar.period)),
+                // A print beside a book is evidence only where the queue is modelled.
+                (None, Some(_))
+                    if !snapshot.has_book() || self.resting_queue == QueueModel::Displayed =>
+                {
+                    Some(MatchedSource::Print)
+                }
+                (None, _) => None,
+            };
+            if let Some(source) = source {
+                entry.matched = Some(Matched {
+                    through: time_exchange,
+                    source,
+                });
+            }
+        }
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
@@ -3915,9 +3977,6 @@ impl SimulatedVenue {
         // Swept before matching, so an order whose deadline this tick has reached cannot trade on
         // the very tick that retires it -- see `advance_time`.
         events.append(&mut self.sweep_expired(time_exchange));
-        // Under `Wait`, an observation that shows nothing trading moves the price but fills no one.
-        let crosses_resting =
-            matches && (fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }));
         match self.market_order_timing {
             MarketOrderTiming::NextBar(price) => {
                 if let Some(bar) = bar {
@@ -3979,17 +4038,24 @@ impl SimulatedVenue {
         bar: MarketBar,
         at: Timestamp,
     ) -> RestingBar {
-        let previous = self
-            .market
-            .get(instrument)
-            .map(|last| (last.time_exchange, last.bar));
+        let last = self.market.get(instrument);
+        let previous = last.map(|last| (last.time_exchange, last.bar));
+        let matched = last.and_then(|last| last.matched);
         let began = match bar.period {
-            Some(period) => session::bar_start(at, period),
+            // Bars of one period follow one another, however they are labelled: one whose label
+            // begins inside the bar before it begins where that one ended.
+            Some(period) => session::bar_start(at, period).map(|began| {
+                matched
+                    .filter(|matched| matched.source == MatchedSource::Bar(bar.period))
+                    .map_or(began, |matched| began.max(matched.through))
+            }),
             None => previous.map(|(time, _)| time),
         };
+        let repeats = matched.is_some_and(|matched| matched.is_repeated_by(&bar, began));
         RestingBar {
             bar,
             began,
+            repeats,
             opens_session: self.opens_session(instrument, at, &bar, previous),
         }
     }
@@ -10979,10 +11045,13 @@ fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct RestingBar {
     bar: MarketBar,
-    /// When the bar began: its observation's instant less its
-    /// [`period`](MarketBar::period), else, for a bar of unknown length, the venue's previous
-    /// observation of the instrument. `None` if neither says.
+    /// When the bar began: its observation's instant less its [`period`](MarketBar::period), but
+    /// no earlier than the end of a bar of the same period matched just before it. For a bar of
+    /// unknown length, the venue's previous observation of the instrument. `None` if neither says.
     began: Option<Timestamp>,
+    /// Whether the bar repeats trading the resting orders were already matched against, so that
+    /// it is no evidence for them: see [`Matched::is_repeated_by`].
+    repeats: bool,
     /// Whether the bar is the first observation of a session of the instrument's calendar: see
     /// [`SimulatedVenue::opens_session`].
     opens_session: bool,

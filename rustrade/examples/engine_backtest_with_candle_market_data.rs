@@ -47,7 +47,7 @@ use rustrade::{
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
-    subscription::candle::{Candle, IntervalStep, close_time_from_open},
+    subscription::candle::{Candle, IntervalStep, candle_period, close_time_from_open},
 };
 use rustrade_execution::{
     AccountEvent,
@@ -153,6 +153,7 @@ fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
                 volume: Some(Decimal::from(5)),
                 trade_count: Some(100),
                 spread: None,
+                period: candle_period(open_time, close_time),
             };
 
             MarketStreamEvent::Item(MarketEvent {

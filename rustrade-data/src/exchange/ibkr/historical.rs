@@ -67,7 +67,7 @@ use crate::{
     exchange::offset_date_time::{offset_from_utc, utc_from_offset},
     subscription::{
         book::OrderBookL1,
-        candle::{Candle, IntervalStep, close_time_from_open},
+        candle::{Candle, IntervalStep, candle_period, close_time_from_open},
         trade::PublicTrade,
     },
 };
@@ -1678,6 +1678,7 @@ pub(super) fn bar_to_candle(
         volume,
         trade_count,
         spread: None,
+        period: candle_period(open_time, close_time),
     })
 }
 
@@ -1792,6 +1793,7 @@ mod tests {
             Timestamp::new(open.unix_timestamp(), 0).unwrap() + SignedDuration::from_hours(1)
         );
         assert_eq!(utc(candle.close_time).hour(), 17);
+        assert_eq!(candle.period, Some(std::time::Duration::from_secs(3600)));
     }
 
     #[test]

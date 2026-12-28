@@ -40,7 +40,7 @@ use crate::exchange::lse::client::LseClient;
 use crate::exchange::lse::error::LseError;
 use crate::exchange::lse::market::{LseMarketCode, candle_interval_str};
 use crate::subscription::candle::{
-    Candle, CandleInterval, IntervalStep, close_time_from_open, open_time_from_close,
+    Candle, CandleInterval, IntervalStep, candle_period, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
@@ -602,6 +602,7 @@ impl CandleSeries {
             volume: row.volume,
             trade_count: row.trades,
             spread: None,
+            period: candle_period(row.open_time, close_time),
         })
     }
 }

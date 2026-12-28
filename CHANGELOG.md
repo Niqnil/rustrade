@@ -11,9 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
   simulated margin account follows, without their configuration.
+- **`Candle::period` and `candle_period`** (`rustrade-data`, #1384): how long a candle lasted, so
+  that candles of several timeframes can be told apart. Every historical client, stream and
+  `aggregate_candles` sets it. A candle stored without it still loads, as `None`.
+  `MassiveAggregate` gains `start_timestamp`, which the period of a streamed candle comes from.
+
+### Changed
+
+- **Breaking: `Candle` and `MassiveAggregate` have a new public field** (`rustrade-data`, #1384).
+  Code that builds a `Candle` with a struct literal adds `period`, from `candle_period` or `None`.
+- **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
+  changes the results of some candle backtests:
+  - A candle outside its instrument's session fills no resting or held order, under a session
+    calendar. Every candle used to count as in the session.
+  - After a gap in the candles, an order placed during the gap is tested against the next candle's
+    low and high. It used to be tested against its close alone.
 
 ### Fixed
 
+- **A simulated venue fed trades and candles, or candles of two timeframes, no longer fills a
+  resting order from the same trading twice** (`rustrade-execution`, `rustrade`, #1384). A candle
+  that repeats trades or finer candles already matched is left out for resting orders. Before, a
+  candle beside a feed of trades could fill an order from a low that traded before the order
+  arrived, and under `RestingLiquidity::Capped` its volume was given out again. When two candles of
+  different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
+  first, but now warns, and the venue matches both.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

@@ -15,7 +15,7 @@ use crate::{
     subscription::{
         Map, SubscriptionKind,
         book::{OrderBookL1, OrderBooksL1},
-        candle::{Candle, Candles},
+        candle::{Candle, Candles, candle_period},
         quote::{Quote, Quotes},
         trade::{PublicTrade, PublicTrades},
     },
@@ -182,6 +182,9 @@ pub struct MassiveAggregate {
     /// [`provenance`](Self::provenance).
     #[serde(rename = "v", with = "rust_decimal::serde::float")]
     pub volume: Decimal,
+    /// The window's start in milliseconds since the epoch, or `None` where the message has none.
+    #[serde(rename = "s", default)]
+    pub start_timestamp: Option<i64>,
     /// The window's end in milliseconds since the epoch, exclusive: its start plus the interval.
     #[serde(rename = "e")]
     pub end_timestamp: i64,
@@ -323,9 +326,10 @@ impl MassiveKind for Candles {
 
     fn event(aggregate: MassiveAggregate) -> Candle {
         let provenance = aggregate.provenance();
+        let close_time = aggregate.time_exchange();
 
         Candle {
-            close_time: aggregate.time_exchange(),
+            close_time,
             open: aggregate.open,
             high: aggregate.high,
             low: aggregate.low,
@@ -333,6 +337,9 @@ impl MassiveKind for Candles {
             volume: provenance.volume(aggregate.volume),
             trade_count: None,
             spread: None,
+            period: aggregate
+                .start_timestamp
+                .and_then(|start| candle_period(millis_to_timestamp(start), close_time)),
         }
     }
 }
@@ -616,6 +623,7 @@ mod tests {
 
         assert_eq!(candle.time_exchange.as_millisecond(), start + 60_000);
         assert_eq!(candle.kind.close_time, candle.time_exchange);
+        assert_eq!(candle.kind.period, Some(std::time::Duration::from_secs(60)));
         assert_eq!(candle.kind.open, dec!(150.1));
         assert_eq!(candle.kind.high, dec!(150.5));
         assert_eq!(candle.kind.low, dec!(150.05));

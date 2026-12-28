@@ -802,6 +802,24 @@ pub enum PostOnlyCrossing {
 /// errs towards fewer fills: live, such an order misses only what traded in the first moments of
 /// the next bar, before it arrived.
 ///
+/// # A feed of more than one timeframe
+/// A bar repeats the trades, or the finer bars, that it was built from. So a bar that says its
+/// [`period`](crate::market::MarketBar::period) reaches no resting order if it began before the
+/// last instant they were matched up to, by a trade print or by a bar of another period: what it
+/// holds was matched already, in more detail. The venue still takes its price from it. In a
+/// stretch with no finer data at all, the coarser bar is matched as the only one is.
+///
+/// - **Only whole bars are left out.** Where the finer data covers part of a bar, the rest of that
+///   bar fills nothing.
+/// - **Bars of one period are never taken as repeats of one another.** Their labels can overlap,
+///   where a session cuts a bar short, or a daily bar is labelled from its first trade. A bar whose
+///   label begins inside the bar before it is taken to begin where that one ended.
+/// - **A bar with no period is matched as if it were the only one,** so beside finer data it can
+///   fill an order twice over under [`RestingLiquidity::Capped`], or from a price that traded
+///   before the order arrived.
+/// - **A print beside a book** counts only where the queue is modelled
+///   ([`QueueModel::Displayed`]). Otherwise it reaches no order, and a bar is still matched.
+///
 /// # What it does not cover
 /// How much fills. A reached order fills its whole remainder unless the venue is configured with
 /// [`RestingLiquidity::Capped`], which limits it to what traded in the print or bar that reached

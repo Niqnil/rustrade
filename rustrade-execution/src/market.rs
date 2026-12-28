@@ -185,6 +185,10 @@ impl MarketSnapshot {
 /// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
 /// count for an order".
 ///
+/// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
+/// than one, or trades beside bars, does not match its resting orders against the same trading
+/// twice: see [`RestingFill`](crate::fill::RestingFill)'s "A feed of more than one timeframe".
+///
 /// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
 /// so build one with [`new`](Self::new).
 #[non_exhaustive]
