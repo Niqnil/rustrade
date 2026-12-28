@@ -305,7 +305,7 @@ impl<Event, Output> ProcessAudit<Event, Output> {
 
         Self {
             event,
-            outputs: outputs.extend(NoneOneOrMany::One(output.into())),
+            outputs: outputs.push(output.into()),
             errors,
             shutdown,
         }

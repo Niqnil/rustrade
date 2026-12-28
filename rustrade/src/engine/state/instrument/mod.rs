@@ -771,18 +771,21 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 /// The trade a venue reports ([`AccountEventKind::Trade`]) and the one booked can differ, and
 /// PnL follows the one booked. [`Self::trade`] is the reported fill, changed as follows, where each
 /// applies:
-/// - the instrument's own [`FeeModelConfig`] fee, if it has one, is added to the venue's;
+/// - the instrument's own [`FeeModelConfig`] fee, if it has one, is added to the venue's. It is a
+///   quote amount, so where the venue charged another asset, [`AssetFees::fees`] mixes the two;
 /// - a fee in a third asset has its quote equivalent, if the engine could value it (see
 ///   [`FeeConversion`]);
 /// - the quantity of a spot fill charged in the base asset is net of that fee, and rounded to the
-///   instrument's quantity step;
-/// - a reduce-only fill is cut so it neither grows nor flips the position, and keeps the cut's
-///   share of the fees. The rest of them is on [`ReduceOnlyCapped::fees_unattributed`];
+///   instrument's quantity step. A fee larger than the fill turns its side around;
+/// - a reduce-only fill is cut so it neither grows nor flips the position, and keeps the share of
+///   the fees that the quantity booked is of the whole. The rest of them is on
+///   [`ReduceOnlyCapped::fees_unattributed`];
 /// - a venue settlement larger than the position it reduces is cut to that position, its fees in
 ///   proportion.
 ///
 /// See [`InstrumentState::update_from_trade`] for each. The IDs, the times and the price are the
-/// venue's.
+/// venue's. The fee PnL charges is [`AssetFees::fees_quote`], and a fee with none is not charged.
+/// The quantity is never negative.
 ///
 /// One per fill booked, on the event that booked it, which is not always the event that reported
 /// it: in [`OmsMode::Hedging`] a fill that arrives before its order is acknowledged waits for the
@@ -791,9 +794,15 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 /// ([`TradeOrigin::Expiry`]).
 ///
 /// Not every change of a position is a fill: a split changes its size and entry price and books
-/// none. A fill applied to no position, as a settlement that fits none, is not booked, and is
-/// counted on
-/// [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
+/// none, not even when it leaves nothing of the position and so closes it.
+///
+/// Not every fill reported is booked:
+/// - A venue settlement that fits no position, or the part of one larger than its position, is
+///   counted on
+///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
+/// - In [`OmsMode::Hedging`], a fill still waiting for the report that names its order is counted
+///   nowhere. One is dropped if its instrument expires first, or if a cancel answer leaves no order
+///   it could be waiting for.
 ///
 /// Carried by [`EngineOutput::FillBooked`](crate::engine::EngineOutput::FillBooked).
 ///
@@ -801,7 +810,7 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct FillBooked<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
-    /// The fill as booked. Its quantity is zero when nothing was left to move a position, by a
+    /// The fill as booked. Its quantity is zero when nothing was left to move a position, after a
     /// reduce-only cut or a base-asset fee as large as the fill.
     pub trade: Trade<AssetKey, InstrumentKey>,
     /// The position the fill was booked to.
@@ -835,7 +844,8 @@ fn awaits_venue_id(state: &ActiveOrderState) -> bool {
 ///
 /// Returned by [`InstrumentState::update_from_trade`] for one fill, by
 /// [`InstrumentState::update_from_order_snapshot`] for the fills it replays and what the snapshot
-/// did to its order, and by [`InstrumentState::update_from_cancel_response`] for the fills it
+/// did to its order, by [`InstrumentState::update_from_account_snapshot`] for the same of every
+/// order it lists, and by [`InstrumentState::update_from_cancel_response`] for the fills it
 /// replays.
 /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
 /// returns one for every account event, and sets [`cash_flow`](Self::cash_flow) for a cash flow.
@@ -849,12 +859,6 @@ pub struct AccountEventApplied<
     /// The position a fill closed, if any. Of fills replayed together, only the last one's: see
     /// [`InstrumentState::update_from_order_snapshot`].
     pub exited: Option<PositionExited<AssetKey, InstrumentKey>>,
-    /// Each fill the engine booked, in the order booked: see [`FillBooked`].
-    ///
-    /// `#[serde(default)]` so outputs serialised before this field existed still load. Named
-    /// `Vec::new`, as `orders` names its default, so serde adds no `Default` bound.
-    #[serde(default = "Vec::new")]
-    pub fills: Vec<FillBooked<AssetKey, InstrumentKey>>,
     /// Each reduce-only fill the engine cut or applied none of, in the order applied.
     pub capped: Vec<ReduceOnlyCapped<InstrumentKey>>,
     /// How the engine valued the fee of a fill charged in a third asset, when the event was such a
@@ -879,6 +883,13 @@ pub struct AccountEventApplied<
     /// bound.
     #[serde(default = "Option::default")]
     pub cash_flow: Option<CashFlowRouted<InstrumentKey>>,
+    /// Each fill the engine booked, in the order booked: see [`FillBooked`].
+    ///
+    /// `#[serde(default)]` so outputs serialised before this field existed still load, and last so
+    /// that formats that store fields by position load them too. Named `Vec::new`, as `orders`
+    /// names its default, so serde adds no `Default` bound.
+    #[serde(default = "Vec::new")]
+    pub fills: Vec<FillBooked<AssetKey, InstrumentKey>>,
 }
 
 /// Where the engine routed a [`CashFlow`] account event, and, for one routed to an instrument,
@@ -959,7 +970,10 @@ impl<AssetKey, InstrumentKey, ExchangeKey>
     /// Known limitation: only the last [`PositionExited`] is kept. When several fills each close a
     /// position, the earlier exits are applied to the tear sheet but not returned, and a warning
     /// says so. Every fill is in [`Self::fills`].
-    pub(crate) fn extend(&mut self, other: Self) {
+    pub(crate) fn extend(&mut self, other: Self)
+    where
+        InstrumentKey: Debug,
+    {
         let Self {
             exited,
             fills,
@@ -969,21 +983,46 @@ impl<AssetKey, InstrumentKey, ExchangeKey>
             cash_flow,
         } = other;
 
+        self.keep_last_exit(exited);
+        self.fills.extend(fills);
+        self.capped.extend(capped);
+        self.orders.extend(orders);
+        self.fee_conversion = fee_conversion.or(self.fee_conversion.take());
+        self.cash_flow = cash_flow.or(self.cash_flow.take());
+    }
+
+    /// Append what one fill did, after what this holds.
+    fn push_fill(
+        &mut self,
+        fill: FillBooked<AssetKey, InstrumentKey>,
+        capped: Option<ReduceOnlyCapped<InstrumentKey>>,
+        exited: Option<PositionExited<AssetKey, InstrumentKey>>,
+    ) where
+        InstrumentKey: Debug,
+    {
+        self.keep_last_exit(exited);
+        // Nearly every event books one fill, so room for that one and no more.
+        self.fills.reserve_exact(1);
+        self.fills.push(fill);
+        self.capped.extend(capped);
+    }
+
+    /// Hold `exited`, if there is one, in place of any earlier exit, warning that it is dropped.
+    fn keep_last_exit(&mut self, exited: Option<PositionExited<AssetKey, InstrumentKey>>)
+    where
+        InstrumentKey: Debug,
+    {
         if let Some(exited) = exited
             && let Some(dropped) = self.exited.replace(exited)
         {
             warn!(
+                instrument = ?dropped.instrument,
                 position_id = %dropped.position_id,
                 time_exit = %dropped.time_exit,
                 "fills applied together: dropping an earlier PositionExited — only the final \
                  exit event will be returned to the caller"
             );
         }
-        self.fills.extend(fills);
-        self.capped.extend(capped);
-        self.orders.extend(orders);
-        self.fee_conversion = fee_conversion.or(self.fee_conversion.take());
-        self.cash_flow = cash_flow.or(self.cash_flow.take());
     }
 }
 
@@ -1426,7 +1465,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn replay_account_snapshot(
         &mut self,
         snapshot: &InstrumentAccountSnapshot<ExchangeKey, AssetKey, InstrumentKey>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
@@ -1733,7 +1772,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///
     /// Returns what the snapshot did to its order and, when a deferred fill (queued during a
     /// fill-before-ack race in `OmsMode::Hedging`) is replayed on this ack transition, what the
-    /// fills it replays did: the [`PositionExited`] one closes, and each reduce-only fill capped.
+    /// fills it replays did: each fill booked, the [`PositionExited`] one closes, and each
+    /// reduce-only fill capped.
     /// Callers must propagate these to the engine's output path.
     ///
     /// # Known limitation — single exit per deferred replay
@@ -1798,7 +1838,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn replay_order_snapshot(
         &mut self,
         report: Snapshot<&OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
@@ -1924,7 +1964,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         exchange_id: OrderId,
         position_id: Option<PositionId>,
         applied: &mut AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) where
         AssetKey: Debug + Clone + SameAsset,
         InstrumentKey: Debug + Clone + PartialEq,
@@ -1974,8 +2014,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///
     /// # Returns
     ///
-    /// What the fills this answer replays did (see below): the position one closed, and any it
-    /// capped. Empty when it replays none, and its `orders` is always empty.
+    /// What the fills this answer replays did (see below): each fill booked, the position one
+    /// closed, and any it capped. Empty when it replays none, and its `orders` is always empty.
     ///
     /// # Late-fill race after cancel ack
     ///
@@ -2027,7 +2067,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn replay_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
@@ -2412,10 +2452,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         }
     }
 
-    /// `effective`, moved as [`Trade::holding_move`] says for the position at `position_id`, as
-    /// it stands before the fill, with the cut it reports if a reduce-only fill is cut. `None`
-    /// for a fill that moves the position by its own side and quantity. See the base-asset fee
-    /// and reduce-only sections of [`Self::update_from_trade`].
+    /// `effective`, moved as [`Trade::holding_move`] says for the position at `position_id`, whose
+    /// signed size before the fill is `held`, with the cut it reports if a reduce-only fill is cut.
+    /// `None` for a fill that moves the position by its own side and quantity. See the base-asset
+    /// fee and reduce-only sections of [`Self::update_from_trade`].
     ///
     /// Two copies of one fill, because the move nets only the fee the venue reported, read from
     /// `trade`, while the fill booked keeps everything else of `effective`, the fee this state's
@@ -2430,6 +2470,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         trade: &Trade<AssetKey, InstrumentKey>,
         effective: &Trade<AssetKey, InstrumentKey>,
         position_id: &PositionId,
+        held: Decimal,
         reduce_only: ReduceOnly,
     ) -> Option<(
         Trade<AssetKey, InstrumentKey>,
@@ -2439,7 +2480,6 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         AssetKey: Clone + SameAsset,
         InstrumentKey: Clone + Debug,
     {
-        let held = self.position.quantity_signed(position_id);
         let moved = trade.holding_move(&self.instrument, held, reduce_only)?;
 
         let mut netted = effective.clone();
@@ -2906,7 +2946,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn replay_trade(
         &mut self,
         trade: &Trade<AssetKey, InstrumentKey>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         AssetKey: Debug + Clone + SameAsset,
@@ -3162,11 +3202,17 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             None => {
                 let reduce_only = reduce_only_fills
                     .iter()
-                    .find(|(id, _)| *id == trade.id)
-                    .map(|(_, reduce_only)| *reduce_only)
+                    .find(|(instrument, id, _)| *id == trade.id && *instrument == trade.instrument)
+                    .map(|(_, _, reduce_only)| *reduce_only)
                     .or_else(|| self.reduce_only_order(trade).map(|order| order.reduce_only))
                     .unwrap_or_default();
-                self.move_holding(trade, effective_trade, &position_id, reduce_only)
+                self.move_holding(
+                    trade,
+                    effective_trade,
+                    &position_id,
+                    quantity_before,
+                    reduce_only,
+                )
             }
             Some(_) => None,
         };
@@ -3176,7 +3222,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         };
         // The fill as booked. Owned, for the `FillBooked` returned: the venue's own is copied only
         // when nothing above changed it.
-        let booked = netted.or(augmented).unwrap_or_else(|| trade.clone());
+        let mut booked = netted.or(augmented).unwrap_or_else(|| trade.clone());
+        // A size, as a netted or cut quantity already is: the side gives the direction.
+        booked.quantity = booked.quantity.abs();
 
         // Step 3: Update the position.
         //
@@ -3235,17 +3283,13 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
         }
 
-        replayed.extend(AccountEventApplied {
-            exited,
-            fills: vec![FillBooked {
-                trade: booked,
-                position_id,
-                quantity_before,
-                quantity_after,
-            }],
-            capped: Vec::from_iter(capped),
-            ..AccountEventApplied::default()
-        });
+        let fill = FillBooked {
+            trade: booked,
+            position_id,
+            quantity_before,
+            quantity_after,
+        };
+        replayed.push_fill(fill, capped, exited);
         replayed
     }
 
@@ -3301,7 +3345,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         &mut self,
         trade: &Trade<AssetKey, InstrumentKey>,
         replayed: &mut AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentKey, TradeId, ReduceOnly)],
     ) -> Option<PositionId>
     where
         AssetKey: Debug + Clone + SameAsset,
@@ -3678,6 +3722,20 @@ mod tests {
 
     const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
     const TIME: Timestamp = Timestamp::MIN;
+
+    /// Each booked fill's quantity, and its position's signed size before and after it.
+    fn moves(fills: &[FillBooked]) -> Vec<(Decimal, Decimal, Decimal)> {
+        fills
+            .iter()
+            .map(|fill| {
+                (
+                    fill.trade.quantity,
+                    fill.quantity_before,
+                    fill.quantity_after,
+                )
+            })
+            .collect()
+    }
 
     /// The single instrument every test here trades, as an owned [`InstrumentState`] in the
     /// requested [`OmsMode`].
@@ -4575,9 +4633,15 @@ mod tests {
         state.update_from_trade(&fill(exchange_id.clone(), Side::Buy, dec!(4)));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
 
-        state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(1)));
+        let applied =
+            state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(1)));
 
         assert!(state.pending_fills.is_empty(), "replayed");
+        assert_eq!(
+            moves(&applied.fills),
+            [(dec!(4), dec!(0), dec!(4)), (dec!(1), dec!(4), dec!(5))],
+            "the parked fill first"
+        );
         assert_eq!(open_position_ids(&state), vec![position_id.clone()]);
         assert_eq!(
             state
@@ -5169,16 +5233,15 @@ mod tests {
     }
 
     /// A forced fill reported with a negative quantity is measured by its size, so a large one is
-    /// capped rather than flipping the position it reduces.
+    /// capped rather than flipping the position it reduces, and is booked at its size.
     #[test]
     fn a_hedged_forced_fill_with_a_negative_quantity_is_capped_by_its_size() {
         let mut state = hedged_positions(&[("long", dec!(2))], &[]);
 
-        let exited = state
-            .update_from_trade(&liquidation(Side::Sell, dec!(-5)))
-            .exited;
+        let applied = state.update_from_trade(&liquidation(Side::Sell, dec!(-5)));
 
-        let Some(exited) = exited else {
+        assert_eq!(moves(&applied.fills), [(dec!(2), dec!(2), dec!(0))]);
+        let Some(exited) = applied.exited else {
             panic!("the long is closed");
         };
         assert_eq!(exited.quantity_abs_max, dec!(2));
@@ -7666,6 +7729,11 @@ mod tests {
             flat.update_from_trade(&fill_charging(Side::Buy, dec!(1), base, dec!(1)))
         });
         assert!(applied.exited.is_none());
+        assert_eq!(
+            moves(&applied.fills),
+            [(dec!(0), dec!(0), dec!(0))],
+            "booked, though it moved nothing"
+        );
         assert!(netting_position(&flat).is_none());
         assert_eq!(warnings, 1);
         assert_eq!(flat.tear_sheet.pnl_returns.fees_unattributed, dec!(100));
@@ -9038,7 +9106,7 @@ mod tests {
 
         let applied = state.replay_cancel_response(
             &cancel_answered(&cid, &exchange_id),
-            &[(closing.id.clone(), ReduceOnly::Position)],
+            &[(InstrumentIndex(0), closing.id.clone(), ReduceOnly::Position)],
         );
 
         assert_eq!(
@@ -9046,11 +9114,13 @@ mod tests {
             Some(position_id)
         );
         assert_eq!(applied.capped.len(), 1);
+        assert_eq!(moves(&applied.fills), [(dec!(2), dec!(-2), dec!(0))]);
         assert!(state.position.positions.is_empty());
     }
 
     /// A replica, which records no request in flight, cuts a fill it is told is reduce-only, and
-    /// only that fill.
+    /// only that fill: not another of its instrument, nor one of another instrument that shares its
+    /// trade ID.
     #[test]
     fn a_replayed_fill_named_reduce_only_is_cut_without_its_order() {
         let mut state = instrument_state(OmsMode::Netting);
@@ -9059,11 +9129,24 @@ mod tests {
         let mut other = named.clone();
         other.id = TradeId::new("other");
 
+        let elsewhere = [(InstrumentIndex(1), named.id.clone(), ReduceOnly::Position)];
+        assert!(
+            state
+                .clone()
+                .replay_trade(&named, &elsewhere)
+                .capped
+                .is_empty()
+        );
+
         let applied = state.replay_trade(
             &named,
             &[
-                (TradeId::new("unrelated"), ReduceOnly::Position),
-                (named.id.clone(), ReduceOnly::Position),
+                (
+                    InstrumentIndex(0),
+                    TradeId::new("unrelated"),
+                    ReduceOnly::Position,
+                ),
+                (InstrumentIndex(0), named.id.clone(), ReduceOnly::Position),
             ],
         );
 
@@ -9072,7 +9155,10 @@ mod tests {
         assert!(netting_position(&state).is_none());
         assert!(
             state
-                .replay_trade(&other, &[(named.id.clone(), ReduceOnly::Position)])
+                .replay_trade(
+                    &other,
+                    &[(InstrumentIndex(0), named.id.clone(), ReduceOnly::Position)]
+                )
                 .capped
                 .is_empty()
         );
@@ -9328,7 +9414,11 @@ mod tests {
 
         let applied = state.replay_trade(
             &named,
-            &[(named.id.clone(), ReduceOnly::PositionAndFreeBase)],
+            &[(
+                InstrumentIndex(0),
+                named.id.clone(),
+                ReduceOnly::PositionAndFreeBase,
+            )],
         );
 
         assert!(netting_position(&state).is_none());

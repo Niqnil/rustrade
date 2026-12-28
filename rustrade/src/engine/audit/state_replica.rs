@@ -204,8 +204,8 @@ where
     /// - **`OrderSnapshot`** (via `Account` arm): replays the event directly on the replica
     ///   state. This is correct because the replica can independently compute the same state
     ///   transition as the live engine (order state machine is deterministic given the event).
-    ///   Deferred fill replay (`update_from_order_snapshot`) also runs here, keeping the
-    ///   replica's `pending_fills` in sync without needing the live engine's outputs.
+    ///   Deferred fill replay also runs here, as it does for an account snapshot and a cancel
+    ///   answer, with the one input from `outputs` that `Trade` takes (below).
     ///
     /// - **`Trade`** (via `Account` arm): replayed like `OrderSnapshot`, with one input taken
     ///   from `outputs`: the fills the live engine cut as reduce-only, which its
@@ -273,12 +273,14 @@ where
                 // as: the replica records no request in flight, so it cannot find either itself
                 // (see `replay_account`).
                 AccountStreamEvent::Item(event) => {
-                    let reduce_only_fills: Vec<(TradeId, ReduceOnly)> = outputs
+                    let reduce_only_fills: Vec<(InstrumentIndex, TradeId, ReduceOnly)> = outputs
                         .iter()
                         .filter_map(|output| match output {
-                            EngineOutput::ReduceOnlyCapped(capped) => {
-                                Some((capped.trade_id.clone(), capped.reduce_only))
-                            }
+                            EngineOutput::ReduceOnlyCapped(capped) => Some((
+                                capped.instrument,
+                                capped.trade_id.clone(),
+                                capped.reduce_only,
+                            )),
                             _ => None,
                         })
                         .collect();

@@ -256,8 +256,9 @@ where
             }
             EngineEvent::ContractExpiry(key) => {
                 let outputs = self.process_contract_expiry(key);
-                // Fold each output into the audit: one PositionExit per closed position (0 or 1 in
-                // Netting mode, up to N in Hedging mode), or a single ContractExpiryNotSettled.
+                // Fold each output into the audit: a FillBooked and a PositionExit per closed
+                // position (0 or 1 in Netting mode, up to N in Hedging mode), or a single
+                // ContractExpiryNotSettled.
                 let mut audit = ProcessAudit::with_event(event);
                 for output in outputs {
                     audit = audit.add_output(output);
@@ -2145,7 +2146,7 @@ pub enum EngineOutput<
     /// reduces, or applied none of. See the reduce-only section of
     /// [`InstrumentState::update_from_trade`](crate::engine::state::instrument::InstrumentState::update_from_trade).
     ///
-    /// Emitted for the account event whose fill it was, before the fill's
+    /// Emitted for the account event that booked the fill, before the fill's
     /// [`FillBooked`](Self::FillBooked) and any [`PositionExit`](Self::PositionExit) it caused,
     /// and only when the cut acted: a reduce-only fill its position took whole emits none.
     ///
@@ -2451,8 +2452,8 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
 
     /// An account snapshot reported positions that differ from the engine's, orders it followed
     /// across a replace, orders whose terms the engine adopted or left diverged, or untracked
-    /// orders it adopted or refused, or let the engine book fills that were waiting for one of
-    /// those reports. Never both empty.
+    /// orders it adopted or refused, or let the engine book fills that were waiting for a report
+    /// naming their order. Never both empty.
     ///
     /// Each becomes an [`EngineOutput`]: those of `applied`, in the order
     /// [`Applied`](Self::Applied) gives, then

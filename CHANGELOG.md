@@ -34,8 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EngineOutput::FillBooked` carries the trade its position took and the position's size before and
   after. The trade a venue reports can differ from it: the engine may add its own fee, value a fee
   in a third asset, net a base-asset fee from the quantity, or cut a reduce-only fill. It is emitted
-  for the event that booked the fill, a contract expiry the engine settles included.
-  `AccountEventApplied::fills` holds the same.
+  for the event that booked the fill, a contract expiry the engine settles included. For an account
+  event, `AccountEventApplied::fills` holds the same.
+- **`NoneOneOrMany::push`** (`rustrade-integration`, #1389) appends one item without the temporary
+  `Vec` that `extend` uses.
 
 ### Changed
 
@@ -57,8 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now gives `Applied` and an `EngineOutput::FillBooked`, so code that takes an output as a sign of
   something unusual, or expects a `PositionExit` first, must look for the variant it wants.
   `UpdateFromAccountOutput::AccountSnapshot` holds `applied` in place of `orders`
-  (`applied.orders`), and `InstrumentState::update_from_account_snapshot` returns an
-  `AccountEventApplied`.
+  (`applied.orders`), so one serialised earlier does not load, and
+  `InstrumentState::update_from_account_snapshot` returns an `AccountEventApplied`.
+  `EngineState::replay_account` takes `(InstrumentIndex, TradeId, ReduceOnly)`, naming the
+  instrument of each fill, since trade IDs can repeat between instruments.
 - **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
   changes the results of some candle backtests:
   - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
