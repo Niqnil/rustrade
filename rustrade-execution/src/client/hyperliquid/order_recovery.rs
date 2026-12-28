@@ -10,31 +10,45 @@
 //! [`spawn_order_checks`] starts. That task lists the open orders once, with
 //! `frontendOpenOrders`, and asks `orderStatus` about each order held as live that the listing no
 //! longer shows.
+//!
+//! # A lookup after a modify
+//!
+//! A modify keeps the cloid on the order it places. While that order rests, `orderStatus` by the
+//! cloid answers with the order it replaced, as `canceled` (seen on testnet, for perpetual, spot
+//! and trigger orders); once it has ended, with its own end. So a `canceled` record by cloid does
+//! not show that the order has ended. [`find_orders`] settles it with a listing of the open
+//! orders. The check after a reconnect needs no second listing: it asks only about orders its
+//! own listing did not show, so none of them rested then.
 
-use super::carried::{CarriedFills, carry_into_report};
-use super::common::{OpenOrder, OrderTerms, cid_to_cloid, info, order_update_to_order, record_cid};
+use super::carried::{CarriedFills, carry_into_open, carry_into_report};
+use super::common::{
+    OPEN_ORDERS_INFO, OpenOrder, OrderTerms, cid_to_cloid, cloid_to_cid, info, open_order_to_order,
+    order_update_to_order, record_cid, user_info,
+};
 use crate::{
     UnindexedAccountEvent, UnindexedAccountSnapshot,
     client::VenueOrderStatus,
     client::dedup::{SharedDedupCache, dedup_key_from_event, is_duplicate},
     client::order_recovery::{
-        KnownLiveOrders, NoPendingFills, OpenListing, OrderLookup, SharedKnownLiveOrders,
-        UncheckedOrders, recover_ended_orders,
+        KnownLiveOrders, NoPendingFills, ORDER_LOOKUPS_IN_FLIGHT, OpenListing, OrderLookup,
+        SharedKnownLiveOrders, UncheckedOrders, recover_ended_orders,
     },
     error::UnindexedClientError,
     order::{
         Order, UnindexedOrderKey,
         id::ClientOrderId,
         report::OrderReport,
-        state::{ActiveOrderState, Open, OrderState},
+        state::{ActiveOrderState, Cancelled, InactiveOrderState, Open, OrderState},
     },
 };
 use ethers::types::H160;
-use fnv::FnvHashSet;
+use fnv::{FnvHashMap, FnvHashSet};
+use futures::{StreamExt as _, TryStreamExt as _, future::try_join_all};
 use hyperliquid_rust_sdk::{BasicOrder, InfoClient, OrderUpdate, TradeInfo, UserFillsData};
+use rust_decimal::Decimal;
 use rustrade_instrument::{exchange::ExchangeId, instrument::name::InstrumentNameExchange};
 use smol_str::format_smolstr;
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
@@ -138,6 +152,10 @@ impl StatusQuery {
 /// carries a cloid is `None` too: this client reports that order under its cloid, so the oid does
 /// not name it.
 ///
+/// After a modify this can be the record of the order replaced, as cancelled, while its
+/// replacement rests (see [A lookup after a modify](self#a-lookup-after-a-modify)). Use
+/// [`find_orders`] unless the order is known not to rest.
+///
 /// # Errors
 ///
 /// When the request fails, or the answer does not parse or is neither an order nor `unknownOid`.
@@ -164,8 +182,9 @@ pub(super) async fn fetch_order_record(
 
 /// The record `orderStatus` (weight 2) holds of the order the venue addresses as `oid` in the
 /// wallet at `address`, whatever client order id it carries, or `None` when it knows no such
-/// order. A modify keeps the cloid on the new order, so the order it replaced is found only this
-/// way.
+/// order. This is the one way to ask for an order a modify replaced: the cloid is on its
+/// replacement too, and which of the two a lookup by cloid finds changes as the replacement ends
+/// (see [A lookup after a modify](self#a-lookup-after-a-modify)).
 ///
 /// # Errors
 ///
@@ -191,6 +210,139 @@ async fn fetch_status(
             "Hyperliquid orderStatus answered status {status:?} with no order"
         ))),
     }
+}
+
+/// An order as [`find_orders`] finds it.
+#[derive(Debug, Clone)]
+pub(super) enum FoundOrder {
+    /// The venue's record of the order.
+    Record(OrderRecord),
+    /// The order rests as `row`, placed by a modify in place of the order `replaced` records.
+    Replacement {
+        row: OpenOrder,
+        replaced: OrderRecord,
+    },
+}
+
+impl FoundOrder {
+    /// The coin the order is on. A modify keeps an order's coin.
+    pub(super) fn coin(&self) -> &str {
+        match self {
+            Self::Record(record) => &record.update.order.coin,
+            Self::Replacement { row, .. } => &row.coin,
+        }
+    }
+}
+
+/// The order each of `cids` names in the wallet at `address`, by client order id. One that names
+/// no order the venue knows is absent, as [`fetch_order_record`] says.
+///
+/// Each distinct id costs one `orderStatus` (weight 2), up to [`ORDER_LOOKUPS_IN_FLIGHT`] at once.
+/// Only where some are found `canceled` by cloid, which may be the record of an order a modify
+/// replaced (see [A lookup after a modify](self#a-lookup-after-a-modify)):
+/// - the open orders are listed once for them all, with one `frontendOpenOrders` (weight 20) per
+///   DEX they are on. One listed under the same cloid and another oid is the order, live;
+/// - each not listed is asked about once more (weight 2), as its replacement may have ended
+///   since the first answer, and the second answer is taken.
+///
+/// # Errors
+///
+/// When any request fails, or its answer does not parse: an order cannot then be told live from
+/// ended.
+pub(super) async fn find_orders<'a>(
+    info_client: &InfoClient,
+    address: H160,
+    cids: impl IntoIterator<Item = &'a ClientOrderId>,
+) -> Result<FnvHashMap<ClientOrderId, FoundOrder>, UnindexedClientError> {
+    let distinct: FnvHashSet<&ClientOrderId> = cids.into_iter().collect();
+    let records = fetch_order_records(info_client, address, distinct).await?;
+    let (doubtful, settled): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|(_, record)| may_be_replaced(record));
+    let mut found: FnvHashMap<_, _> = settled
+        .into_iter()
+        .map(|(cid, record)| (cid, FoundOrder::Record(record)))
+        .collect();
+    if doubtful.is_empty() {
+        return Ok(found);
+    }
+
+    let dexes: BTreeSet<Option<&str>> = doubtful
+        .iter()
+        .map(|(_, record)| dex_of(&record.update.order.coin))
+        .collect();
+    let rows: Vec<OpenOrder> = try_join_all(
+        dexes
+            .into_iter()
+            .map(|dex| user_info::<Vec<OpenOrder>>(info_client, OPEN_ORDERS_INFO, address, dex)),
+    )
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut unlisted = Vec::new();
+    for (cid, replaced) in doubtful {
+        match rows.iter().find(|row| is_replacement(row, &replaced)) {
+            Some(row) => {
+                let row = row.clone();
+                found.insert(cid, FoundOrder::Replacement { row, replaced });
+            }
+            None => unlisted.push(cid),
+        }
+    }
+    let records = fetch_order_records(info_client, address, &unlisted).await?;
+    found.extend(
+        records
+            .into_iter()
+            .map(|(cid, record)| (cid, FoundOrder::Record(record))),
+    );
+    Ok(found)
+}
+
+/// [`fetch_order_record`] of each of `cids`, up to [`ORDER_LOOKUPS_IN_FLIGHT`] at once, leaving out
+/// those that name no order.
+async fn fetch_order_records<'a>(
+    info_client: &InfoClient,
+    address: H160,
+    cids: impl IntoIterator<Item = &'a ClientOrderId>,
+) -> Result<Vec<(ClientOrderId, OrderRecord)>, UnindexedClientError> {
+    // Collected first: a stream borrowing the caller's iterator would not be `Send`.
+    let lookups: Vec<_> = cids
+        .into_iter()
+        .map(|cid| async move {
+            let record = fetch_order_record(info_client, address, cid).await?;
+            Ok::<_, UnindexedClientError>(record.map(|record| (cid.clone(), record)))
+        })
+        .collect();
+    let records: Vec<_> = futures::stream::iter(lookups)
+        .buffer_unordered(ORDER_LOOKUPS_IN_FLIGHT)
+        .try_collect()
+        .await?;
+    Ok(records.into_iter().flatten().collect())
+}
+
+/// Whether `record`, found by a client order id, may be of an order a modify replaced: a modify
+/// ends that order as `canceled`, and the two share only a cloid.
+fn may_be_replaced(record: &OrderRecord) -> bool {
+    record.update.status == "canceled" && record.update.order.cloid.is_some()
+}
+
+/// Whether the open order `row` is the one a modify placed in place of the order `replaced`
+/// records: the same cloid on the same coin, under another oid. A row under the same oid is that
+/// order itself, listed from before it ended.
+fn is_replacement(row: &OpenOrder, replaced: &OrderRecord) -> bool {
+    let replaced = &replaced.update.order;
+    row.coin == replaced.coin
+        && row.oid != replaced.oid
+        && row.cloid.as_deref().and_then(cloid_to_cid)
+            == replaced.cloid.as_deref().and_then(cloid_to_cid)
+}
+
+/// The HIP-3 DEX whose listing shows orders on `coin`, or `None` for the default listing, which
+/// shows those on the default DEX's perpetuals and on spot pairs.
+fn dex_of(coin: &str) -> Option<&str> {
+    coin.split_once(':').map(|(dex, _)| dex)
 }
 
 /// The error of a lookup of `cid` whose record does not convert: not an answer, so it is never
@@ -274,6 +426,60 @@ pub(super) fn status_from_record(
             time_in_force,
             state,
         }))),
+    }
+}
+
+/// What the `found` order says of the order under `key`, as [`status_from_record`] does of a
+/// record.
+///
+/// A [`Replacement`](FoundOrder::Replacement) is live under its own oid. What filled before the
+/// modify is added to its quantity and fill: as `carried` has it, or where it has nothing, as the
+/// replaced order's record says, which `carried` then holds.
+pub(super) fn status_from_found(
+    key: UnindexedOrderKey,
+    found: &FoundOrder,
+    instrument: Option<InstrumentNameExchange>,
+    carried: &CarriedFills,
+) -> Option<VenueOrderStatus> {
+    let (row, replaced) = match found {
+        FoundOrder::Record(record) => {
+            return status_from_record(key, record, instrument, carried);
+        }
+        FoundOrder::Replacement { row, replaced } => (row, replaced),
+    };
+    if instrument.as_ref() != Some(&key.instrument) {
+        debug!(cid = %key.cid, asked = %key.instrument, coin = %row.coin, "Hyperliquid order is on another instrument than asked");
+        return Some(VenueOrderStatus::Unknown);
+    }
+    let mut order = open_order_to_order(row, key.exchange, key.instrument.clone())?;
+    // Not what the venue said of this very modify: another may have come between the two reads.
+    if let Some(filled) = cancelled_fill(replaced, &key, carried) {
+        carried.carry_if_absent(row.oid, filled);
+    }
+    carry_into_open(&mut order, carried.get(row.oid));
+    Some(VenueOrderStatus::Live(Box::new(Order { key, ..order })))
+}
+
+/// What the order under `key` that `record` reports cancelled had filled in all, with what it
+/// carried from one a modify replaced; `None` when the record does not read as cancelled, or does
+/// not say what filled.
+pub(super) fn cancelled_fill(
+    record: &OrderRecord,
+    key: &UnindexedOrderKey,
+    carried: &CarriedFills,
+) -> Option<Decimal> {
+    let mut report = order_update_to_order(
+        &record.update,
+        &record.terms,
+        key.exchange,
+        key.instrument.clone(),
+    )?;
+    carry_into_report(&mut report, carried.get(record.update.order.oid));
+    match report.order.state {
+        OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled {
+            filled_quantity, ..
+        })) => filled_quantity,
+        _ => None,
     }
 }
 
@@ -513,7 +719,7 @@ pub(super) mod tests {
     use rust_decimal_macros::dec;
     use rustrade_integration::collection::snapshot::Snapshot;
     use std::time::Duration;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     pub(in crate::client::hyperliquid) const CID: &str = "873ce360-db32-4c79-9534-57fc5b02fbe1";
@@ -900,6 +1106,257 @@ pub(super) mod tests {
             "coin": coin, "side": "B", "limitPx": "1.0", "sz": "1.0", "oid": oid,
             "timestamp": 1_790_000_000_000_u64, "origSz": "1.0", "cloid": cloid
         })
+    }
+
+    /// A server whose order was amended: it answers the first `orderStatus` with the order replaced,
+    /// oid 42 on `coin`, as `canceled` with 0.006 of 0.01 filled, later ones with `then`, and
+    /// `frontendOpenOrders` with `listed`.
+    pub(in crate::client::hyperliquid) async fn amended_order_server(
+        coin: &str,
+        listed: serde_json::Value,
+        then: serde_json::Value,
+    ) -> MockServer {
+        let replaced = serde_json::json!({
+            "status": "order", "order": record_json(coin, "canceled", "0.004", Some(CLOID)),
+        });
+        let server = MockServer::start().await;
+        let status = || Mock::given(body_string_contains("orderStatus"));
+        let answer = |body| ResponseTemplate::new(200).set_body_json(body);
+        status()
+            .respond_with(answer(replaced))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        status()
+            .respond_with(answer(then))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(body_string_contains("frontendOpenOrders"))
+            .respond_with(answer(listed))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The type of each `orderStatus` and `frontendOpenOrders` request `server` was sent, in order.
+    pub(in crate::client::hyperliquid) async fn lookups_sent(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter_map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["type"].as_str().map(str::to_owned)
+            })
+            .filter(|kind| kind == "orderStatus" || kind == "frontendOpenOrders")
+            .collect()
+    }
+
+    async fn find(server: &MockServer) -> Result<Option<FoundOrder>, UnindexedClientError> {
+        let client = info_client_against(server.uri()).await;
+        let cid = ClientOrderId::new(CID);
+        let mut found = find_orders(&client, H160::zero(), [&cid]).await?;
+        Ok(found.remove(&cid))
+    }
+
+    #[tokio::test]
+    async fn an_order_found_cancelled_is_live_where_its_replacement_is_listed() {
+        let server = amended_order_server(
+            "BTC",
+            serde_json::json!([row("BTC", 7, None), row("BTC", 43, Some(CLOID))]),
+            serde_json::json!({"status": "unknownOid"}),
+        )
+        .await;
+
+        let found = find(&server).await.unwrap();
+
+        let Some(FoundOrder::Replacement { row, replaced }) = found else {
+            panic!("expected the replacement, got {found:?}");
+        };
+        assert_eq!((row.oid, replaced.update.order.oid), (43, 42));
+        assert_eq!(
+            lookups_sent(&server).await,
+            ["orderStatus", "frontendOpenOrders"]
+        );
+    }
+
+    /// Not listed, the order is asked about once more and that answer taken, whatever it is: its
+    /// replacement ended between the first answer and the listing, or it had ended all along.
+    #[tokio::test]
+    async fn an_order_found_cancelled_and_not_listed_is_asked_about_once_more() {
+        for (status, oid) in [
+            ("filled", 43),
+            ("canceled", 43),
+            ("canceled", 42),
+            ("open", 44),
+        ] {
+            let mut record = record_json("BTC", status, "0.0", Some(CLOID));
+            record["order"]["oid"] = oid.into();
+            // The order itself, listed from before it ended, is not a replacement.
+            let server = amended_order_server(
+                "BTC",
+                serde_json::json!([row("BTC", 42, Some(CLOID))]),
+                serde_json::json!({"status": "order", "order": record}),
+            )
+            .await;
+
+            let found = find(&server).await.unwrap();
+
+            let Some(FoundOrder::Record(record)) = found else {
+                panic!("expected a record, got {found:?}");
+            };
+            assert_eq!(record.update.status, status);
+            assert_eq!(record.update.order.oid, oid);
+            assert_eq!(
+                lookups_sent(&server).await,
+                ["orderStatus", "frontendOpenOrders", "orderStatus"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fails_fails_the_lookup() {
+        let server = amended_order_server(
+            "BTC",
+            serde_json::json!({"not": "a listing"}),
+            serde_json::json!({"status": "unknownOid"}),
+        )
+        .await;
+
+        assert!(find(&server).await.is_err(), "never read as ended");
+    }
+
+    #[tokio::test]
+    async fn an_order_on_a_hip3_dex_is_listed_on_that_dex() {
+        let server = amended_order_server(
+            "xyz:TSLA",
+            serde_json::json!([row("xyz:TSLA", 43, Some(CLOID))]),
+            serde_json::json!({"status": "unknownOid"}),
+        )
+        .await;
+
+        assert!(matches!(
+            find(&server).await,
+            Ok(Some(FoundOrder::Replacement { .. }))
+        ));
+        let requests = server.received_requests().await.unwrap();
+        let listing: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(listing["dex"], "xyz");
+    }
+
+    /// Orders found cancelled in one call share one listing, and each distinct one is asked about
+    /// once before it and, when not listed, once after.
+    #[tokio::test]
+    async fn orders_found_cancelled_share_one_listing() {
+        let server = MockServer::start().await;
+        let cids: Vec<_> = (1_u128..=3)
+            .map(|id| ClientOrderId::new(Uuid::from_u128(id).to_string()))
+            .collect();
+        for id in 1_u128..=3 {
+            let cloid = format!("0x{id:032x}");
+            let record = record_json("BTC", "canceled", "0.01", Some(&cloid));
+            Mock::given(body_string_contains(&cloid))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"status": "order", "order": record})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let listed = row("BTC", 43, Some(&format!("0x{:032x}", 2)));
+        Mock::given(body_string_contains("frontendOpenOrders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([listed])))
+            .mount(&server)
+            .await;
+        let client = info_client_against(server.uri()).await;
+
+        let asked = cids.iter().chain(&cids);
+        let found = find_orders(&client, H160::zero(), asked).await.unwrap();
+
+        let live = |cid| matches!(found[cid], FoundOrder::Replacement { .. });
+        assert_eq!(
+            cids.iter().map(live).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let sent = lookups_sent(&server).await;
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[3], "frontendOpenOrders");
+    }
+
+    #[test]
+    fn only_a_record_cancelled_under_a_cloid_may_be_of_a_replaced_order() {
+        for (status, cloid, expected) in [
+            ("canceled", Some(CLOID), true),
+            ("canceled", None, false),
+            ("marginCanceled", Some(CLOID), false),
+            ("filled", Some(CLOID), false),
+            ("open", Some(CLOID), false),
+        ] {
+            let record = serde_json::from_value(record_json("BTC", status, "0.01", cloid)).unwrap();
+            assert_eq!(may_be_replaced(&record), expected, "{status} {cloid:?}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_shares_the_cloid_and_coin_under_another_oid() {
+        let replaced = record("BTC", "canceled", "0.01");
+        let other = "0x00000000000000000000000000000004";
+        for (coin, oid, cloid, expected) in [
+            ("BTC", 43, Some(CLOID), true),
+            ("BTC", 42, Some(CLOID), false),
+            ("ETH", 43, Some(CLOID), false),
+            ("BTC", 43, Some(other), false),
+            ("BTC", 43, None, false),
+        ] {
+            let row = open_order_row(coin, oid, cloid);
+            assert_eq!(is_replacement(&row, &replaced), expected, "{row:?}");
+        }
+    }
+
+    /// A replacement is live under its own oid, with what filled before the modify added: what
+    /// the account stream learnt, else what the replaced order's record says, its own carried
+    /// fill included.
+    #[test]
+    fn a_replacement_is_live_with_what_filled_before_the_modify() {
+        let found = FoundOrder::Replacement {
+            row: open_order_row("BTC", 43, Some(CLOID)),
+            replaced: record("BTC", "canceled", "0.004"),
+        };
+        let nothing = CarriedFills::default();
+        let earlier = CarriedFills::default();
+        earlier.carry(42, dec!(0.5));
+        let learnt = CarriedFills::default();
+        learnt.carry(43, dec!(0.007));
+        for (carried, filled) in [
+            (nothing, dec!(0.006)),
+            (earlier, dec!(0.506)),
+            (learnt, dec!(0.007)),
+        ] {
+            let status = status_from_found(key(CID), &found, Some(btc()), &carried);
+            let Some(VenueOrderStatus::Live(order)) = status else {
+                panic!("expected a live order, got {status:?}");
+            };
+            assert_eq!(order.key, key(CID), "the strategy asked with survives");
+            assert_eq!(order.state.id, VenueOrderId::Assigned(OrderId::new("43")));
+            assert_eq!(order.state.filled_quantity, filled);
+            assert_eq!(order.quantity, dec!(1) + filled);
+            assert_eq!(carried.get(43), filled, "held for later reports");
+        }
+
+        let elsewhere = status_from_found(key(CID), &found, None, &CarriedFills::default());
+        assert_eq!(elsewhere, Some(VenueOrderStatus::Unknown));
+    }
+
+    /// A replacement whose row does not convert is not an answer, so never an end.
+    #[test]
+    fn a_replacement_that_does_not_convert_gives_no_status() {
+        let mut row = open_order_row("BTC", 43, Some(CLOID));
+        row.sz = "not a number".to_owned();
+        let replaced = record("BTC", "canceled", "0.01");
+        let found = FoundOrder::Replacement { row, replaced };
+        let status = status_from_found(key(CID), &found, Some(btc()), &CarriedFills::default());
+        assert_eq!(status, None);
     }
 
     fn open_order_row(coin: &str, oid: u64, cloid: Option<&str>) -> OpenOrder {

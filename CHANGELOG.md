@@ -128,6 +128,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
   - Still open: a fill that names no client order id, when no other order awaits an id, and one
     of an order cancelled before its amend was answered.
+- **An amended Hyperliquid order is no longer looked up as ended while it rests**
+  (`rustrade-execution`, feature `hyperliquid`, #1399). While the replacement of an amended order
+  rests, Hyperliquid answers a lookup by client order id with the order it replaced, as cancelled.
+  So `fetch_order_status` and `fetch_ended_orders` reported a live order ended, and after an amend
+  whose answer was lost, or a cancel refused because the order had been replaced, the engine could
+  stop tracking it. An order found cancelled is now looked for among the open orders, and asked
+  about once more if it is not there. That costs one `frontendOpenOrders` (weight 20) per DEX and
+  up to one more `orderStatus` for each such order, and nothing where none is found cancelled.
+- **A cancel refused because an amend had replaced the order moves the engine to the new venue
+  order id** (`rustrade`, #1399). The `ExecutionManager` looks the order up, and when it found it
+  live under a new venue order id, the engine went on holding the old one, so the next cancel named
+  an order the venue no longer had. The report now links the id replaced.
 - **Some fills of an order with no `PositionId` are no longer lost while another order awaits its
   venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
   never came: one that had waited for the report that retired its order, one on an id its order was

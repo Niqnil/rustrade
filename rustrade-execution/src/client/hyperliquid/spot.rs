@@ -100,8 +100,9 @@ use super::common::{
 use super::config::HyperliquidConfig;
 use super::error::{map_order_error, map_sdk_error};
 use super::order_recovery::{
-    ReconnectWatch, fetch_order_record, listed_cids, lookup_of, remember_open, remember_snapshot,
-    send_fills, send_observed, spawn_order_checks, status_from_record, unreadable_record,
+    FoundOrder, ReconnectWatch, fetch_order_record, find_orders, listed_cids, lookup_of,
+    remember_open, remember_snapshot, send_fills, send_observed, spawn_order_checks,
+    status_from_found, unreadable_record,
 };
 use super::precision::{OrderPrecision, WireOrderError, wire_order};
 use super::spot_coins::{SpotCoins, spot_pair};
@@ -1263,21 +1264,20 @@ impl OrderStatusClient for HyperliquidSpotClient {
         &self,
         orders: &[UnindexedOrderKey],
     ) -> Result<Vec<UnindexedInactiveOrder>, UnindexedClientError> {
-        let address = self.wallet_h160();
-        fetch_ended_by_key(orders, |key| {
-            spot_order_lookup(
-                self.info_client.clone(),
-                self.spot_coins.clone(),
-                self.carried.clone(),
-                address,
-                key,
-            )
+        let cids = orders.iter().map(|key| &key.cid);
+        let found = &find_orders(&self.info_client, self.wallet_h160(), cids).await?;
+        fetch_ended_by_key(orders, |key| async move {
+            let found = found.get(&key.cid);
+            let status = spot_status_of(&self.spot_coins, &self.carried, found, key).await?;
+            Ok(lookup_of(status))
         })
         .await
     }
 
     /// One `orderStatus` (weight 2), which reports a live order as well as an ended one, read
-    /// as [`fetch_ended_orders`](OrderStatusClient::fetch_ended_orders) reads it.
+    /// as [`fetch_ended_orders`](OrderStatusClient::fetch_ended_orders) reads it: one found
+    /// `canceled` by cloid costs a listing of the open orders (weight 20) more and, when not
+    /// listed, a second `orderStatus`.
     ///
     /// # Errors
     ///
@@ -1287,19 +1287,37 @@ impl OrderStatusClient for HyperliquidSpotClient {
         &self,
         key: &UnindexedOrderKey,
     ) -> Result<VenueOrderStatus, UnindexedClientError> {
-        spot_order_status(
-            self.info_client.clone(),
-            self.spot_coins.clone(),
-            self.carried.clone(),
-            self.wallet_h160(),
-            key.clone(),
-        )
-        .await?
-        .ok_or_else(|| unreadable_record(&key.cid))
+        let found = find_orders(&self.info_client, self.wallet_h160(), [&key.cid]).await?;
+        let found = found.get(&key.cid);
+        spot_status_of(&self.spot_coins, &self.carried, found, key.clone())
+            .await?
+            .ok_or_else(|| unreadable_record(&key.cid))
     }
 }
 
-/// Look the order under `key` up with `orderStatus`, on the spot pair its coin names.
+/// What the order `found` under `key`'s client order id says of it, on the spot pair its coin
+/// names: see `status_from_found`.
+///
+/// # Errors
+///
+/// When the order is on a spot coin missing from `spotMeta`.
+async fn spot_status_of(
+    spot_coins: &SpotCoins,
+    carried: &CarriedFills,
+    found: Option<&FoundOrder>,
+    key: UnindexedOrderKey,
+) -> Result<Option<VenueOrderStatus>, UnindexedClientError> {
+    let Some(found) = found else {
+        return Ok(Some(VenueOrderStatus::Unknown));
+    };
+    let pairs = spot_coins.covering([found.coin()]).await;
+    let instrument = spot_pair(&pairs, found.coin())?.map(spot_pair_to_instrument);
+    Ok(status_from_found(key, found, instrument, carried))
+}
+
+/// Look the order under `key` up with one `orderStatus`, on the spot pair its coin names, for a
+/// reconnect's check: only for an order the open orders have just been listed without, since the
+/// record of one that rests may be of the order it replaced (see `find_orders`).
 ///
 /// # Errors
 ///
@@ -1311,31 +1329,10 @@ async fn spot_order_lookup(
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
-    Ok(lookup_of(
-        spot_order_status(info_client, spot_coins, carried, address, key).await?,
-    ))
-}
-
-/// What `orderStatus` says of the order under `key`, on the spot pair its coin names: see
-/// `status_from_record`.
-///
-/// # Errors
-///
-/// When the lookup fails, or the order is on a spot coin missing from `spotMeta`.
-async fn spot_order_status(
-    info_client: Arc<InfoClient>,
-    spot_coins: SpotCoins,
-    carried: CarriedFills,
-    address: ethers::types::H160,
-    key: UnindexedOrderKey,
-) -> Result<Option<VenueOrderStatus>, UnindexedClientError> {
-    let Some(record) = fetch_order_record(&info_client, address, &key.cid).await? else {
-        return Ok(Some(VenueOrderStatus::Unknown));
-    };
-    let coin = record.update.order.coin.as_str();
-    let pairs = spot_coins.covering([coin]).await;
-    let instrument = spot_pair(&pairs, coin)?.map(spot_pair_to_instrument);
-    Ok(status_from_record(key, &record, instrument, &carried))
+    let record = fetch_order_record(&info_client, address, &key.cid).await?;
+    let found = record.map(FoundOrder::Record);
+    let status = spot_status_of(&spot_coins, &carried, found.as_ref(), key).await?;
+    Ok(lookup_of(status))
 }
 
 /// The client order ids `frontendOpenOrders` (weight 20) lists on the spot `instruments`, for a
@@ -1570,7 +1567,9 @@ mod tests {
 
     mod order_recovery {
         use super::super::super::common::info_tests::info_client_against;
-        use super::super::super::order_recovery::tests::{CID, CLOID, record_json, row};
+        use super::super::super::order_recovery::tests::{
+            CID, CLOID, amended_order_server, lookups_sent, record_json, row,
+        };
         use super::super::super::spot_coins::TEST_SPOT_META;
         use super::*;
         use crate::order::state::InactiveOrderState;
@@ -1747,6 +1746,11 @@ mod tests {
         #[tokio::test]
         async fn spot_ended_orders_are_looked_up_with_their_carried_fill() {
             let (server, info_client, spot_coins) = serve(order_status("@107")).await;
+            Mock::given(body_string_contains("frontendOpenOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .with_priority(1)
+                .mount(&server)
+                .await;
             let carried = CarriedFills::default();
             carried.carry(42, dec!(0.5));
             let client = spot_client(&server, info_client, spot_coins, carried).await;
@@ -1758,6 +1762,47 @@ mod tests {
             };
             assert_eq!(order.key, key());
             assert_eq!(order.quantity, dec!(0.51));
+        }
+
+        /// An amended order is live under its new oid while it rests, though its record by cloid
+        /// is the replaced order's, cancelled: found so by a status lookup, and left out of the
+        /// ended orders.
+        #[tokio::test]
+        async fn a_spot_amended_order_is_looked_up_live_under_its_new_oid() {
+            for ended_orders in [false, true] {
+                let server = amended_order_server(
+                    "@107",
+                    serde_json::json!([row("@107", 43, Some(CLOID))]),
+                    serde_json::json!({"status": "unknownOid"}),
+                )
+                .await;
+                Mock::given(body_string_contains("spotMeta"))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_raw(TEST_SPOT_META, "application/json"),
+                    )
+                    .mount(&server)
+                    .await;
+                let info_client = Arc::new(info_client_against(server.uri()).await);
+                let coins = SpotCoins::fetch(info_client.clone()).await.unwrap();
+                let client =
+                    spot_client(&server, info_client, coins, CarriedFills::default()).await;
+
+                if ended_orders {
+                    assert_eq!(client.fetch_ended_orders(&[key()]).await.unwrap(), []);
+                } else {
+                    let status = client.fetch_order_status(&key()).await;
+                    let Ok(VenueOrderStatus::Live(order)) = status else {
+                        panic!("expected a live order, got {status:?}");
+                    };
+                    assert_eq!(order.key, key());
+                    assert_eq!(order.state.id, VenueOrderId::Assigned(OrderId::new("43")));
+                    assert_eq!(order.state.filled_quantity, dec!(0.006));
+                }
+                assert_eq!(
+                    lookups_sent(&server).await,
+                    ["orderStatus", "frontendOpenOrders"]
+                );
+            }
         }
 
         /// Open orders are listed with `frontendOpenOrders`, with what a replacement carries

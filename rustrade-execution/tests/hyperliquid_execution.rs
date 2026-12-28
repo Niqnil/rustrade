@@ -1831,7 +1831,7 @@ mod amend_tests {
     use rust_decimal::{Decimal, RoundingStrategy};
     use rustrade_execution::{
         UnindexedAccountEvent,
-        client::hyperliquid::OrderPrecision,
+        client::{VenueOrderStatus, hyperliquid::OrderPrecision},
         error::{AmendRefusal, ApiError, OrderError},
         order::{
             OrderEvent,
@@ -2120,6 +2120,67 @@ mod amend_tests {
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         setup.assert_flat().await;
+    }
+
+    /// A lookup by client order id finds an amended order live under its new oid while it rests,
+    /// and its own end once it is cancelled, for a limit and a trigger order. Hyperliquid's own
+    /// record by cloid is the replaced order's, cancelled, for as long as the replacement rests.
+    #[tokio::test]
+    #[ignore]
+    async fn test_a_lookup_finds_an_amended_order() {
+        let setup = setup().await;
+        let limit = setup.price(dec!(0.85));
+        let post_only = TimeInForce::GoodUntilCancelled { post_only: true };
+        let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+        let take_profit = OrderKind::TakeProfitLimit {
+            trigger_price: setup.price(dec!(0.89)),
+        };
+        // Judged once every order is cancelled, so a failure leaves none open.
+        let mut found = Vec::new();
+        for (kind, time_in_force) in [(OrderKind::Limit, post_only), (take_profit, gtc)] {
+            let cid = ClientOrderId::uuid();
+            let (open, current) = setup
+                .place(&cid, kind, limit, setup.quantity(limit), time_in_force)
+                .await;
+            let new_price = setup.price(dec!(0.84));
+            let patch = AmendPatch::default().with_price(new_price);
+            let response = setup.amend(&cid, &open, current, patch).await;
+            let amended = response.state.expect("the amend is made");
+            let key = OrderKey {
+                exchange: ExchangeId::HyperliquidPerp,
+                instrument: setup.instrument.clone(),
+                strategy: StrategyId::new("amend-test"),
+                cid: cid.clone(),
+            };
+            let mut resting = Vec::new();
+            for wait_ms in [0, 500, 2000] {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                resting.push(setup.client.fetch_order_status(&key).await);
+            }
+            setup.cancel(&cid, amended.open.id.clone()).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let ended = setup.client.fetch_order_status(&key).await;
+            println!("{kind} {} -> {}", open.id, amended.open.id);
+            println!("  resting: {resting:?}\n  ended: {ended:?}");
+            found.push((new_price, amended.open.id, resting, ended));
+        }
+        setup.assert_flat().await;
+
+        for (price, id, resting, ended) in found {
+            for status in resting {
+                let Ok(VenueOrderStatus::Live(order)) = status else {
+                    panic!("expected the replacement live as {id}, got {status:?}");
+                };
+                assert_eq!((order.state.id, order.price), (id.clone(), Some(price)));
+            }
+            let Ok(VenueOrderStatus::Ended(order)) = ended else {
+                panic!("expected the replacement ended as {id}, got {ended:?}");
+            };
+            let InactiveOrderState::Cancelled(cancelled) = order.state else {
+                panic!("expected cancelled, got {:?}", order.state);
+            };
+            assert_eq!(Some(&cancelled.id), id.assigned());
+        }
     }
 
     /// A post-only amend the market would cross: Hyperliquid cancels the order and refuses its

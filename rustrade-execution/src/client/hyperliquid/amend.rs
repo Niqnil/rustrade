@@ -13,13 +13,13 @@
 //! the cancel, the order unchanged. Measured on testnet; see the clients' `amend_order`.
 
 use super::{
-    carried::{CarriedFills, carry_into_report},
+    carried::CarriedFills,
     common::{
         CLOID_REQUIRED, WireKind, cancel_outcome, cancel_refusal, cid_to_cloid, classify_order,
-        is_venue_message, order_update_to_order,
+        is_venue_message,
     },
     error::{map_order_error, order_outcome_unknown, order_rejection},
-    order_recovery::fetch_record_by_oid,
+    order_recovery::{cancelled_fill, fetch_record_by_oid},
     precision::{OrderPrecision, WireOrderError, wire_order},
 };
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
             RequestAmend,
         },
         id::{ClientOrderId, OrderId, VenueOrderId},
-        state::{Cancelled, InactiveOrderState, Open, OrderState},
+        state::Open,
     },
 };
 use ethers::types::H160;
@@ -576,22 +576,7 @@ async fn looked_up_fill(
             return None;
         }
     };
-    let filled = order_update_to_order(
-        &record.update,
-        &record.terms,
-        key.exchange,
-        key.instrument.clone(),
-    )
-    .and_then(|mut report| {
-        carry_into_report(&mut report, venue.carried.get(plan.oid));
-        match report.order.state {
-            OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled {
-                filled_quantity: Some(filled),
-                ..
-            })) => Some(filled),
-            _ => None,
-        }
-    });
+    let filled = cancelled_fill(&record, key, venue.carried);
     if filled.is_none() {
         warn!(cid = %key.cid, oid = plan.oid, status = %record.update.status, "The order a modify replaced does not read as cancelled");
     }

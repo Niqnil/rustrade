@@ -3794,13 +3794,13 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         cash_flow::CashFlowLoan,
-        error::{ApiError, ConnectivityError, OrderError},
+        error::{ApiError, CancelRefusal, ConnectivityError, OrderError},
         order::{
             OrderKind, TimeInForce,
             amend::{AmendPatch, AmendTarget, Amended, RequestAmend},
             id::{ClientOrderId, OrderId, PositionId, StrategyId, VenueOrderId},
             report::Replaces,
-            request::{OrderRequestAmend, ReduceOnly},
+            request::{OrderRequestAmend, OrderRequestCancel, ReduceOnly, RequestCancel},
             state::{CancelInFlight, Cancelled, Expired, Filled, Open, OpenInFlight},
         },
         trade::{AssetFees, Trade, TradeId},
@@ -6085,6 +6085,49 @@ mod tests {
             ClientOrderId::new("cid-other"),
             OrderState::active(OpenInFlight::new(TIME_SENT)),
         )));
+    }
+
+    /// A cancel naming the id an amend has replaced is refused, and the order found live under its
+    /// new id: the order follows the link to it, whether or not the amend is known of, so the next
+    /// cancel names an order the venue has.
+    #[test]
+    fn an_order_a_refused_cancel_finds_replaced_works_on_under_its_new_id() {
+        for amend_known in [true, false] {
+            let (cid, old_id, new_id, position_id) = amended_order();
+            let mut state = instrument_state(OmsMode::Netting);
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            if amend_known {
+                send_amend(&mut state, &cid, &old_id, dec!(6));
+            }
+            let cancel = OrderRequestCancel {
+                key: order(
+                    cid.clone(),
+                    OrderState::active(OpenInFlight::new(TIME_SENT)),
+                )
+                .key,
+                state: RequestCancel::new(Some(VenueOrderId::Assigned(old_id.clone()))),
+            };
+            state.orders.record_in_flight_cancel(&cancel, TIME_SENT);
+
+            let live = Open::new(
+                VenueOrderId::Assigned(new_id.clone()),
+                TIME + SignedDuration::from_secs(1),
+                Decimal::ZERO,
+            );
+            let report = OrderReport::state_only(order(cid.clone(), OrderState::active(live)))
+                .with_replaces(Replaces::new(old_id.clone()));
+            state.update_from_order_snapshot(Snapshot(&report));
+            state.update_from_cancel_response(&cancel_refused_with(
+                &cid,
+                OrderError::CancelRefused(CancelRefusal::NotApplied),
+            ));
+
+            let tracked = state.orders.get(&cid).unwrap();
+            let ActiveOrderState::Open(open) = &tracked.state else {
+                panic!("expected the order open, got {:?}", tracked.state);
+            };
+            assert_eq!(open.id, VenueOrderId::Assigned(new_id));
+        }
     }
 
     /// A fill on the venue order id an amend moves its order to, arriving before the amend's

@@ -176,6 +176,10 @@
 //! limit order, or a trigger order that has not triggered. See [`HyperliquidClient`]'s
 //! `amend_order` for what it sends and how it reads the answer.
 //!
+//! While the new order rests, `orderStatus` by the cloid answers with the order it replaced, as
+//! `canceled`; it answers with the new one only once that has ended. The clients' order lookups
+//! ([`OrderStatusClient`]) allow for it, with one more listing of the open orders.
+//!
 //! Every later record of the new `oid`, on the stream or from `orderStatus` and the open-order
 //! listing, counts only what filled since the modify. The client remembers what filled before,
 //! learned from the pair, and adds it to each report of the new order, through any number of
@@ -312,8 +316,9 @@ use futures::{StreamExt, stream::BoxStream};
 use hyperliquid_rust_sdk::{ExchangeClient, InfoClient, Message, Subscription};
 use jiff::Timestamp;
 use order_recovery::{
-    ReconnectWatch, fetch_order_record, listed_cids, lookup_of, remember_open, remember_snapshot,
-    send_fills, send_observed, spawn_order_checks, status_from_record, unreadable_record,
+    FoundOrder, ReconnectWatch, fetch_order_record, find_orders, listed_cids, lookup_of,
+    remember_open, remember_snapshot, send_fills, send_observed, spawn_order_checks,
+    status_from_found, unreadable_record,
 };
 use perp_account::{account_mode, dex_states};
 use perp_dexes::{PerpDexes, UnconfiguredDexes, warn_unconfigured_dexes};
@@ -1508,6 +1513,12 @@ impl ExecutionClient for HyperliquidClient {
 /// `oid` for an order placed without one, which this client reports under its `oid`. Up to 8 run
 /// at once.
 ///
+/// While an amended order rests, Hyperliquid answers a lookup by cloid with the order it replaced,
+/// as cancelled. So where a lookup by cloid finds `canceled`, the call lists the open orders, with
+/// one `frontendOpenOrders` (weight 20) per DEX those orders are on, and reports one listed under
+/// the same cloid live, as its replacement. One not listed is asked about once more, and that
+/// answer is taken. This needs nothing remembered, so it holds after a restart too.
+///
 /// `filled` is reported as fully filled, without an average price, which the record does not
 /// carry; every status ending in `Canceled`, and `scheduledCancel`, as cancelled with what filled
 /// before it; and every status ending in `Rejected` as
@@ -1523,21 +1534,19 @@ impl OrderStatusClient for HyperliquidClient {
         &self,
         orders: &[UnindexedOrderKey],
     ) -> Result<Vec<UnindexedInactiveOrder>, UnindexedClientError> {
-        let address = self.wallet_h160();
+        let cids = orders.iter().map(|key| &key.cid);
+        let found = find_orders(&self.info_client, self.wallet_h160(), cids).await?;
         fetch_ended_by_key(orders, |key| {
-            perp_order_lookup(
-                self.info_client.clone(),
-                self.dexes.clone(),
-                self.carried.clone(),
-                address,
-                key,
-            )
+            let status = perp_status_of(&self.dexes, &self.carried, found.get(&key.cid), key);
+            std::future::ready(Ok(lookup_of(status)))
         })
         .await
     }
 
     /// One `orderStatus` (weight 2), which reports a live order as well as an ended one, read
-    /// as [`fetch_ended_orders`](OrderStatusClient::fetch_ended_orders) reads it.
+    /// as [`fetch_ended_orders`](OrderStatusClient::fetch_ended_orders) reads it: one found
+    /// `canceled` by cloid costs a listing of its DEX's open orders (weight 20) more and, when not
+    /// listed, a second `orderStatus`.
     ///
     /// # Errors
     ///
@@ -1546,19 +1555,30 @@ impl OrderStatusClient for HyperliquidClient {
         &self,
         key: &UnindexedOrderKey,
     ) -> Result<VenueOrderStatus, UnindexedClientError> {
-        perp_order_status(
-            self.info_client.clone(),
-            self.dexes.clone(),
-            self.carried.clone(),
-            self.wallet_h160(),
-            key.clone(),
-        )
-        .await?
-        .ok_or_else(|| unreadable_record(&key.cid))
+        let found = find_orders(&self.info_client, self.wallet_h160(), [&key.cid]).await?;
+        let found = found.get(&key.cid);
+        perp_status_of(&self.dexes, &self.carried, found, key.clone())
+            .ok_or_else(|| unreadable_record(&key.cid))
     }
 }
 
-/// Look the order under `key` up with `orderStatus`, on the perpetual its coin names.
+/// What the order `found` under `key`'s client order id says of it, on the perpetual its coin
+/// names: see `status_from_found`.
+fn perp_status_of(
+    dexes: &PerpDexes,
+    carried: &CarriedFills,
+    found: Option<&FoundOrder>,
+    key: UnindexedOrderKey,
+) -> Option<VenueOrderStatus> {
+    let Some(found) = found else {
+        return Some(VenueOrderStatus::Unknown);
+    };
+    status_from_found(key, found, dexes.instrument(found.coin()), carried)
+}
+
+/// Look the order under `key` up with one `orderStatus`, on the perpetual its coin names, for a
+/// reconnect's check: only for an order the open orders have just been listed without, since the
+/// record of one that rests may be of the order it replaced (see `find_orders`).
 async fn perp_order_lookup(
     info_client: Arc<InfoClient>,
     dexes: Arc<PerpDexes>,
@@ -1566,25 +1586,14 @@ async fn perp_order_lookup(
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
-    Ok(lookup_of(
-        perp_order_status(info_client, dexes, carried, address, key).await?,
-    ))
-}
-
-/// What `orderStatus` says of the order under `key`, on the perpetual its coin names: see
-/// `status_from_record`.
-async fn perp_order_status(
-    info_client: Arc<InfoClient>,
-    dexes: Arc<PerpDexes>,
-    carried: CarriedFills,
-    address: ethers::types::H160,
-    key: UnindexedOrderKey,
-) -> Result<Option<VenueOrderStatus>, UnindexedClientError> {
-    let Some(record) = fetch_order_record(&info_client, address, &key.cid).await? else {
-        return Ok(Some(VenueOrderStatus::Unknown));
-    };
-    let instrument = dexes.instrument(&record.update.order.coin);
-    Ok(status_from_record(key, &record, instrument, &carried))
+    let record = fetch_order_record(&info_client, address, &key.cid).await?;
+    let found = record.map(FoundOrder::Record);
+    Ok(lookup_of(perp_status_of(
+        &dexes,
+        &carried,
+        found.as_ref(),
+        key,
+    )))
 }
 
 /// The client order ids `frontendOpenOrders` (weight 20 per DEX traded) lists on the perpetuals
@@ -1725,7 +1734,9 @@ mod tests {
 
     mod order_recovery {
         use super::super::common::info_tests::info_client_against;
-        use super::super::order_recovery::tests::{CID, CLOID, record_json, row};
+        use super::super::order_recovery::tests::{
+            CID, CLOID, amended_order_server, lookups_sent, record_json, row,
+        };
         use super::*;
         use crate::order::state::InactiveOrderState;
         use wiremock::matchers::{method, path};
@@ -1848,12 +1859,8 @@ mod tests {
         /// Ended orders are read with `orderStatus`, with what a replacement carries added.
         #[tokio::test]
         async fn perp_ended_orders_are_looked_up_with_their_carried_fill() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/info"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(order_status("BTC")))
-                .mount(&server)
-                .await;
+            let server =
+                amended_order_server("BTC", serde_json::json!([]), order_status("BTC")).await;
             let client = client_against(&server, HashMap::new()).await;
             client.carried.carry(42, dec!(0.5));
 
@@ -1867,7 +1874,7 @@ mod tests {
         }
 
         /// One `orderStatus` answers a lookup, live, ended or unknown, without listing the open
-        /// orders; a record that does not convert is an error, never `Unknown`.
+        /// orders, but for one `canceled` by cloid; a record that does not convert is an error, never `Unknown`.
         #[tokio::test]
         async fn a_perp_order_status_is_one_order_status_request() {
             let answer = |status: &str| {
@@ -1878,7 +1885,8 @@ mod tests {
             };
             for (body, expected) in [
                 (answer("open"), "live"),
-                (answer("canceled"), "ended"),
+                (answer("filled"), "ended"),
+                (answer("marginCanceled"), "ended"),
                 (serde_json::json!({"status": "unknownOid"}), "unknown"),
                 (answer("aStatusAddedLater"), "error"),
             ] {
@@ -1901,6 +1909,38 @@ mod tests {
                 };
                 assert_eq!(found, expected, "{status:?}");
                 assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            }
+        }
+
+        /// An amended order is live under its new oid while it rests, though its record by cloid
+        /// is the replaced order's, cancelled: found so by a status lookup, and left out of the
+        /// ended orders.
+        #[tokio::test]
+        async fn a_perp_amended_order_is_looked_up_live_under_its_new_oid() {
+            for ended_orders in [false, true] {
+                let server = amended_order_server(
+                    "BTC",
+                    serde_json::json!([row("BTC", 43, Some(CLOID))]),
+                    serde_json::json!({"status": "unknownOid"}),
+                )
+                .await;
+                let client = client_against(&server, HashMap::new()).await;
+
+                if ended_orders {
+                    assert_eq!(client.fetch_ended_orders(&[key()]).await.unwrap(), []);
+                } else {
+                    let status = client.fetch_order_status(&key()).await;
+                    let Ok(VenueOrderStatus::Live(order)) = status else {
+                        panic!("expected a live order, got {status:?}");
+                    };
+                    assert_eq!(order.key, key());
+                    assert_eq!(order.state.id, VenueOrderId::Assigned(OrderId::new("43")));
+                    assert_eq!(order.state.filled_quantity, dec!(0.006));
+                }
+                assert_eq!(
+                    lookups_sent(&server).await,
+                    ["orderStatus", "frontendOpenOrders"]
+                );
             }
         }
 
