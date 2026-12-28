@@ -773,9 +773,10 @@ const FEED_SECONDS: i64 = 3_600;
 /// The orders resting through `CoarseResting` and `FeedResting`.
 const RESTING: usize = 100;
 
-/// Bars of `period` seconds on the first instrument, which never trade below 99. One closes at each
-/// end of the session, so that a source of any period starts the session at the venue feed's first
-/// bar and ends it at the last: a run leaves out what the feed holds outside its source.
+/// Bars of `period` seconds, which must divide the session, on the first instrument. They never
+/// trade below 99. One closes at each end of the session, so that a source of any such period
+/// starts the session at the venue feed's first bar and ends it at the last: a run leaves out what
+/// the feed holds outside its source.
 fn feed_bars(period: i64) -> MarketDataInMemory<DataKind> {
     let bars = (0..=FEED_SECONDS / period)
         .map(|bar| {
