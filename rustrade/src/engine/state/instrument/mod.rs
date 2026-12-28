@@ -2058,8 +2058,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///
     /// Once no tracked order has a request in flight, no answer can claim the fills still parked:
     /// they are dropped with a warning, preventing unbounded accumulation. They name no order this
-    /// engine sent, or one that ended with no venue order named. A fill replayed here is not cut
-    /// as reduce-only.
+    /// engine sent, one that ended before anything could claim them, or one the venue accepted
+    /// without assigning an id, which a later report would have named. A fill replayed here is not
+    /// cut as reduce-only.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -2831,9 +2832,14 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   no client order id, or names it beyond [`MAX_RETIRED_ROUTING`] such retirements (see the
     ///   routing by client order id, above).
     /// - A fill on the **new venue `OrderId` of an order whose amend is unanswered**, when the fill
-    ///   names no client order id and no other order awaits its venue `OrderId`, or when the order
-    ///   was cancelled behind the amend. Until the answer, it cannot be told from an external
-    ///   order's.
+    ///   names no client order id or the order was cancelled behind the amend. Until the answer, it
+    ///   cannot be told from an external order's.
+    ///
+    /// The last two reach it only while no other order awaits its venue `OrderId`. While one does,
+    /// the fill is parked in [`Self::pending_fills`] instead. The amend's answer then books it,
+    /// unless the order retired first. A parked fill that nothing claims is dropped with a warning
+    /// and counted nowhere (see [`Self::update_from_cancel_response`]). So is a fill that first
+    /// arrives after an order with no `PositionId` retired, whose routing nothing keeps.
     ///
     /// What the caller is owed meanwhile is that it be visible, so each occurrence increments a
     /// counter on the [`TearSheetGenerator`] rather than only emitting a `warn!`:
@@ -3386,7 +3392,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             // client order id.
             //
             // The ids the order was replaced from are indexed too, and say nothing of the one it
-            // has now, as after an amend whose answer named none.
+            // has now, as after an amend whose answer named none. Only the latest of them are
+            // remembered: one forgotten reads as taught, and the fill is not routed here.
             None if self
                 .exchange_id_to_cid
                 .iter()

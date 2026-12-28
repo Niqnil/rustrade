@@ -109,10 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
   - Still open: a fill that names no client order id, when no other order awaits an id, and one
     of an order cancelled before its amend was answered.
-- **A fill of an order with no `PositionId` is no longer lost while another order awaits its venue
-  order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill of one that had retired, had been
-  replaced or had an amend in flight could wait for a report that never came. It is now booked under
-  its order id and counted on `TearSheet::fills_routed_by_fallback`.
+- **Some fills of an order with no `PositionId` are no longer lost while another order awaits its
+  venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
+  never came: one that had waited for the report that retired its order, one on an id its order was
+  replaced from, and one of an order with an amend in flight. It is now booked under its order id
+  and counted on `TearSheet::fills_routed_by_fallback`. A fill that first arrives after such an
+  order has retired can still be lost this way.
 
 ## [0.26.0] - 2026-12-26
 
