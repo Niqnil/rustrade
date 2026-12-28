@@ -2706,7 +2706,7 @@ async fn stepping_books_what_a_backtest_with_the_same_venue_feed_books() {
 }
 
 /// Steps that show the strategy bars before any venue events are reported once those begin, since
-/// orders were matched against the bars. The first step is not one: no order comes before it.
+/// orders were matched against the bars. The first step is not counted.
 #[test]
 fn venue_events_that_begin_late_are_reported() {
     for (bars_before, reported) in [(1, 0), (3, 1)] {
@@ -2727,13 +2727,10 @@ fn venue_events_that_begin_late_are_reported() {
             )
         });
         stepped.unwrap();
+        // Once for the steps, and not again for each instrument.
         let late = logged
             .iter()
-            .filter(|event| {
-                event
-                    .message()
-                    .contains("the first venue events come after")
-            })
+            .filter(|event| event.message().contains("until now"))
             .count();
         assert_eq!(late, reported, "{bars_before} steps before");
     }
