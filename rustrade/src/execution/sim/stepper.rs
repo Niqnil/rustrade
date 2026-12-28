@@ -415,9 +415,12 @@ where
                 }
                 .into());
             }
-            if !venue_events.is_empty() {
-                this.core.venue_feed.supply();
-            }
+            this.core.venue_feed.step(
+                time,
+                this.instant.is_none(),
+                !batch.is_empty(),
+                !venue_events.is_empty(),
+            );
 
             let mut audits = Vec::with_capacity(batch.len());
             this.run(

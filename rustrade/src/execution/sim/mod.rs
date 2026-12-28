@@ -551,10 +551,11 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
 /// - **The session is the source's.** An event before the session start is left out, and none is
 ///   drawn after the source's last event, so adding a feed moves neither end of the run.
-/// - **Quotes are not trading, and nor are trades beside them,** unless the venue models the queue
-///   ([`QueueModel::Displayed`](rustrade_execution::fill::QueueModel::Displayed)). A venue then
-///   matches an order against the quotes and also against the source's bars. A feed of trades with
-///   no quotes is trading.
+/// - **Quotes are not trading.** Nor is a trade on an instrument with a book, from either feed,
+///   unless the venue models the queue
+///   ([`QueueModel::Displayed`](rustrade_execution::fill::QueueModel::Displayed)). Where the venue
+///   feed shows no trading, a venue matches an order against its quotes and also against the
+///   source's bars.
 /// - **Trades alone do not release a market order held for a next bar** (see
 ///   [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar)): it
 ///   waits for a bar of either feed. The first bar at an instant releases it, which is the venue

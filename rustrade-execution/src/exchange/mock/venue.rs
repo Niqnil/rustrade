@@ -4171,12 +4171,13 @@ impl SimulatedVenue {
         }
     }
 
-    /// Whether a trade print that leaves the market at `snapshot` is evidence for resting orders:
-    /// it is, unless there is a book beside it and the queue is not modelled
-    /// ([`QueueModel::Displayed`]).
+    /// Whether this venue's queue model takes a trade print that leaves the market at `snapshot` as
+    /// evidence for resting orders: it does not where there is a book beside the print, unless the
+    /// queue is modelled ([`QueueModel::Displayed`]).
     ///
-    /// One that is not reaches no order, and a bar over the same trading is still matched. See
-    /// `# A feed of more than one timeframe` on [`RestingFill`](crate::fill::RestingFill).
+    /// A print it does not take reaches no order, and a bar over the same trading is still matched.
+    /// See `# A feed of more than one timeframe` on [`RestingFill`]. This says nothing of a halt or
+    /// a closed session, in which no print reaches an order either.
     pub fn takes_print(&self, snapshot: &MarketSnapshot) -> bool {
         !snapshot.has_book() || self.resting_queue == QueueModel::Displayed
     }

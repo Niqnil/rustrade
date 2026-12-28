@@ -93,6 +93,7 @@ use rustrade_instrument::{
         name::InstrumentNameExchange,
     },
     test_utils::instrument,
+    test_utils::logs::capture,
 };
 use rustrade_integration::collection::one_or_many::OneOrMany;
 
@@ -2701,6 +2702,40 @@ async fn stepping_books_what_a_backtest_with_the_same_venue_feed_books() {
     assert_eq!(within(120, 180), [Buy, Buy, Sell, Sell]);
     for asset in ["usdt", "btc", "eth"] {
         assert_eq!(balance(&stepped.engine, asset), balance(&engine, asset));
+    }
+}
+
+/// Steps that show the strategy bars before any venue events are reported once those begin, since
+/// orders were matched against the bars. The first step is not one: no order comes before it.
+#[test]
+fn venue_events_that_begin_late_are_reported() {
+    for (bars_before, reported) in [(1, 0), (3, 1)] {
+        let mut s = session(0, usdt(dec!(10_000)));
+        for step in 1..=bars_before {
+            let minute = shown(lasting(BTC, step * 60, dec!(100), dec!(100), 60));
+            s.stepper
+                .step(&mut s.engine, at(step * 60), [minute])
+                .unwrap();
+        }
+        let now = (bars_before + 1) * 60;
+        let (stepped, logged) = capture(|| {
+            s.stepper.step_with_venue_events(
+                &mut s.engine,
+                at(now),
+                [shown(lasting(BTC, now, dec!(100), dec!(100), 60))],
+                [lasting(BTC, now - 1, dec!(100), dec!(100), 1)],
+            )
+        });
+        stepped.unwrap();
+        let late = logged
+            .iter()
+            .filter(|event| {
+                event
+                    .message()
+                    .contains("the first venue events come after")
+            })
+            .count();
+        assert_eq!(late, reported, "{bars_before} steps before");
     }
 }
 

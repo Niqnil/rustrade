@@ -74,6 +74,9 @@ pub(super) struct VenueFeedLog {
     covered: fnv::FnvHashMap<InstrumentIndex, Covered>,
     /// The strategy's bars on the instruments it has not.
     uncovered: fnv::FnvHashMap<InstrumentIndex, Uncovered>,
+    /// How many steps after a [`SimStepper`](super::SimStepper)'s first showed the strategy
+    /// something and had no venue events, before the first that had some.
+    unfed_steps: u64,
     /// How many events were stamped before the session start.
     early: u64,
     /// How many events name an instrument no venue lists.
@@ -103,8 +106,22 @@ struct Timeframe {
     period: Duration,
     /// The instant of that last bar.
     since: Timestamp,
+    /// What traded at that very instant. A bar holds its opening instant and not its closing one,
+    /// so this is part of a bar that begins there, and of no other.
+    at_since: Option<Range>,
     /// `None` where the feed has shown no trading since.
     traded: Option<Range>,
+}
+
+impl Timeframe {
+    /// What traded from `from` on, which is no earlier than `since`. Trading before it is
+    /// included, but for what traded at `since`.
+    fn traded_from(&self, from: Timestamp) -> Option<Range> {
+        match self.at_since.filter(|_| from == self.since) {
+            Some(opening) => Some(widened(self.traded, opening)),
+            None => self.traded,
+        }
+    }
 }
 
 /// The strategy's bars on an instrument the feed has not yet covered.
@@ -145,6 +162,28 @@ impl VenueFeedLog {
     /// Notes that a feed was given.
     pub(super) fn supply(&mut self) {
         self.supplied = true;
+    }
+
+    /// Notes a step of a [`SimStepper`](super::SimStepper) to `time`: whether it is its `first`,
+    /// whether it `shows` the strategy anything, and whether it is `fed` venue events.
+    pub(super) fn step(&mut self, time: Timestamp, first: bool, shows: bool, fed: bool) {
+        if self.supplied {
+            return;
+        }
+        if fed {
+            self.supply();
+            if self.unfed_steps > 0 {
+                warn!(
+                    %time,
+                    steps = self.unfed_steps,
+                    "the first venue events come after steps that had none - orders were matched \
+                     against those steps' own events until now"
+                );
+            }
+        } else if shows && !first {
+            // No order comes before the first.
+            self.unfed_steps += 1;
+        }
     }
 
     /// Whether a feed was given.
@@ -333,19 +372,25 @@ impl VenueFeedLog {
             });
         }
 
-        // What the feed traded at since this bar began. The last bar of any period to end there
-        // says so exactly, which also serves bars that vary in length, as months do. Otherwise the
-        // last bar of its own period does, across a closed session.
-        let began = time.checked_sub(period).ok();
-        let traded = timeframes
-            .iter()
-            .find(|of| Some(of.since) == began)
-            .or(own.map(|own| &timeframes[own]))
-            .map(|of| of.traded);
+        // The bar began where its period says, or where the last of its period ended if that is
+        // later: a bar cut short by its session is still labelled a whole period long.
+        let began = time
+            .checked_sub(period)
+            .ok()
+            .max(own.map(|own| timeframes[own].since));
+        // The latest bar of any period to end by then, so that what the feed has traded at since
+        // covers this one. Bars of varying length, such as months, need no entry of their own.
+        let traded = began.and_then(|began| {
+            timeframes
+                .iter()
+                .filter(|of| of.since <= began)
+                .max_by_key(|of| of.since)
+                .map(|of| of.traded_from(began))
+        });
         let shown = match traded {
             // A bar that says nothing traded in it is one the feed is right to show nothing of.
             _ if bar.volume == Some(Decimal::ZERO) => Shown::Enough,
-            // The first bar of this timeframe: the feed may have begun inside it.
+            // No bar ended before this one began: the feed may have begun inside it.
             None => Shown::Enough,
             Some(None) => Shown::Nothing,
             Some(Some((low, high))) if bar.low < low || high < bar.high => {
@@ -357,11 +402,11 @@ impl VenueFeedLog {
         let next = Timeframe {
             period,
             since: time,
-            // A bar holds its opening instant, so a trade at this one is the next bar's.
-            traded: covered
+            at_since: covered
                 .last_prints
                 .filter(|(at, _)| *at == time)
                 .map(|(_, range)| range),
+            traded: None,
         };
         let replaced = own.or_else(|| {
             // The timeframe whose last bar is the oldest.
@@ -559,6 +604,77 @@ mod tests {
         fed(&mut log, 10_801, printed(dec!(100)));
         shown(&mut log, 14_400, HOUR);
         assert_eq!(shown(&mut log, 18_000, HOUR), Shown::Nothing);
+    }
+
+    /// Nor is it a bar's that begins later, as the first of a session does.
+    #[test]
+    fn a_trade_at_the_last_close_is_not_a_later_bar_s() {
+        let mut log = begun();
+        fed(&mut log, 7200, printed(dec!(90)));
+        shown(&mut log, 7200, HOUR);
+        assert_eq!(shown(&mut log, 14_400, HOUR), Shown::Nothing);
+    }
+
+    /// Bars labelled from their first trade to their last end before the next begins.
+    #[test]
+    fn bars_of_varying_length_that_do_not_touch_are_compared() {
+        let mut log = begun();
+        for index in 1..=20_i64 {
+            let time = 3600 + index * 100;
+            let period = Duration::from_secs(40 + index.unsigned_abs());
+            assert_eq!(shown(&mut log, time, period), Shown::Nothing, "bar {index}");
+        }
+        fed(&mut log, 5650, printed(dec!(100)));
+        assert_eq!(
+            shown(&mut log, 5700, Duration::from_secs(90)),
+            Shown::Enough
+        );
+    }
+
+    /// A bar whose label begins inside the one before it begins where that one ended.
+    #[test]
+    fn a_bar_cut_short_by_its_session_is_compared_from_the_last_one_s_end() {
+        let mut log = begun();
+        shown(&mut log, 3000 + 3600, Duration::from_secs(1800));
+        shown(&mut log, 7200, HOUR);
+        fed(&mut log, 7300, printed(dec!(90)));
+        assert_eq!(
+            shown(&mut log, 9000, HOUR),
+            Shown::Within {
+                low: dec!(90),
+                high: dec!(90),
+            }
+        );
+        assert_eq!(shown(&mut log, 10_800, HOUR), Shown::Nothing);
+    }
+
+    /// The first step is not counted, as no order comes before it, nor one that shows nothing.
+    #[test]
+    fn venue_events_first_given_after_steps_without_them_are_reported_once() {
+        let mut log = VenueFeedLog::default();
+        let mut step = |secs, first, shows, fed| {
+            let ((), logged) = capture(|| log.step(at(secs), first, shows, fed));
+            logged
+                .iter()
+                .flat_map(|event| event.fields.clone())
+                .filter(|(name, _)| *name == "steps")
+                .map(|(_, steps)| steps)
+                .collect::<Vec<_>>()
+        };
+        assert!(step(1, true, true, false).is_empty());
+        assert!(step(2, false, true, false).is_empty());
+        assert!(step(3, false, false, false).is_empty());
+        assert!(step(4, false, true, false).is_empty());
+        assert_eq!(step(5, false, true, true), ["2"]);
+        assert!(step(6, false, true, false).is_empty());
+        assert!(step(7, false, true, true).is_empty());
+
+        let mut fed_from_the_second = VenueFeedLog::default();
+        let ((), logged) = capture(|| {
+            fed_from_the_second.step(at(1), true, true, false);
+            fed_from_the_second.step(at(2), false, true, true);
+        });
+        assert!(logged.is_empty());
     }
 
     #[test]
