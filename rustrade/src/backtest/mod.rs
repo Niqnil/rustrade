@@ -259,9 +259,11 @@ pub struct BacktestArgsDynamic<Strategy, Risk> {
 /// then executes all backtests on the calling task, collecting the results.
 ///
 /// # Concurrent, not parallel
-/// The runs share the calling task, so they never use more than one core. A run gives way to
-/// another only while its data is not ready, as when a source waits for a file or a network. Over
-/// data in memory, which is always ready, the runs go one after another.
+/// The runs share the calling task, so their engines and simulated venues never use more than one
+/// core between them. Only work a source hands to another thread, such as decoding a file, goes on
+/// beside them. A run gives way to another only while its data is not ready, as when a source waits
+/// for a file or a network. Over data in memory, which is always ready, the runs go one after
+/// another.
 ///
 /// To use several cores, give each run a task of its own: call [`backtest`] in a
 /// [`tokio::spawn`] on a multi-threaded runtime, with a clone of the [`Arc`] that holds the

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Benchmark code: panics acceptable
 
-use criterion::{Criterion, Throughput};
+use criterion::{BenchmarkGroup, Criterion, Throughput, measurement::WallTime};
 use futures::StreamExt;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
@@ -8,8 +8,10 @@ use rustrade::{
     backtest,
     backtest::{
         BacktestArgsConstant, BacktestArgsDynamic,
+        aux_events::NoAuxEvents,
         market_data::{BacktestMarketData, MarketDataInMemory},
         summary::BacktestSummary,
+        venue_feed::BacktestVenueFeed,
     },
     engine::{
         Engine, Processor,
@@ -753,24 +755,29 @@ fn args_dynamic_seam(risk_free_return: Decimal) -> SeamDynamic {
 // One hour of one instrument, the strategy deciding on minute bars, and its orders matched against
 // one-second bars that only the venue sees. The strategy does nothing, so what is timed is the path
 // of each one-second bar:
-//   - `Coarse`      — the minute bars alone: what every other case adds to.
-//   - `Feed`        — the one-second bars as the venue feed.
-//   - `FeedResting` — the same, with `RESTING` orders that each bar is matched against and none
-//                     fills.
-//   - `Shown`       — the one-second bars as the strategy's own data: what matching at the second
-//                     costs without a venue feed, before any work of the strategy's.
-// Every case reports the 3,600 one-second bars as its throughput, `Coarse` included, so that the
+//   - `Coarse`        — the minute bars alone: what `Feed` adds to.
+//   - `CoarseResting` — the same, with `RESTING` orders below every price: what `FeedResting` adds
+//                       to. Seeding the orders is part of every run, so it is in both.
+//   - `Feed`          — the one-second bars as the venue feed.
+//   - `FeedResting`   — the same, with the `RESTING` orders. None fills, and a bar tests only the
+//                       best of them: the venue stops at the first order a bar does not reach.
+//   - `Shown`         — the one-second bars as the strategy's own data, in place of the minute
+//                       bars: what matching at the second costs without a venue feed, before any
+//                       work of the strategy's.
+// Every case reports the one-second bars as its throughput, the coarse ones included, so that the
 // times and the rates compare alike.
 // ---------------------------------------------------------------------------------------------
 
 /// The seconds of the venue feed benchmark's session.
 const FEED_SECONDS: i64 = 3_600;
-/// The orders resting through `FeedResting`.
+/// The orders resting through `CoarseResting` and `FeedResting`.
 const RESTING: usize = 100;
 
-/// Bars of `period` seconds on the first instrument, over the session, which never trade below 99.
+/// Bars of `period` seconds on the first instrument, which never trade below 99. One closes at each
+/// end of the session, so that a source of any period starts the session at the venue feed's first
+/// bar and ends it at the last: a run leaves out what the feed holds outside its source.
 fn feed_bars(period: i64) -> MarketDataInMemory<DataKind> {
-    let bars = (1..=FEED_SECONDS / period)
+    let bars = (0..=FEED_SECONDS / period)
         .map(|bar| {
             let time = feed_time(bar * period);
             let close = Decimal::from(100 + bar % 7);
@@ -852,57 +859,70 @@ fn bench_venue_feed(c: &mut Criterion) {
     group.warm_up_time(std::time::Duration::from_secs(1));
     group.measurement_time(std::time::Duration::from_secs(10));
     group.sample_size(50);
-    group.throughput(Throughput::Elements(FEED_SECONDS.unsigned_abs()));
+    group.throughput(Throughput::Elements(FEED_SECONDS.unsigned_abs() + 1));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    for (name, bars) in [("Coarse", 60), ("Shown", 1)] {
-        let (constant, dynamic) = args_constant_feed(feed_bars(bars), 0);
-        let constant = Arc::new(constant);
-        group.bench_function(name, |b| {
-            b.iter_batched(
-                || (Arc::clone(&constant), dynamic.clone()),
-                |(constant, dynamic)| {
-                    rt.block_on(backtest::backtest(constant, dynamic))
-                        .unwrap()
-                        .summary
-                },
-                criterion::BatchSize::SmallInput,
-            );
-        });
+    for (name, period, resting) in [
+        ("Coarse", 60, 0),
+        ("CoarseResting", 60, RESTING),
+        ("Shown", 1, 0),
+    ] {
+        let (constant, dynamic) = args_constant_feed(feed_bars(period), resting);
+        bench_feed_case(&mut group, &rt, name, constant, dynamic, resting);
     }
-
     for (name, resting) in [("Feed", 0), ("FeedResting", RESTING)] {
         let (constant, dynamic) = args_constant_feed(feed_bars(60), resting);
-        let constant = Arc::new(constant.with_venue_feed(feed_bars(1)));
-
-        // Orders that filled, or never rested, would leave the feed nothing to be matched against.
-        let result = rt
-            .block_on(backtest::backtest(Arc::clone(&constant), dynamic.clone()))
-            .unwrap();
-        let instrument = result
-            .engine_state
-            .instruments
-            .instrument_index(&InstrumentIndex(0));
-        assert_eq!(instrument.orders.0.len(), resting, "{name}");
-
-        group.bench_function(name, |b| {
-            b.iter_batched(
-                || (Arc::clone(&constant), dynamic.clone()),
-                |(constant, dynamic)| {
-                    rt.block_on(backtest::backtest(constant, dynamic))
-                        .unwrap()
-                        .summary
-                },
-                criterion::BatchSize::SmallInput,
-            );
-        });
+        let constant = constant.with_venue_feed(feed_bars(1));
+        bench_feed_case(&mut group, &rt, name, constant, dynamic, resting);
     }
 
     group.finish();
+}
+
+/// Time a backtest of `constant`, whose venue starts with `resting` orders that nothing fills.
+fn bench_feed_case<VenueFeed>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    rt: &tokio::runtime::Runtime,
+    name: &str,
+    constant: BacktestArgsConstant<
+        MarketDataInMemory<DataKind>,
+        Daily,
+        SeamState,
+        NoAuxEvents,
+        VenueFeed,
+    >,
+    dynamic: SeamDynamic,
+    resting: usize,
+) where
+    VenueFeed: BacktestVenueFeed<DataKind>,
+{
+    let constant = Arc::new(constant);
+
+    // Orders that filled, or never rested, would leave the bars nothing to be matched against.
+    let result = rt
+        .block_on(backtest::backtest(Arc::clone(&constant), dynamic.clone()))
+        .unwrap();
+    let instrument = result
+        .engine_state
+        .instruments
+        .instrument_index(&InstrumentIndex(0));
+    assert_eq!(instrument.orders.0.len(), resting, "{name}");
+
+    group.bench_function(name, |b| {
+        b.iter_batched(
+            || (Arc::clone(&constant), dynamic.clone()),
+            |(constant, dynamic)| {
+                rt.block_on(backtest::backtest(constant, dynamic))
+                    .unwrap()
+                    .summary
+            },
+            criterion::BatchSize::SmallInput,
+        );
+    });
 }
 
 #[derive(Debug, Clone)]
