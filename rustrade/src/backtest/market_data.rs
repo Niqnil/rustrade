@@ -32,33 +32,20 @@ use std::{marker::PhantomData, sync::Arc};
 ///
 /// A source that cannot fail mid-stream (e.g. [`MarketDataInMemory`]) simply yields `Ok`.
 ///
-/// # Memory model, and the obligation it puts on the implementation
-/// The time-merge consumes this stream **lazily** — polled on demand, never collected — and buffers
-/// at most one item per input. That is necessary for a dataset larger than memory, but on its own it
-/// is **not sufficient**, and the difference matters:
+/// # Memory model, and what is left to the implementation
+/// The harness draws this stream **lazily**: the engine processes each event before the next is
+/// drawn, on the same task and with no channel between the two, and only an event or two is
+/// buffered ahead of it. So the harness's own memory does not grow with the dataset, and a source
+/// that never returns `Poll::Pending` is paced by the engine like any other.
 ///
-/// The harness forwards this stream into the engine's feed channel, which is **unbounded**. Whatever
-/// the engine has not yet processed sits in that channel. So peak memory tracks how far the source
-/// runs ahead of the engine, not how lazily it is polled — and a source that never returns
-/// `Poll::Pending` never lets the engine run at all until it is exhausted. A blocking iterator
-/// wrapped in [`futures::stream::iter`] is exactly that shape: the entire artifact is decoded and
-/// enqueued before the first event is handled, which is O(dataset), not O(1).
-///
-/// **An implementation is therefore responsible for bounding its own read-ahead** — for yielding
-/// `Pending` rather than running to exhaustion. A network-paced source (a paginated fetch) does so
-/// incidentally, because awaiting a response yields. A local decoder does not, and must be bridged:
-/// [`stream_blocking_iter`](rustrade_data::streams::blocking::stream_blocking_iter) moves the decode
-/// to the blocking pool and stops it whenever it gets a fixed number of events ahead of *that
-/// stream's reader*.
-///
-/// That reader is the time-merge, **not the engine**, so this is not an end-to-end memory bound. The
-/// harness forwards the merged stream into the unbounded feed channel with a synchronous send that
-/// never waits on capacity, and no implementation of this trait can change that — the feed channel is
-/// harness-side. What the bridge buys is real but narrower: the artifact is no longer decoded in one
-/// uninterruptible burst before the engine runs, so decoding overlaps processing instead of preceding
-/// it. Peak memory still tracks how far the engine lags the source. Bounding it outright needs the
-/// feed channel itself to apply back-pressure, which it does not today — see
-/// <https://github.com/Niqnil/rustrade/issues/220>.
+/// Two things are therefore the implementation's:
+/// - **Its own read-ahead.** Whatever it decodes or fetches before it is polled is its to bound.
+/// - **Not blocking the runtime.** A blocking iterator wrapped in [`futures::stream::iter`] decodes
+///   on the task that runs the engine, and holds up everything else on that runtime worker while it
+///   does, the other runs of a [`run_backtests`](super::run_backtests) sweep included.
+///   [`stream_blocking_iter`](rustrade_data::streams::blocking::stream_blocking_iter) moves the
+///   decode to the blocking pool, where it overlaps the engine's work, and keeps it within a fixed
+///   number of events ahead of the engine.
 pub trait BacktestMarketData {
     /// The type of market events provided by this data source.
     type Kind;
@@ -165,11 +152,10 @@ impl<Kind> MarketDataInMemory<Kind> {
 ///
 /// The counterpart to [`MarketDataInMemory`] for datasets that cannot be resident: a multi-gigabyte
 /// Parquet export, a compressed tick archive, or a paginated provider fetch. The harness never
-/// collects the stream, so nothing here scales with the dataset — but see
-/// [the trait's memory model](BacktestMarketData#memory-model-and-the-obligation-it-puts-on-the-implementation):
-/// bounding read-ahead is the **factory's** job, and a blocking decoder handed straight to
-/// [`futures::stream::iter`] will still park the whole artifact in the engine's feed channel. Bridge
-/// it with [`stream_blocking_iter`](rustrade_data::streams::blocking::stream_blocking_iter).
+/// collects the stream, so nothing here scales with the dataset. Bounding read-ahead is the
+/// **factory's** job, as is keeping a blocking decoder off the runtime's workers: bridge one with
+/// [`stream_blocking_iter`](rustrade_data::streams::blocking::stream_blocking_iter). See [the
+/// trait's memory model](BacktestMarketData#memory-model-and-what-is-left-to-the-implementation).
 ///
 /// # The factory
 /// `factory` is called **once per [`stream`](BacktestMarketData::stream) invocation** and returns a

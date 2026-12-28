@@ -26,9 +26,7 @@ use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
-        backtest,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest,
         market_data::{BacktestMarketData, MarketDataInMemory},
     },
     engine::{
@@ -99,15 +97,13 @@ async fn main() {
     .trading_state(TradingState::Enabled)
     .build();
 
-    let args_constant = Arc::new(BacktestArgsConstant {
+    let args_constant = Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    });
+    ));
 
     // DefaultStrategy/DefaultRiskManager are no-ops — this example demonstrates the
     // candle → MarketEvent → engine wiring and the custom state, not a strategy.
@@ -144,17 +140,16 @@ fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
 
             // A gentle deterministic drift so the demo has price movement.
             let close = Decimal::from(60_000) + Decimal::from(i * 25);
-            let candle = Candle {
+            let candle = Candle::new(
                 close_time,
-                open: close - Decimal::from(10),
-                high: close + Decimal::from(20),
-                low: close - Decimal::from(20),
+                close - Decimal::from(10),
+                close + Decimal::from(20),
+                close - Decimal::from(20),
                 close,
-                volume: Some(Decimal::from(5)),
-                trade_count: Some(100),
-                spread: None,
-                period: candle_period(open_time, close_time),
-            };
+            )
+            .with_volume(Some(Decimal::from(5)))
+            .with_trade_count(Some(100))
+            .with_period(candle_period(open_time, close_time));
 
             MarketStreamEvent::Item(MarketEvent {
                 // Period END — see the module docs. Stamping `open_time` here would

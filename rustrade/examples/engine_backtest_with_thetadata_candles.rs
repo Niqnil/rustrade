@@ -73,9 +73,7 @@ use jiff::civil::date;
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
-        backtest,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest,
         market_data::{BacktestMarketData, MarketDataInMemory},
     },
     engine::state::{
@@ -198,15 +196,13 @@ async fn main() {
     .trading_state(TradingState::Enabled)
     .build();
 
-    let args_constant = Arc::new(BacktestArgsConstant {
+    let args_constant = Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    });
+    ));
 
     // `DefaultStrategy`/`DefaultRiskManager` place no orders: this example shows the market-data
     // wiring, not a strategy.

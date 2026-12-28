@@ -11,6 +11,7 @@ use crate::{
         },
         market_data::BacktestMarketData,
         summary::{BacktestResult, BacktestSummary, MultiBacktestSummary},
+        venue_feed::{BacktestVenueFeed, NoVenueFeed},
     },
     engine::{
         Processor,
@@ -70,12 +71,24 @@ pub mod market_data;
 /// Contains data structures for representing backtest results and metrics.
 pub mod summary;
 
+/// Defines the interface for market data only a backtest's simulated venues see.
+pub mod venue_feed;
+
 /// Configuration for constants used across all backtests in a batch.
 ///
 /// Contains shared inputs like instruments, execution configurations,
 /// market data, and summary time intervals.
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new) and the `with_*` methods.
 #[derive(Debug, Clone)]
-pub struct BacktestArgsConstant<MarketData, SummaryInterval, State, AuxEvents = NoAuxEvents> {
+#[non_exhaustive]
+pub struct BacktestArgsConstant<
+    MarketData,
+    SummaryInterval,
+    State,
+    AuxEvents = NoAuxEvents,
+    VenueFeed = NoVenueFeed,
+> {
     /// Set of trading instruments indexed by unique identifiers.
     pub instruments: IndexedInstruments,
     /// Exchange execution configurations.
@@ -106,6 +119,123 @@ pub struct BacktestArgsConstant<MarketData, SummaryInterval, State, AuxEvents = 
     /// Corporate actions are market facts shared across an entire strategy sweep, so they live on
     /// this shared constant and thread through [`run_backtests`] for free.
     pub aux_events: AuxEvents,
+    /// Market data for the simulated venues alone, never shown to the strategy: see
+    /// [`with_venue_feed`](Self::with_venue_feed). Defaults to [`NoVenueFeed`].
+    pub venue_feed: VenueFeed,
+}
+
+impl<MarketData, SummaryInterval, State> BacktestArgsConstant<MarketData, SummaryInterval, State> {
+    /// Construct the inputs every backtest needs, with every venue as its execution configures it,
+    /// no auxiliary events and no venue feed.
+    pub fn new(
+        instruments: IndexedInstruments,
+        executions: Vec<ExecutionConfig>,
+        market_data: MarketData,
+        summary_interval: SummaryInterval,
+        engine_state: State,
+    ) -> Self {
+        Self {
+            instruments,
+            executions,
+            venue_options: FnvHashMap::default(),
+            market_data,
+            summary_interval,
+            engine_state,
+            aux_events: NoAuxEvents,
+            venue_feed: NoVenueFeed,
+        }
+    }
+}
+
+impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
+    BacktestArgsConstant<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
+{
+    /// These arguments, with what each simulated venue models beyond its execution configuration.
+    /// See [`venue_options`](Self::venue_options).
+    #[must_use]
+    pub fn with_venue_options(
+        self,
+        venue_options: FnvHashMap<ExchangeId, SimVenueOptions>,
+    ) -> Self {
+        Self {
+            venue_options,
+            ..self
+        }
+    }
+
+    /// These arguments, with `aux_events` interleaved into the market data. See
+    /// [`aux_events`](Self::aux_events).
+    #[must_use]
+    pub fn with_aux_events<Aux>(
+        self,
+        aux_events: Aux,
+    ) -> BacktestArgsConstant<MarketData, SummaryInterval, State, Aux, VenueFeed> {
+        // Every field is named, so that one added later cannot be dropped here.
+        let Self {
+            instruments,
+            executions,
+            venue_options,
+            market_data,
+            summary_interval,
+            engine_state,
+            aux_events: _,
+            venue_feed,
+        } = self;
+        BacktestArgsConstant {
+            instruments,
+            executions,
+            venue_options,
+            market_data,
+            summary_interval,
+            engine_state,
+            aux_events,
+            venue_feed,
+        }
+    }
+
+    /// These arguments, with market data the simulated venues match orders against and the strategy
+    /// is never shown.
+    ///
+    /// For a strategy that decides on coarse bars and should trade as it would live: with hourly
+    /// bars as [`market_data`](Self::market_data) and one-second bars or trades here, an order is
+    /// matched against the seconds after it arrives, not against the hour as a whole.
+    ///
+    /// Nothing tells the two feeds apart but where each is given. If the bars given here are no
+    /// finer than the strategy's, a warning says so.
+    ///
+    /// Every run of [`run_backtests`] reads the feed for itself, as it does the market data.
+    /// Only the simulated runs take one: a backtest, [`SimRunner`] and
+    /// [`SimStepper`](crate::execution::sim::SimStepper). A live or paper system does not.
+    ///
+    /// See `# A venue feed` on [`SimRunner`] for what the venues do with it, and [`backtest`]'s
+    /// `# Errors` for when one is refused.
+    #[must_use]
+    pub fn with_venue_feed<Feed>(
+        self,
+        venue_feed: Feed,
+    ) -> BacktestArgsConstant<MarketData, SummaryInterval, State, AuxEvents, Feed> {
+        // Every field is named, so that one added later cannot be dropped here.
+        let Self {
+            instruments,
+            executions,
+            venue_options,
+            market_data,
+            summary_interval,
+            engine_state,
+            aux_events,
+            venue_feed: _,
+        } = self;
+        BacktestArgsConstant {
+            instruments,
+            executions,
+            venue_options,
+            market_data,
+            summary_interval,
+            engine_state,
+            aux_events,
+            venue_feed,
+        }
+    }
 }
 
 /// Configuration for variables that can change between individual backtests.
@@ -122,10 +252,22 @@ pub struct BacktestArgsDynamic<Strategy, Risk> {
     /// Risk management rules.
     pub risk: Risk,
 }
+
 /// Run multiple backtests concurrently, each with different strategy parameters.
 ///
 /// Takes the shared constants and an iterator of different strategy configurations,
-/// then executes all backtests in parallel, collecting the results.
+/// then executes all backtests on the calling task, collecting the results.
+///
+/// # Concurrent, not parallel
+/// The runs share the calling task, so their engines and simulated venues never use more than one
+/// core between them. Only work a source hands to another thread, such as decoding a file, goes on
+/// beside them. A run gives way to another only while its data is not ready, as when a source waits
+/// for a file or a network. Over data in memory, which is always ready, the runs go one after
+/// another.
+///
+/// To use several cores, give each run a task of its own: call [`backtest`] in a
+/// [`tokio::spawn`] on a multi-threaded runtime, with a clone of the [`Arc`] that holds the
+/// constants. The runs then do not cancel one another: that is the caller's to do.
 ///
 /// # A failing run cancels its siblings
 /// The first run to fail short-circuits the batch: the others are cancelled rather than allowed to
@@ -142,6 +284,7 @@ pub async fn run_backtests<
     GlobalData,
     InstrumentData,
     Aux,
+    VenueFeed,
 >(
     args_constant: Arc<
         BacktestArgsConstant<
@@ -149,6 +292,7 @@ pub async fn run_backtests<
             SummaryInterval,
             EngineState<GlobalData, InstrumentData>,
             Aux,
+            VenueFeed,
         >,
     >,
     args_dynamic_iter: impl IntoIterator<Item = BacktestArgsDynamic<Strategy, Risk>>,
@@ -198,6 +342,7 @@ where
     Aux: AuxEventSource<InstrumentData::MarketEventKind, ExchangeIndex, AssetIndex, InstrumentIndex>
         + Send
         + Sync,
+    VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
 {
     let time_start = std::time::Instant::now();
 
@@ -260,6 +405,12 @@ where
 /// several orders runs ahead of the data, so it is reported instead of being run. See
 /// [`SimRunner`].
 ///
+/// Returns [`RustradeError::VenueFeed`] when a [venue feed](BacktestArgsConstant::with_venue_feed)
+/// is not in time order, when none of it reached a venue, or when the market data has a bar with no
+/// period on an instrument it covers. An error the feed itself yields is returned as it is. In each
+/// case there is no result: orders matched against part of the feed cannot be told from orders
+/// matched against all of it.
+///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are
 /// asserted at the `Engine::process_with_audit` seam (see the `test_corporate_action_*` tests). The
@@ -300,6 +451,7 @@ pub async fn backtest<
     GlobalData,
     InstrumentData,
     Aux,
+    VenueFeed,
 >(
     args_constant: Arc<
         BacktestArgsConstant<
@@ -307,6 +459,7 @@ pub async fn backtest<
             SummaryInterval,
             EngineState<GlobalData, InstrumentData>,
             Aux,
+            VenueFeed,
         >,
     >,
     args_dynamic: BacktestArgsDynamic<Strategy, Risk>,
@@ -356,6 +509,7 @@ where
     Aux: AuxEventSource<InstrumentData::MarketEventKind, ExchangeIndex, AssetIndex, InstrumentIndex>
         + Send
         + Sync,
+    VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
 {
     // Lazily merge the market stream with the auxiliary (non-market) events into a single
     // time-ordered stream BEFORE the engine channel, so an injected event (e.g. a corporate action)
@@ -369,6 +523,7 @@ where
     // `async_run` rather than through a forwarding task. A `BacktestMarketData` source is an
     // `impl Stream` with no `Unpin` guarantee, and this is the one place that can pin it.
     let raw_market = Box::pin(args_constant.market_data.stream().await?);
+    let venue_feed = args_constant.venue_feed.venue_stream().await?;
     // The aux side is tiny (corporate actions / expiries number in the handful), so collecting it is
     // cheap and lets the merge peek it synchronously.
     let aux = args_constant.aux_events.aux_events().collect::<Vec<_>>();
@@ -478,6 +633,9 @@ where
     // drawn. Forwarding through a channel instead is what made fill placement — and therefore every
     // time-derived statistic — a function of the tokio scheduler rather than of the dataset.
     let mut feed = SimRunner::new(venues, source, clock);
+    if let Some(venue_feed) = venue_feed {
+        feed = feed.with_venue_feed(venue_feed);
+    }
 
     // Ends when the source is exhausted *and* every scheduled deliverable has been drained, so the
     // run cannot stop while a fill it provoked is still owed. That is the whole of this path's

@@ -2,7 +2,7 @@ use crate::{
     engine::{in_flight::InFlightDeadlineError, state::builder::EngineStateBuildError},
     execution::{
         error::ExecutionError,
-        sim::{SimStartError, SimStepError},
+        sim::{SimStartError, SimStepError, VenueFeedError},
     },
 };
 use jiff::Timestamp;
@@ -106,7 +106,7 @@ pub enum RustradeError {
     /// [`SimRunner::with_feedback_limit`]: crate::execution::sim::SimRunner::with_feedback_limit
     #[error(
         "simulated feedback loop on {exchange} at {time}: {limit} account events were delivered \
-         with no source event or venue deadline in between. Usually the strategy is trading on its \
+         with no source event, venue feed event or venue deadline in between. Usually the strategy is trading on its \
          own fills faster than the source supplies events: stop generating orders from its own \
          account events (a venue latency of zero both ways is a zero round trip, which no limit \
          ends). \
@@ -147,6 +147,12 @@ pub enum RustradeError {
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
     #[error("simulation step: {0}")]
     SimStep(#[from] SimStepError),
+    /// A simulation could not use its venue feed — see [`VenueFeedError`].
+    ///
+    /// # Appended deliberately
+    /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
+    #[error("venue feed: {0}")]
+    VenueFeed(#[from] VenueFeedError),
 }
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 #[error("RxDropped")]

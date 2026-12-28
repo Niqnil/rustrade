@@ -158,15 +158,10 @@ async fn main() {
     // a single event is trivially sorted. `NoAuxEvents` (the default) would inject nothing.
     let aux_events = AuxEventsInMemory::new(Arc::new(vec![split]));
 
-    let args_constant = Arc::new(BacktestArgsConstant {
-        instruments,
-        venue_options: Default::default(),
-        executions,
-        market_data,
-        summary_interval: Daily,
-        engine_state,
-        aux_events,
-    });
+    let args_constant = Arc::new(
+        BacktestArgsConstant::new(instruments, executions, market_data, Daily, engine_state)
+            .with_aux_events(aux_events),
+    );
 
     let args_dynamic = BacktestArgsDynamic {
         id: "corporate-action-injection".into(),

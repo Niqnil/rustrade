@@ -53,6 +53,19 @@ impl<T> NoneOneOrMany<T> {
         }
     }
 
+    /// Append one item. Unlike [`Self::extend`] with one, it allocates only to hold a second item
+    /// or to grow.
+    pub fn push(self, item: T) -> Self {
+        match self {
+            Self::None => Self::One(item),
+            Self::One(first) => Self::Many(vec![first, item]),
+            Self::Many(mut items) => {
+                items.push(item);
+                Self::Many(items)
+            }
+        }
+    }
+
     pub fn contains(&self, item: &T) -> bool
     where
         T: PartialEq,
@@ -208,5 +221,20 @@ impl<'a, T> IntoIterator for &'a mut NoneOneOrMany<T> {
             NoneOneOrMany::One(item) => Either::Right(Either::Left(std::iter::once(item))),
             NoneOneOrMany::Many(items) => Either::Right(Either::Right(items.iter_mut())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_appends_in_order() {
+        let pushed = NoneOneOrMany::None.push(1);
+        assert_eq!(pushed, NoneOneOrMany::One(1));
+
+        let pushed = pushed.push(2);
+        assert_eq!(pushed, NoneOneOrMany::Many(vec![1, 2]));
+        assert_eq!(pushed.push(3), NoneOneOrMany::Many(vec![1, 2, 3]));
     }
 }

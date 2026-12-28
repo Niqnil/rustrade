@@ -164,6 +164,9 @@ pub struct MassiveQuote {
 /// `{"ev":"XAS","pair":"BTC-USD","o":1.0,"h":1.2,"l":0.9,"c":1.1,"v":10.5,"s":1759056000000,"e":1759056001000}`.
 ///
 /// Stocks and options spell the market `sym`, crypto and forex `pair`.
+///
+/// `#[non_exhaustive]`: get one by deserialising a message.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct MassiveAggregate {
     #[serde(rename = "ev")]

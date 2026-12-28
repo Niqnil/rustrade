@@ -83,6 +83,10 @@ pub trait VenueMarketUpdate: Sized {
     /// or has already seen must answer `None`: a candle closing after its own event's instant, or
     /// one sent a second time, is not a next bar.
     ///
+    /// Beside a [venue feed](super::SimRunner#a-venue-feed) it is also asked against a default
+    /// state, to read the bar's period and range. It must answer with the bar `event` carries
+    /// there too, or a bar with no period goes unreported.
+    ///
     /// # Default body
     ///
     /// `None`: a kind with no bars. A venue configured for `NextBar` then rejects every market
@@ -493,17 +497,12 @@ mod tests {
         spread: Option<Decimal>,
     ) -> DefaultInstrumentMarketData {
         DefaultInstrumentMarketData {
-            candle: Some(rustrade_data::subscription::candle::Candle {
-                close_time,
-                open: close,
-                high: close,
-                low: close,
-                close,
-                volume: None,
-                trade_count: None,
-                spread,
-                period: None,
-            }),
+            candle: Some(
+                rustrade_data::subscription::candle::Candle::new(
+                    close_time, close, close, close, close,
+                )
+                .with_spread(spread),
+            ),
             ..book(
                 Some(Level::new(dec!(99), dec!(4))),
                 Some(Level::new(dec!(101), dec!(7))),
@@ -616,17 +615,17 @@ mod tests {
     }
 
     fn candle(close_at: i64, volume: Option<Decimal>, trade_count: Option<u64>) -> DataKind {
-        DataKind::Candle(rustrade_data::subscription::candle::Candle {
-            close_time: instant(close_at),
-            open: dec!(100),
-            high: dec!(100),
-            low: dec!(100),
-            close: dec!(100),
-            volume,
-            trade_count,
-            spread: None,
-            period: None,
-        })
+        DataKind::Candle(
+            rustrade_data::subscription::candle::Candle::new(
+                instant(close_at),
+                dec!(100),
+                dec!(100),
+                dec!(100),
+                dec!(100),
+            )
+            .with_volume(volume)
+            .with_trade_count(trade_count),
+        )
     }
 
     /// Whether `event` is fresh to `state`, then `state` with it folded in.
@@ -915,10 +914,7 @@ mod tests {
         let DataKind::Candle(candle) = kind else {
             panic!("not a candle: {kind:?}");
         };
-        DataKind::Candle(rustrade_data::subscription::candle::Candle {
-            period: Some(std::time::Duration::from_secs(seconds)),
-            ..candle
-        })
+        DataKind::Candle(candle.with_period(Some(std::time::Duration::from_secs(seconds))))
     }
 
     #[test]

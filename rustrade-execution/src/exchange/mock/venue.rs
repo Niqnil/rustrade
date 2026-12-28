@@ -4000,6 +4000,7 @@ impl SimulatedVenue {
         // unknown length began and whether this one is the first of its session.
         let resting_bar =
             bar.map(|bar| self.resting_bar(instrument, bar, time_exchange, observed_at));
+        let takes_print = self.takes_print(&snapshot);
         let entry = self.market.entry(instrument.clone()).or_default();
         entry.observe_trading(&observation, time_exchange);
         // Before anything matches, so an observation that moves the band crosses against it.
@@ -4023,12 +4024,7 @@ impl SimulatedVenue {
                     bar: resting.bar,
                     observed_at,
                 }),
-                // A print beside a book is evidence only where the queue is modelled.
-                (None, Some(_))
-                    if !snapshot.has_book() || self.resting_queue == QueueModel::Displayed =>
-                {
-                    Some(MatchedSource::Print)
-                }
+                (None, Some(_)) if takes_print => Some(MatchedSource::Print),
                 (None, _) => None,
             };
             if let Some(source) = source {
@@ -4201,6 +4197,17 @@ impl SimulatedVenue {
                 .or_default()
                 .record(time_exchange, low, high, since),
         }
+    }
+
+    /// Whether this venue's queue model takes a trade print that leaves the market at `snapshot` as
+    /// evidence for resting orders: it does not where there is a book beside the print, unless the
+    /// queue is modelled ([`QueueModel::Displayed`]).
+    ///
+    /// A print it does not take reaches no order, and a bar over the same trading is still matched.
+    /// See `# A feed of more than one timeframe` on [`RestingFill`]. This says nothing of a halt or
+    /// a closed session, in which no print reaches an order either.
+    pub fn takes_print(&self, snapshot: &MarketSnapshot) -> bool {
+        !snapshot.has_book() || self.resting_queue == QueueModel::Displayed
     }
 
     /// Whether applying `observation` to `instrument` releases orders held for its bar,
