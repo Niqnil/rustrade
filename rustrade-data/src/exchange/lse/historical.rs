@@ -1107,6 +1107,29 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_row_is_a_candle_of_its_interval() {
+        let period_of = |interval, row: &CandleRow| {
+            CandleSeries::new("TEST", interval)
+                .accept(row, None)
+                .unwrap()
+                .period
+        };
+
+        assert_eq!(
+            period_of(CandleInterval::Min5, &bar(t("2026-11-20 15:00:00"), None)),
+            Some(std::time::Duration::from_secs(300))
+        );
+        // A day from its first trade, not from midnight.
+        assert_eq!(
+            period_of(
+                CandleInterval::Day1,
+                &bar(t("2026-11-17 22:04:00"), Some(d("2026-11-18")))
+            ),
+            Some(std::time::Duration::from_secs(86_400))
+        );
+    }
+
+    #[test]
     fn a_time_window_holds_its_start_and_refuses_its_end() {
         let window = LseWindow::Times {
             from: t("2026-11-20 15:00:00"),
