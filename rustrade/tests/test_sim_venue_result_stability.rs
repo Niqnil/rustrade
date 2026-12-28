@@ -49,9 +49,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
-        backtest,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest,
         market_data::{BacktestMarketData, MarketDataInMemory},
         summary::BacktestResult,
     },
@@ -337,15 +335,13 @@ async fn run() -> BacktestResult<Daily, ProbeState> {
     .build();
 
     backtest(
-        Arc::new(BacktestArgsConstant {
+        Arc::new(BacktestArgsConstant::new(
             instruments,
-            venue_options: Default::default(),
             executions,
             market_data,
-            summary_interval: Daily,
+            Daily,
             engine_state,
-            aux_events: NoAuxEvents,
-        }),
+        )),
         BacktestArgsDynamic {
             id: "stability".into(),
             risk_free_return,

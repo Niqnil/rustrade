@@ -26,9 +26,7 @@ use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
-        backtest,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest,
         market_data::{BacktestMarketData, MarketDataInMemory},
     },
     engine::{
@@ -99,15 +97,13 @@ async fn main() {
     .trading_state(TradingState::Enabled)
     .build();
 
-    let args_constant = Arc::new(BacktestArgsConstant {
+    let args_constant = Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    });
+    ));
 
     // DefaultStrategy/DefaultRiskManager are no-ops — this example demonstrates the
     // candle → MarketEvent → engine wiring and the custom state, not a strategy.
