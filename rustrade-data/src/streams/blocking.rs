@@ -26,9 +26,10 @@ pub const DEFAULT_BLOCKING_CHUNK_SIZE: usize = 1024;
 /// 1. **It stalls a runtime worker for the whole decode.** Nothing else scheduled on that worker —
 ///    the engine, another instrument's decode, a heartbeat — makes progress until the file ends.
 /// 2. **It never yields `Pending`, so nothing downstream can pace it.** A consumer that forwards
-///    into an unbounded channel (the engine feed is one) therefore takes the *entire* artifact into
-///    memory before processing the first event, which is the opposite of the streaming the caller
-///    asked for. Laziness alone does not bound memory; the producer has to be made to wait.
+///    into an unbounded channel (a live system's engine feed is one) therefore takes the *entire*
+///    artifact into memory before processing the first event, which is the opposite of the
+///    streaming the caller asked for. Laziness alone does not bound memory; the producer has to be
+///    made to wait.
 ///
 /// This helper fixes both. The decode runs in chunks of `chunk_size` items, each on a
 /// [`tokio::task::spawn_blocking`] task that decodes the chunk, returns it, and gives its thread
@@ -38,11 +39,12 @@ pub const DEFAULT_BLOCKING_CHUNK_SIZE: usize = 1024;
 /// polls this stream, whatever the dataset's size. `init` runs in the first chunk's task, so opening
 /// the source is off the runtime's workers too, as it usually needs to be.
 ///
-/// **That bound is local to this hand-off.** It constrains nothing further downstream: a caller that
-/// forwards this stream into another *unbounded* queue — a backtest engine feed is exactly that shape
-/// — reintroduces unbounded growth there whenever the far end is the slower side. What this helper
-/// guarantees is "the decoder will not get more than two chunks ahead of its own consumer", not an
-/// end-to-end memory bound for whatever pipeline it is embedded in.
+/// **That bound is local to this hand-off.** It constrains nothing further downstream: a caller
+/// that forwards this stream into another *unbounded* queue, as a live system's engine feed is,
+/// reintroduces unbounded growth there whenever the far end is the slower side. A backtest has no
+/// such queue: its engine is this stream's consumer. What this helper guarantees is "the decoder
+/// will not get more than two chunks ahead of its own consumer", not an end-to-end memory bound for
+/// whatever pipeline it is embedded in.
 ///
 /// The bound is also **per stream**. A [`merge_time_sorted`](super::merge::merge_time_sorted) of N
 /// of these polls every input until each has delivered a chunk, so it holds up to
