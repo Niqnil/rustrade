@@ -1279,7 +1279,8 @@ fn a_print_at_a_bars_opening_instant_is_in_that_bar() {
     assert_eq!(fills(&repeat), []);
 }
 
-/// Two bars of one timeframe cannot end together, so the second is the first delivered again.
+/// A bar delivered again is known by its instant as its caller gave it, whatever instant the
+/// venue has reached since.
 #[test]
 fn a_bar_delivered_twice_is_matched_once() {
     let mut venue = whole_volume_venue();
@@ -1289,6 +1290,34 @@ fn a_bar_delivered_twice_is_matched_once() {
     assert_eq!(fills(&first), [fill("buy", "3", "98")]);
     let again = observe(&mut venue, bar_of(1, "97", "3"), time(60));
     assert_eq!(fills(&again), []);
+}
+
+#[test]
+fn a_bar_delivered_again_after_the_venue_moved_on_is_matched_once() {
+    let mut venue = whole_volume_venue();
+    let first = observe(&mut venue, bar_of(60, "97", "3"), time(60));
+    assert_eq!(fills(&first), [fill("buy", "3", "98")]);
+    advance(&mut venue, time(61));
+    let again = observe(&mut venue, bar_of(60, "97", "3"), time(60));
+    assert_eq!(fills(&again), []);
+
+    // The next bar trades just the same, and is not the last one again.
+    let next = observe(&mut venue, bar_of(60, "97", "3"), time(120));
+    assert_eq!(fills(&next), [fill("buy", "3", "98")]);
+}
+
+/// Bars that arrive after the venue has moved past them are all taken at the instant it reached,
+/// which does not make the second a repeat of the first.
+#[test]
+fn late_bars_taken_at_one_instant_are_all_matched() {
+    // By their own instants, then by what they hold, as a stopped clock would stamp them.
+    for closes in [[60, 120], [120, 120]] {
+        let mut venue = whole_volume_venue();
+        advance(&mut venue, time(200));
+        let _ = observe(&mut venue, bar_of(60, "99", "1"), time(closes[0]));
+        let second = observe(&mut venue, bar_of(60, "97", "3"), time(closes[1]));
+        assert_eq!(fills(&second), [fill("buy", "3", "98")], "{closes:?}");
+    }
 }
 
 /// The close of a bar left out is still the last price traded, which an order at rest is judged

@@ -2910,6 +2910,11 @@ fn an_option_bar_touching_zero_releases_nothing_and_fills_nothing_ahead_of_it() 
         venue.account.orders().holds(&option_name()),
         "the bar touching zero released the order fills_ahead_of said it would not"
     );
+    // It was the first bar of its instant all the same, so another there is not a next bar.
+    let coarser = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
+    assert!(!venue.fills_ahead_of(&option_name(), &coarser, time(3)));
+    let _ = venue.apply_market(&option_name(), coarser, time(3));
+    assert!(venue.account.orders().holds(&option_name()));
 
     let priced = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
     assert!(venue.fills_ahead_of(&option_name(), &priced, time(4)));

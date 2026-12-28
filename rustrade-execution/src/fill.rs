@@ -296,9 +296,11 @@ pub enum MarketOrderTiming {
     /// release nothing, combine this with [`StaleMarketPolicy::Wait`].
     ///
     /// # Two bars at one instant
-    /// Where bars of two timeframes close together, only the first the venue is given is a next
-    /// bar. The other opened before an order sent on the first, so it releases nothing, and the
-    /// order waits for the bar after.
+    /// Only the first bar the venue is given at an instant is a next bar, as where bars of two
+    /// timeframes close together. The other opened before an order sent on the first, so it
+    /// releases nothing, and the order waits for the bar after. An instant is the `time_exchange`
+    /// a bar is observed at: two bars that closed together but are stamped apart are both next
+    /// bars.
     NextBar(NextBarPrice),
 }
 
@@ -822,8 +824,8 @@ pub enum PostOnlyCrossing {
 ///   the fill to a volume. The sides a bar's spread quotes are a book, as from any other bar.
 /// - **A bar covers its opening instant and not its closing one,** so a print stamped at its open is
 ///   one it repeats.
-/// - **Bars of one timeframe are never taken as repeats of one another,** but for one that ends at
-///   the instant the last one did, which is that bar delivered again. Their labels can overlap,
+/// - **Bars of one timeframe are never taken as repeats of one another,** but for the last
+///   one delivered again, with the same `time_exchange`. Their labels can overlap,
 ///   where a session cuts a bar short, or a daily bar is labelled from its first trade. A bar whose
 ///   label begins inside the bar before it is taken to begin where that one ended. Periods of 28
 ///   days or more that differ by up to three are one timeframe, since months vary in length.

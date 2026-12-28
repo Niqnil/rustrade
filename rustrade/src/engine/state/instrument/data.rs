@@ -674,8 +674,9 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                          at the same instant is already held, and this state holds one candle. A \
                          strategy that needs both must keep them in its own instrument state. A \
                          simulated venue keeps a state of this kind too, so it also logs this, \
-                         though its orders are matched against both. This warning is \
-                         rate-limited; `dropped` is the running total for the process"
+                         though the venue is still given both and leaves out what one repeats of \
+                         the other. This warning is rate-limited; `dropped` is the running total \
+                         for the process"
                     );
                 }
             }
