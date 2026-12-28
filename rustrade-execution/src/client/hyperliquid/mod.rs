@@ -1874,7 +1874,8 @@ mod tests {
         }
 
         /// One `orderStatus` answers a lookup, live, ended or unknown, without listing the open
-        /// orders, but for one `canceled` by cloid; a record that does not convert is an error, never `Unknown`.
+        /// orders, but for one `canceled` by cloid; a record that does not convert is an error,
+        /// never `Unknown`.
         #[tokio::test]
         async fn a_perp_order_status_is_one_order_status_request() {
             let answer = |status: &str| {

@@ -263,10 +263,8 @@ pub(super) async fn find_orders<'a>(
         .into_iter()
         .map(|(cid, record)| (cid, FoundOrder::Record(record)))
         .collect();
-    if doubtful.is_empty() {
-        return Ok(found);
-    }
 
+    // None when no order is doubtful, so nothing is listed.
     let dexes: BTreeSet<Option<&str>> = doubtful
         .iter()
         .map(|(_, record)| dex_of(&record.update.order.coin))
@@ -1108,9 +1106,9 @@ pub(super) mod tests {
         })
     }
 
-    /// A server whose order was amended: it answers the first `orderStatus` with the order replaced,
-    /// oid 42 on `coin`, as `canceled` with 0.006 of 0.01 filled, later ones with `then`, and
-    /// `frontendOpenOrders` with `listed`.
+    /// A server whose order was amended: it answers the first `orderStatus` with the order
+    /// replaced, oid 42 on `coin`, as `canceled` with 0.006 of 0.01 filled, later ones with `then`,
+    /// and `frontendOpenOrders` with `listed`.
     pub(in crate::client::hyperliquid) async fn amended_order_server(
         coin: &str,
         listed: serde_json::Value,
