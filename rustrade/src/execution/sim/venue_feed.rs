@@ -127,7 +127,8 @@ impl Timeframe {
 /// The strategy's bars on an instrument the feed has not yet covered.
 #[derive(Debug)]
 struct Uncovered {
-    /// The instant of the first, before which there is no order to match.
+    /// The instant of the first, which only an order seeded or sent before it could be matched
+    /// against.
     first: Timestamp,
     /// How many came after it.
     later: u64,
@@ -166,6 +167,9 @@ impl VenueFeedLog {
 
     /// Notes a step of a [`SimStepper`](super::SimStepper) to `time`: whether it is its `first`,
     /// whether it `shows` the strategy anything, and whether it is `fed` venue events.
+    ///
+    /// Counted for every instrument together, so one first fed a step after the others may go
+    /// unreported: a lookup per event would cost a stepper that has no feed.
     pub(super) fn step(&mut self, time: Timestamp, first: bool, shows: bool, fed: bool) {
         if self.supplied {
             return;
@@ -181,7 +185,7 @@ impl VenueFeedLog {
                 );
             }
         } else if shows && !first {
-            // No order comes before the first.
+            // Only an order seeded, or settled before it, could be matched against the first.
             self.unfed_steps += 1;
         }
     }
@@ -707,7 +711,7 @@ mod tests {
     }
 
     /// Orders were matched against the strategy's bars until the feed began. The first bar is not
-    /// counted: no order comes before it.
+    /// counted: only an order seeded or sent before it could be matched against it.
     #[test]
     fn a_feed_that_begins_after_the_strategy_s_bars_is_reported_once() {
         let minute = Duration::from_secs(60);
