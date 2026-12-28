@@ -204,8 +204,8 @@ where
     /// - **`OrderSnapshot`** (via `Account` arm): replays the event directly on the replica
     ///   state. This is correct because the replica can independently compute the same state
     ///   transition as the live engine (order state machine is deterministic given the event).
-    ///   Deferred fill replay (`update_from_order_snapshot`) also runs here, keeping the
-    ///   replica's `pending_fills` in sync without needing the live engine's outputs.
+    ///   Deferred fill replay also runs here, as it does for an account snapshot and a cancel
+    ///   answer, with the one input from `outputs` that `Trade` takes (below).
     ///
     /// - **`Trade`** (via `Account` arm): replayed like `OrderSnapshot`, with one input taken
     ///   from `outputs`: the fills the live engine cut as reduce-only, which its
@@ -222,16 +222,15 @@ where
     /// - **`CorporateAction`**: a *hybrid*. `Position::apply_split` is deterministic, so the
     ///   adjustment (quantity / basis / unrealised PnL) is **event-replayed** for every position
     ///   from the payload — after re-running the same guards (unknown instrument / idempotency /
-    ///   non-`Spot` /
-    ///   unsupported-kind, plus the ambiguous-target and pre-validation guards inside the shared
-    ///   prepare pass, all of which skip without mutating). The Floor-to-zero **close** is
-    ///   **output-mirrored** (like `ContractExpiry`): the live handler stamps the closing
-    ///   `PositionExit.time_exit` with `self.time()`, which is wall-clock-derived on
-    ///   `HistoricalClock` and therefore cannot be reproduced from the payload, so the replica
-    ///   removes the slot and folds the *live* `PositionExit` into the tear sheet. Parity (incl.
-    ///   tear sheets) is asserted by the replica-parity integration test, which guards against the
-    ///   live handler and this arm drifting apart. The rescale of every tracked order is
-    ///   event-replayed too, from the same prepare pass.
+    ///   non-`Spot` / unsupported-kind, plus the ambiguous-target and pre-validation guards inside
+    ///   the shared prepare pass, all of which skip without mutating). The Floor-to-zero **close**
+    ///   is **output-mirrored** (like `ContractExpiry`): the live handler stamps the closing
+    ///   `PositionExit.time_exit` with the engine clock's time, which the replica, having no clock,
+    ///   cannot reproduce from the payload, so the replica removes the slot and folds the *live*
+    ///   `PositionExit` into the tear sheet. Parity (incl. tear sheets) is asserted by the
+    ///   replica-parity integration test, which guards against the live handler and this arm
+    ///   drifting apart. The rescale of every tracked order is event-replayed too, from the same
+    ///   prepare pass.
     ///
     /// Adding a new event type: choose event replay (deterministic transition) or output
     /// mirroring (conditional/non-deterministic) based on whether the replica can reproduce
@@ -274,12 +273,14 @@ where
                 // as: the replica records no request in flight, so it cannot find either itself
                 // (see `replay_account`).
                 AccountStreamEvent::Item(event) => {
-                    let reduce_only_fills: Vec<(TradeId, ReduceOnly)> = outputs
+                    let reduce_only_fills: Vec<(InstrumentIndex, TradeId, ReduceOnly)> = outputs
                         .iter()
                         .filter_map(|output| match output {
-                            EngineOutput::ReduceOnlyCapped(capped) => {
-                                Some((capped.trade_id.clone(), capped.reduce_only))
-                            }
+                            EngineOutput::ReduceOnlyCapped(capped) => Some((
+                                capped.instrument,
+                                capped.trade_id.clone(),
+                                capped.reduce_only,
+                            )),
                             _ => None,
                         })
                         .collect();
@@ -387,8 +388,8 @@ where
                 //    to reproduce the quantity / basis / unrealised-PnL adjustment exactly.
                 //  - the Floor-to-zero close is OUTPUT-MIRRORED (like the `ContractExpiry` arm),
                 //    because the live handler stamps the closing `PositionExit.time_exit` with
-                //    `self.time()`, which is wall-clock-derived on `HistoricalClock` and cannot be
-                //    reproduced from the payload. Folding the *live* exit keeps tear-sheet parity
+                //    the engine clock's time, which the replica, having no clock, cannot reproduce
+                //    from the payload. Folding the *live* exit keeps tear-sheet parity
                 //    exact. Keep this branch structurally symmetric with the live handler — the
                 //    replica-parity test fails if they drift. Warnings are intentionally omitted
                 //    (the live engine already logged them for this event).

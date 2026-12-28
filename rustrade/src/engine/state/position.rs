@@ -389,6 +389,17 @@ impl<AssetKey, InstrumentKey> PositionManager<AssetKey, InstrumentKey> {
         self.time_history_start
     }
 
+    /// The size of the position at `position_id`, signed: positive for a long, negative for a
+    /// short, zero when none is open.
+    pub(crate) fn quantity_signed(&self, position_id: &PositionId) -> Decimal {
+        self.positions
+            .get(position_id)
+            .map_or(Decimal::ZERO, |position| match position.side {
+                Side::Buy => position.quantity_abs,
+                Side::Sell => -position.quantity_abs,
+            })
+    }
+
     /// Move [`Self::time_history_start`] to `time` when that is later.
     pub(crate) fn record_position_end(&mut self, time: Timestamp) {
         self.time_history_start = Some(self.time_history_start.map_or(time, |t| t.max(time)));

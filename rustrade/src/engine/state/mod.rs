@@ -482,7 +482,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
     /// Updates the internal state from an `AccountEvent`.
     ///
-    /// Returns what the event did: to positions, the
+    /// Returns what the event did: to positions, each fill booked, the
     /// [`PositionExited`](position::PositionExited) its fills closed and each reduce-only fill cut
     /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade));
     /// how a fee in a third asset was valued (below); what its order report did to its order; and,
@@ -562,16 +562,19 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     /// of its state does, taking the fills `reduce_only_fills` names as sent as each says.
     ///
     /// A replica records no requests in flight, so it cannot tell a reduce-only order's fill from
-    /// another. Pass the [`ReduceOnlyCapped::trade_id`](instrument::ReduceOnlyCapped::trade_id)
-    /// and [`ReduceOnlyCapped::reduce_only`](instrument::ReduceOnlyCapped::reduce_only) of every
+    /// another. Pass the
+    /// [`ReduceOnlyCapped::instrument`](instrument::ReduceOnlyCapped::instrument),
+    /// [`ReduceOnlyCapped::trade_id`](instrument::ReduceOnlyCapped::trade_id) and
+    /// [`ReduceOnlyCapped::reduce_only`](instrument::ReduceOnlyCapped::reduce_only) of every
     /// [`EngineOutput::ReduceOnlyCapped`](crate::engine::EngineOutput::ReduceOnlyCapped) the
-    /// `Engine` emitted for this event, and the replica cuts and counts those fills as the
-    /// `Engine` did.
+    /// `Engine` emitted for this event, and the replica cuts and counts those fills as the `Engine`
+    /// did. The instrument is needed because a venue may number its trades per instrument, and one
+    /// account snapshot can book fills on several.
     /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) does so.
     pub fn replay_account(
         &mut self,
         event: &AccountEvent,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentIndex, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetIndex>
     where
         GlobalData: for<'a> Processor<&'a AccountEvent>,
@@ -602,9 +605,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         .instruments
                         .instrument_index_mut(&instrument.instrument);
 
-                    applied
-                        .orders
-                        .extend(instrument_state.update_from_account_snapshot(instrument));
+                    applied.extend(
+                        instrument_state.replay_account_snapshot(instrument, reduce_only_fills),
+                    );
                     instrument_state.data.process(event);
                 }
                 applied
