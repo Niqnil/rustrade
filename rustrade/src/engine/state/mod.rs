@@ -1128,7 +1128,8 @@ mod tests {
 
     /// The answer to a cancel or an amend on the account stream reaches the order's instrument, and
     /// what the fills it replays did comes back: here, the position closed by a fill parked before
-    /// anything named its venue order id. A replica told the engine cut the fill cuts it too.
+    /// anything named its venue order id. A copy of the state, told that the engine cut the fill,
+    /// cuts it too.
     #[test]
     fn a_cancel_or_amend_answer_returns_what_the_fills_it_replays_did() {
         use crate::engine::state::{
@@ -1258,7 +1259,7 @@ mod tests {
             tracked.order.state = closing;
             let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell, Decimal::TWO));
             assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
-            let mut replica = state.clone();
+            let mut copy = state.clone();
             let event = AccountEvent::new(ExchangeIndex::new(0), answer);
 
             let applied = state.update_from_account(&event);
@@ -1280,7 +1281,7 @@ mod tests {
             );
             assert!(instrument.pending_fills.is_empty(), "{event:?}");
 
-            let applied = replica.replay_account(
+            let applied = copy.replay_account(
                 &event,
                 &[(
                     InstrumentIndex::new(0),
