@@ -3439,7 +3439,7 @@ fn hold_market_sale(venue: &mut SimulatedVenue, quantity: &str) {
 }
 
 /// A bar that opens and closes at `price`.
-fn bar_at(price: &str) -> MarketObservation {
+pub(super) fn bar_at(price: &str) -> MarketObservation {
     let bar = MarketBar::new(d(price), d(price), d(price), d(price));
     MarketObservation::new(traded(price)).with_bar(Some(bar))
 }
