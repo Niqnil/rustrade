@@ -32,7 +32,7 @@ use crate::{
     error::DataError,
     event::{MarketEvent, MarketIter},
     exchange::ExchangeSub,
-    subscription::candle::{Candle, CandleInterval, close_time_from_open},
+    subscription::candle::{Candle, CandleInterval, candle_period, close_time_from_open},
 };
 use jiff::Timestamp;
 use rust_decimal::Decimal;
@@ -135,6 +135,7 @@ impl BinanceKlineData {
                     volume: Some(self.volume),
                     trade_count: Some(self.trade_count),
                     spread: None,
+                    period: candle_period(self.open_time, close_time),
                 },
             })]),
             None => MarketIter(vec![Err(DataError::Socket(format!(
@@ -404,6 +405,7 @@ mod tests {
         // (1638747719999ms, the `period-end − 1ms` convention).
         let expected = Timestamp::from_millisecond(1638747720000).unwrap();
         assert_eq!(event.kind.close_time, expected);
+        assert_eq!(event.kind.period, Some(std::time::Duration::from_secs(60)));
         assert_eq!(event.time_exchange, expected);
         assert_eq!(event.kind.trade_count, Some(100));
     }
@@ -434,6 +436,7 @@ mod tests {
         // NOT the wire `T` (1607443079999ms).
         let expected = Timestamp::from_millisecond(1607443080000).unwrap();
         assert_eq!(event.kind.close_time, expected);
+        assert_eq!(event.kind.period, Some(std::time::Duration::from_secs(60)));
         assert_eq!(event.time_exchange, expected);
         assert_eq!(event.kind.open, dec!(18787.00));
         assert_eq!(event.kind.high, dec!(18810.00));
