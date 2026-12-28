@@ -544,14 +544,15 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   cannot tell what it repeats, and could fill an order from a price that traded before it
 ///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
 /// - **The session is the source's.** An event before the session start is left out, and none is
-///   drawn after the source's last event, so adding a feed moves neither end of the run. - **A feed
-///   of quotes alone is not trading.** A venue then matches an order against the quotes and also
-///   against the source's bars.
+///   drawn after the source's last event, so adding a feed moves neither end of the run.
+/// - **A feed of quotes alone is not trading.** A venue then matches an order against the quotes
+///   and also against the source's bars.
 /// - **Trades alone do not release a market order held for a next bar** (see
 ///   [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar)): it
 ///   waits for a bar of either feed. The first bar at an instant releases it, which is the venue
-///   feed's where it has one. - The `Engine` marks positions from the source alone, and a fill
-///   between two source events at the fill's price.
+///   feed's where it has one.
+/// - **The `Engine` marks positions from the source alone,** and a fill between two source events
+///   at the fill's price.
 /// - A corporate action in the source acts on the venues before a feed event at its instant. Give a
 ///   feed whose prices are adjusted, or not, as the source's are.
 ///
@@ -893,10 +894,7 @@ where
                 // this runner accepted is always answered.
                 if !*this.drain_signalled {
                     if let Some(error) = core.venue_feed.unused() {
-                        *this.error = Some(error.into());
-                        core.abandon();
-                        *this.terminated = true;
-                        return Poll::Ready(None);
+                        return abandon_run(core, this.error, this.terminated, error.into());
                     }
                     *this.drain_signalled = true;
                     // The drain is a fresh stretch with no source events left to reset the budget,
@@ -933,10 +931,7 @@ where
                                 .filter(|feed_ordering| *feed_ordering < ordering);
                         }
                         Poll::Ready(Err(error)) => {
-                            *this.error = Some(error);
-                            core.abandon();
-                            *this.terminated = true;
-                            return Poll::Ready(None);
+                            return abandon_run(core, this.error, this.terminated, error);
                         }
                     }
                 }
@@ -948,10 +943,7 @@ where
                 // Checked before popping, so the diagnostic can name the event that would have been
                 // emitted rather than one already gone.
                 if let Some(error) = core.check_feedback() {
-                    *this.error = Some(error);
-                    core.abandon();
-                    *this.terminated = true;
-                    return Poll::Ready(None);
+                    return abandon_run(core, this.error, this.terminated, error);
                 }
 
                 match core.pop().unwrap_or_else(panic_on_fault) {
@@ -981,10 +973,7 @@ where
                     Pin::new(feed).poll_next(cx)
                 {
                     if let Err(error) = core.venue_feed.advance(event.time_exchange) {
-                        *this.error = Some(error.into());
-                        core.abandon();
-                        *this.terminated = true;
-                        return Poll::Ready(None);
+                        return abandon_run(core, this.error, this.terminated, error.into());
                     }
                     core.route_venue_event(&event)
                         .unwrap_or_else(panic_on_fault);
@@ -996,10 +985,7 @@ where
             return match this.source.as_mut().poll_next(cx) {
                 Poll::Ready(Some(timed)) => {
                     if let Err(error) = core.judge_against_venue_feed(&timed.value) {
-                        *this.error = Some(error.into());
-                        core.abandon();
-                        *this.terminated = true;
-                        return Poll::Ready(None);
+                        return abandon_run(core, this.error, this.terminated, error.into());
                     }
 
                     // Routed BEFORE the event is returned, which is the whole ordering rule: an
@@ -1025,6 +1011,22 @@ where
             };
         }
     }
+}
+
+/// Ends a run that cannot go on: records why, for [`SimRunner::error`], and ends the stream.
+fn abandon_run<MarketKind>(
+    core: &mut SimCore<MarketKind>,
+    reason: &mut Option<RustradeError>,
+    terminated: &mut bool,
+    error: RustradeError,
+) -> Poll<Option<EngineEvent<MarketKind>>>
+where
+    MarketKind: VenueMarketUpdate,
+{
+    *reason = Some(error);
+    core.abandon();
+    *terminated = true;
+    Poll::Ready(None)
 }
 
 /// The instant of `feed`'s next event to give the venues, or `None` once it has ended, dropping
