@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     an arm for `VenueFeed`.
   - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
     trade print as evidence for resting orders.
+- **The engine reports each fill as it booked it** (`rustrade`, #1389). The new
+  `EngineOutput::FillBooked` carries the trade its position took and the position's size before and
+  after. The trade a venue reports can differ from it: the engine may add its own fee, value a fee
+  in a third asset, net a base-asset fee from the quantity, or cut a reduce-only fill. It is emitted
+  for the event that booked the fill, a contract expiry the engine settles included.
+  `AccountEventApplied::fills` holds the same.
 
 ### Changed
 
@@ -46,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `with_venue_options`, `with_aux_events` and `with_venue_feed`, in place of a struct literal.
   `backtest` and `run_backtests` have one more type parameter, which matters only to a call that
   names them.
+- **Breaking: an account event that books a fill always says so** (`rustrade`, #1389). A fill that
+  closed no position used to give `UpdateFromAccountOutput::None` and an audit with no output. It
+  now gives `Applied` and an `EngineOutput::FillBooked`, so code that takes an output as a sign of
+  something unusual, or expects a `PositionExit` first, must look for the variant it wants.
+  `UpdateFromAccountOutput::AccountSnapshot` holds `applied` in place of `orders`
+  (`applied.orders`), and `InstrumentState::update_from_account_snapshot` returns an
+  `AccountEventApplied`.
 - **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
   changes the results of some candle backtests:
   - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
@@ -75,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell. One written by an earlier release does not: it still loads, and is refused only if it
   holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
   restored as a cross margin account.
+
+- **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
+  `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
+  names the order. When an account snapshot was that report, the position the fill closed and its
+  reduce-only cut were applied but reported nowhere, and a `StateReplicaManager` did not make the
+  cut. When one snapshot closes several positions, only the last `PositionExit` is emitted, with a
+  warning.
 
 ## [0.26.0] - 2026-12-26
 

@@ -602,9 +602,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         .instruments
                         .instrument_index_mut(&instrument.instrument);
 
-                    applied
-                        .orders
-                        .extend(instrument_state.update_from_account_snapshot(instrument));
+                    applied.extend(
+                        instrument_state.replay_account_snapshot(instrument, reduce_only_fills),
+                    );
                     instrument_state.data.process(event);
                 }
                 applied

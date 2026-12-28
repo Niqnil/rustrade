@@ -765,6 +765,55 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
     pub trades_free_base: bool,
 }
 
+/// A fill as the engine booked it: the trade its position took, and that position's size before and
+/// after it.
+///
+/// The trade a venue reports ([`AccountEventKind::Trade`]) and the one booked can differ, and
+/// PnL follows the one booked. [`Self::trade`] is the reported fill, changed as follows, where each
+/// applies:
+/// - the instrument's own [`FeeModelConfig`] fee, if it has one, is added to the venue's;
+/// - a fee in a third asset has its quote equivalent, if the engine could value it (see
+///   [`FeeConversion`]);
+/// - the quantity of a spot fill charged in the base asset is net of that fee, and rounded to the
+///   instrument's quantity step;
+/// - a reduce-only fill is cut so it neither grows nor flips the position, and keeps the cut's
+///   share of the fees. The rest of them is on [`ReduceOnlyCapped::fees_unattributed`];
+/// - a venue settlement larger than the position it reduces is cut to that position, its fees in
+///   proportion.
+///
+/// See [`InstrumentState::update_from_trade`] for each. The IDs, the times and the price are the
+/// venue's.
+///
+/// One per fill booked, on the event that booked it, which is not always the event that reported
+/// it: in [`OmsMode::Hedging`] a fill that arrives before its order is acknowledged waits for the
+/// report that names the order. [`Trade::time_exchange`] is when it happened. An expiry the engine
+/// settles itself books a fill of its own making for each position
+/// ([`TradeOrigin::Expiry`]).
+///
+/// Not every change of a position is a fill: a split changes its size and entry price and books
+/// none. A fill applied to no position, as a settlement that fits none, is not booked, and is
+/// counted on
+/// [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
+///
+/// Carried by [`EngineOutput::FillBooked`](crate::engine::EngineOutput::FillBooked).
+///
+/// [`AccountEventKind::Trade`]: rustrade_execution::AccountEventKind::Trade
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+pub struct FillBooked<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
+    /// The fill as booked. Its quantity is zero when nothing was left to move a position, by a
+    /// reduce-only cut or a base-asset fee as large as the fill.
+    pub trade: Trade<AssetKey, InstrumentKey>,
+    /// The position the fill was booked to.
+    pub position_id: PositionId,
+    /// The position before the fill, signed: positive for a long, negative for a short, zero for
+    /// none.
+    pub quantity_before: Decimal,
+    /// The position after the fill, signed as [`Self::quantity_before`] is. Of the opposite sign
+    /// when the fill flipped the position: it closed the old one and opened a new one.
+    pub quantity_after: Decimal,
+}
+
 /// [`ReduceOnly::Position`], for a [`ReduceOnlyCapped`] serialised before it named what its order
 /// was sent as.
 fn reduce_only_position() -> ReduceOnly {
@@ -800,6 +849,12 @@ pub struct AccountEventApplied<
     /// The position a fill closed, if any. Of fills replayed together, only the last one's: see
     /// [`InstrumentState::update_from_order_snapshot`].
     pub exited: Option<PositionExited<AssetKey, InstrumentKey>>,
+    /// Each fill the engine booked, in the order booked: see [`FillBooked`].
+    ///
+    /// `#[serde(default)]` so outputs serialised before this field existed still load. Named
+    /// `Vec::new`, as `orders` names its default, so serde adds no `Default` bound.
+    #[serde(default = "Vec::new")]
+    pub fills: Vec<FillBooked<AssetKey, InstrumentKey>>,
     /// Each reduce-only fill the engine cut or applied none of, in the order applied.
     pub capped: Vec<ReduceOnlyCapped<InstrumentKey>>,
     /// How the engine valued the fee of a fill charged in a third asset, when the event was such a
@@ -866,6 +921,7 @@ impl<AssetKey, InstrumentKey, ExchangeKey> Default
     fn default() -> Self {
         Self {
             exited: None,
+            fills: Vec::new(),
             capped: Vec::new(),
             fee_conversion: None,
             orders: OrderReportsApplied::default(),
@@ -877,11 +933,12 @@ impl<AssetKey, InstrumentKey, ExchangeKey> Default
 impl<AssetKey, InstrumentKey, ExchangeKey>
     AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
 {
-    /// `true` if no fill closed a position, none was capped, no third-asset fee was valued, no
-    /// order's terms were changed or left diverged, no untracked order was adopted or refused, and
-    /// the event was not a cash flow.
+    /// `true` if no fill was booked, closed a position or was capped, no third-asset fee was
+    /// valued, no order's terms were changed or left diverged, no untracked order was adopted or
+    /// refused, and the event was not a cash flow.
     pub fn is_empty(&self) -> bool {
         self.exited.is_none()
+            && self.fills.is_empty()
             && self.capped.is_empty()
             && self.fee_conversion.is_none()
             && self.orders.is_empty()
@@ -896,29 +953,37 @@ impl<AssetKey, InstrumentKey, ExchangeKey>
         }
     }
 
-    /// Add what one more fill of a batch applied together did, the fill of `order_id`: the
-    /// position it closed and the reduce-only fills it capped.
+    /// Append what `other` applied, after what this holds: one more fill of a batch applied
+    /// together, or one more instrument of an account snapshot.
     ///
-    /// Known limitation: only the last [`PositionExited`] of a batch is kept. When several fills
-    /// each close a position, the earlier exits are applied to the tear sheet but not returned,
-    /// and a warning says so.
-    fn add_fill(
-        &mut self,
-        exited: Option<PositionExited<AssetKey, InstrumentKey>>,
-        capped: impl IntoIterator<Item = ReduceOnlyCapped<InstrumentKey>>,
-        order_id: &OrderId,
-    ) {
-        self.capped.extend(capped);
-        if let Some(exited) = exited {
-            if self.exited.is_some() {
-                warn!(
-                    %order_id,
-                    "fills applied together: dropping an earlier PositionExited — only the final \
-                     exit event will be returned to the caller"
-                );
-            }
-            self.exited = Some(exited);
+    /// Known limitation: only the last [`PositionExited`] is kept. When several fills each close a
+    /// position, the earlier exits are applied to the tear sheet but not returned, and a warning
+    /// says so. Every fill is in [`Self::fills`].
+    pub(crate) fn extend(&mut self, other: Self) {
+        let Self {
+            exited,
+            fills,
+            capped,
+            fee_conversion,
+            orders,
+            cash_flow,
+        } = other;
+
+        if let Some(exited) = exited
+            && let Some(dropped) = self.exited.replace(exited)
+        {
+            warn!(
+                position_id = %dropped.position_id,
+                time_exit = %dropped.time_exit,
+                "fills applied together: dropping an earlier PositionExited — only the final \
+                 exit event will be returned to the caller"
+            );
         }
+        self.fills.extend(fills);
+        self.capped.extend(capped);
+        self.orders.extend(orders);
+        self.fee_conversion = fee_conversion.or(self.fee_conversion.take());
+        self.cash_flow = cash_flow.or(self.cash_flow.take());
     }
 }
 
@@ -1320,7 +1385,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// Each order the snapshot lists is applied as an order snapshot, using timestamps where
     /// relevant so the most recent order state wins. Returns what those reports did to the
     /// orders (the terms changed or left diverged, the untracked orders adopted or refused), and
-    /// nothing else: a position a replayed fill closed is not returned.
+    /// what the fills they replayed did, as [`Self::update_from_order_snapshot`] does for one
+    /// report. When replayed fills close more than one position, only the last exit is returned.
     ///
     /// # Orders the snapshot leaves out
     ///
@@ -1346,18 +1412,30 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub fn update_from_account_snapshot(
         &mut self,
         snapshot: &InstrumentAccountSnapshot<ExchangeKey, AssetKey, InstrumentKey>,
-    ) -> OrderReportsApplied<ExchangeKey, InstrumentKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
         InstrumentKey: Debug + Clone + PartialEq,
         AssetKey: Debug + Clone + SameAsset,
     {
-        let mut orders = OrderReportsApplied::default();
+        self.replay_account_snapshot(snapshot, &[])
+    }
+
+    /// [`Self::update_from_account_snapshot`], with the fills in `reduce_only_fills` taken as sent
+    /// as each says when it replays them. See [`Self::replay_trade`].
+    pub(crate) fn replay_account_snapshot(
+        &mut self,
+        snapshot: &InstrumentAccountSnapshot<ExchangeKey, AssetKey, InstrumentKey>,
+        reduce_only_fills: &[(TradeId, ReduceOnly)],
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
+    where
+        ExchangeKey: Debug + Clone,
+        InstrumentKey: Debug + Clone + PartialEq,
+        AssetKey: Debug + Clone + SameAsset,
+    {
+        let mut applied = AccountEventApplied::default();
         for report in &snapshot.orders {
-            // Only what each report did to its order is returned. PositionExited
-            // from deferred fill replay is not: snapshot reconciliation at startup does not emit
-            // PositionExit output events, a known limitation.
-            orders.extend(self.update_from_order_snapshot(Snapshot(report)).orders);
+            applied.extend(self.replay_order_snapshot(Snapshot(report), reduce_only_fills));
         }
 
         let open_at_resync = std::mem::take(&mut self.orders_open_at_resync);
@@ -1404,7 +1482,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         }
 
         self.cleanup_routing_tables();
-        orders
+        applied
     }
 
     /// Records the orders that are `Open` as the account stream begins to resynchronise, making
@@ -1881,8 +1959,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                 order_id = %fill.order_id,
                 "Replaying deferred fill after order ack"
             );
-            let replayed = self.replay_trade(&fill, reduce_only_fills);
-            applied.add_fill(replayed.exited, replayed.capped, &fill.order_id);
+            applied.extend(self.replay_trade(&fill, reduce_only_fills));
         }
 
         // BUG-3 fix: after deferred replay the order may have been fully consumed (removed from
@@ -2362,13 +2439,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         AssetKey: Clone + SameAsset,
         InstrumentKey: Clone + Debug,
     {
-        let held = self
-            .position
-            .positions
-            .get(position_id)
-            .map_or(Decimal::ZERO, |position| {
-                signed(position.side, position.quantity_abs)
-            });
+        let held = self.position.quantity_signed(position_id);
         let moved = trade.holding_move(&self.instrument, held, reduce_only)?;
 
         let mut netted = effective.clone();
@@ -3062,22 +3133,20 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // contract_size is the multiplier for derivatives (options, futures, perpetuals).
         // For spot instruments this is 1. Used for both fee computation and PnL calculation.
         let contract_size = self.instrument.kind.contract_size();
+        let quantity_before = self.position.quantity_signed(&position_id);
 
         let computed_fee = self.engine_fee(trade, contract_size);
 
-        let augmented;
-        let effective_trade = if computed_fee.is_zero() {
-            trade
-        } else {
+        let augmented = (!computed_fee.is_zero()).then(|| {
             let mut with_fee = trade.clone();
             with_fee.fees.fees += computed_fee;
             // computed_fee is in quote terms, so it adds to the quote equivalent PnL charges even
             // when the venue's own fee has none (a fee in a third asset, or one the indexer zeroed).
             with_fee.fees.fees_quote =
                 Some(trade.fees.fees_quote.unwrap_or(Decimal::ZERO) + computed_fee);
-            augmented = with_fee;
-            &augmented
-        };
+            with_fee
+        });
+        let effective_trade = augmented.as_ref().unwrap_or(trade);
 
         // Step 2b: Net a fee paid in the base asset from a spot fill's quantity, so the position
         // is what the account holds. Not for a capped settlement fill, which already closes the
@@ -3105,7 +3174,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             Some((netted, capped)) => (Some(netted), capped),
             None => (None, None),
         };
-        let effective_trade = netted.as_ref().unwrap_or(effective_trade);
+        // The fill as booked. Owned, for the `FillBooked` returned: the venue's own is copied only
+        // when nothing above changed it.
+        let booked = netted.or(augmented).unwrap_or_else(|| trade.clone());
 
         // Step 3: Update the position.
         //
@@ -3118,12 +3189,13 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         //
         // A reduce-only fill cut to nothing touches no position: its fees are already charged to
         // the tear sheet.
-        let applies_nothing = capped.is_some() && effective_trade.quantity.is_zero();
+        let applies_nothing = capped.is_some() && booked.quantity.is_zero();
         let exited = if applies_nothing {
             None
         } else {
-            self.apply_to_position(effective_trade, &position_id, contract_size)
+            self.apply_to_position(&booked, &position_id, contract_size)
         };
+        let quantity_after = self.position.quantity_signed(&position_id);
 
         // Step 4: Cleanup — remove CID→PositionId entries for the closed position,
         // but only for CIDs no longer tracked in orders.0.
@@ -3163,7 +3235,17 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
         }
 
-        replayed.add_fill(exited, capped, &trade.order_id);
+        replayed.extend(AccountEventApplied {
+            exited,
+            fills: vec![FillBooked {
+                trade: booked,
+                position_id,
+                quantity_before,
+                quantity_after,
+            }],
+            capped: Vec::from_iter(capped),
+            ..AccountEventApplied::default()
+        });
         replayed
     }
 
@@ -3522,14 +3604,6 @@ impl std::fmt::Display for SettlementFillUnplaced {
                 write!(f, "{open} open positions on the side it reduces")
             }
         }
-    }
-}
-
-/// `quantity` with the sign of `side`: positive for a buy, or for a long position.
-fn signed(side: Side, quantity: Decimal) -> Decimal {
-    match side {
-        Side::Buy => quantity,
-        Side::Sell => -quantity,
     }
 }
 
@@ -5047,11 +5121,9 @@ mod tests {
             let mut state = hedged_positions(longs, &[("short", dec!(3))]);
             let before = state.position.positions.clone();
 
-            let exited = state
-                .update_from_trade(&liquidation(Side::Sell, dec!(1)))
-                .exited;
+            let applied = state.update_from_trade(&liquidation(Side::Sell, dec!(1)));
 
-            assert!(exited.is_none());
+            assert!(applied.is_empty(), "applied to no position, so not booked");
             assert_eq!(state.position.positions, before, "{} longs", longs.len());
             assert_eq!(state.tear_sheet.fills_forced, 1);
             assert_eq!(state.tear_sheet.fills_unallocated, 1);
@@ -5122,11 +5194,20 @@ mod tests {
         forced.fees.fees = dec!(10);
         forced.fees.fees_quote = Some(dec!(10));
 
-        let exited = state.update_from_trade(&forced).exited;
+        let applied = state.update_from_trade(&forced);
 
-        let Some(exited) = exited else {
+        let Some(exited) = applied.exited else {
             panic!("the long is closed");
         };
+        let [booked] = applied.fills.as_slice() else {
+            panic!("one fill booked, got {:?}", applied.fills);
+        };
+        assert_eq!(booked.trade.quantity, dec!(2), "cut to the long");
+        assert_eq!(booked.trade.fees.fees_quote, Some(dec!(4)));
+        assert_eq!(
+            (booked.quantity_before, booked.quantity_after),
+            (dec!(2), dec!(0))
+        );
         assert_eq!(exited.position_id, PositionId::new("long"));
         assert_eq!(exited.quantity_abs_max, dec!(2));
         assert_eq!(exited.fees_exit.fees, dec!(4), "two fifths of the fees");
@@ -7923,11 +8004,14 @@ mod tests {
         let mut state = stepped_state();
         let base = state.instrument.underlying.base;
 
-        let _ = state.update_from_trade(&fill_charging(Side::Buy, dec!(1), base, dec!(0.001)));
+        let applied =
+            state.update_from_trade(&fill_charging(Side::Buy, dec!(1), base, dec!(0.001)));
 
         let position = netting_position(&state).unwrap();
         assert_eq!(position.side, Side::Buy);
         assert_eq!(position.quantity_abs, dec!(0.99));
+        assert_eq!(applied.fills[0].trade.quantity, dec!(0.99));
+        assert_eq!(applied.fills[0].quantity_after, dec!(0.99));
         assert_eq!(position.price_entry_average, dec!(100));
         assert_eq!(position.fees_enter.fees, dec!(0.001));
         assert_eq!(position.fees_enter.fees_quote, Some(dec!(0.1)));
@@ -8271,6 +8355,91 @@ mod tests {
         assert_eq!(loaded, AccountEventApplied::default());
     }
 
+    /// The sizes a booked fill moved its position between are signed, through opening, growing,
+    /// flipping and closing it, on either side.
+    #[test]
+    fn a_booked_fill_says_what_it_moved_the_position_from_and_to() {
+        for (open, close, sign) in [
+            (Side::Buy, Side::Sell, Decimal::ONE),
+            (Side::Sell, Side::Buy, -Decimal::ONE),
+        ] {
+            let mut state = instrument_state(OmsMode::Netting);
+            for (side, quantity, before, after, closes) in [
+                (open, dec!(2), dec!(0), dec!(2), false),
+                (open, dec!(1), dec!(2), dec!(3), false),
+                (close, dec!(5), dec!(3), dec!(-2), true),
+                (open, dec!(2), dec!(-2), dec!(0), true),
+            ] {
+                let reported = fill(OrderId::new("order"), side, quantity);
+
+                let applied = state.update_from_trade(&reported);
+
+                assert_eq!(applied.exited.is_some(), closes, "{side} {quantity}");
+                assert_eq!(
+                    applied.fills,
+                    [FillBooked {
+                        trade: reported,
+                        position_id: PositionId::NETTING,
+                        quantity_before: before * sign,
+                        quantity_after: after * sign,
+                    }]
+                );
+            }
+        }
+    }
+
+    /// Booked fills survive serde, and load as none from output serialised before they existed.
+    #[test]
+    fn booked_fills_round_trip_and_load_as_none_when_serialised_before_they_existed() {
+        let mut state = instrument_state(OmsMode::Netting);
+        let applied: AccountEventApplied<AssetIndex> =
+            state.update_from_trade(&fill(OrderId::new("open"), Side::Buy, dec!(1)));
+        assert!(!applied.is_empty());
+
+        let mut json = serde_json::to_value(&applied).unwrap();
+        let loaded: AccountEventApplied<AssetIndex> = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(loaded, applied);
+
+        json.as_object_mut().unwrap().remove("fills").unwrap();
+        let loaded: AccountEventApplied<AssetIndex> = serde_json::from_value(json).unwrap();
+        assert!(loaded.is_empty());
+    }
+
+    /// Applying several things together keeps every fill, cut and order report in order, the last
+    /// exit, and whichever fee conversion and cash flow there was.
+    #[test]
+    fn what_was_applied_together_is_kept_in_order_with_the_last_exit() {
+        let closed = |id: &str| {
+            let mut state = instrument_state(OmsMode::Netting);
+            let _ = state.update_from_trade(&fill(OrderId::new("open"), Side::Buy, dec!(1)));
+            state.update_from_trade(&fill(OrderId::new(id), Side::Sell, dec!(1)))
+        };
+        let mut applied: AccountEventApplied<AssetIndex> = AccountEventApplied {
+            cash_flow: Some(CashFlowRouted::Account),
+            ..AccountEventApplied::default()
+        };
+
+        applied.extend(closed("first"));
+        let mut second = closed("second");
+        if let Some(exited) = &mut second.exited {
+            exited.position_id = PositionId::new("second");
+        }
+        applied.extend(second);
+        applied.extend(AccountEventApplied::default());
+
+        let orders: Vec<_> = applied
+            .fills
+            .iter()
+            .map(|fill| fill.trade.order_id.0.as_str())
+            .collect();
+        assert_eq!(orders, ["first", "second"]);
+        assert_eq!(
+            applied.exited.map(|exited| exited.position_id),
+            Some(PositionId::new("second"))
+        );
+        assert_eq!(applied.cash_flow, Some(CashFlowRouted::Account));
+    }
+
     /// A cut serialised before it said what its order was sent as loads as `Position`, the only
     /// reduce-only value there was, and as trading no free base.
     #[test]
@@ -8327,6 +8496,15 @@ mod tests {
         let exited = applied.exited.expect("the short closes");
         assert!(netting_position(&state).is_none());
         let kept = dec!(1) * dec!(10) / dec!(10.49);
+        let [booked] = applied.fills.as_slice() else {
+            panic!("one fill booked, got {:?}", applied.fills);
+        };
+        assert_eq!(booked.trade.quantity, dec!(10));
+        assert_eq!(booked.trade.fees.fees_quote, Some(kept));
+        assert_eq!(
+            (booked.quantity_before, booked.quantity_after),
+            (dec!(-10), dec!(0))
+        );
         assert_eq!(exited.fees_exit.fees_quote, Some(kept));
         assert_eq!(
             applied.capped,
@@ -8381,6 +8559,19 @@ mod tests {
             ));
 
             assert!(applied.exited.is_none(), "held {held}");
+            let [booked] = applied.fills.as_slice() else {
+                panic!("held {held}: one fill booked, got {:?}", applied.fills);
+            };
+            assert_eq!(
+                (
+                    booked.trade.quantity,
+                    booked.trade.fees.fees_quote,
+                    booked.quantity_before,
+                    booked.quantity_after
+                ),
+                (dec!(0), Some(dec!(0)), held, held),
+                "held {held}"
+            );
             let [capped] = applied.capped.as_slice() else {
                 panic!("held {held}: one cut, got {:?}", applied.capped);
             };
@@ -8399,8 +8590,7 @@ mod tests {
         }
     }
 
-    /// A reduce-only fill the position takes whole is applied as any other fill, and reported as
-    /// nothing.
+    /// A reduce-only fill the position takes whole is booked as any other fill, and reports no cut.
     #[test]
     fn a_reduce_only_fill_the_position_takes_is_applied_whole() {
         let mut state = instrument_state(OmsMode::Netting);
@@ -8413,9 +8603,21 @@ mod tests {
             ReduceOnly::Position,
         );
 
-        let applied = state.update_from_trade(&fill(exchange_id, Side::Buy, dec!(1)));
+        let reported = fill(exchange_id, Side::Buy, dec!(1));
+        let applied = state.update_from_trade(&reported);
 
-        assert!(applied.is_empty());
+        assert_eq!(
+            applied,
+            AccountEventApplied {
+                fills: vec![FillBooked {
+                    trade: reported,
+                    position_id: PositionId::NETTING,
+                    quantity_before: dec!(-2),
+                    quantity_after: dec!(-1),
+                }],
+                ..AccountEventApplied::default()
+            }
+        );
         let position = netting_position(&state).unwrap();
         assert_eq!(
             (position.side, position.quantity_abs),

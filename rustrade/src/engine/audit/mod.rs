@@ -1,13 +1,17 @@
 use crate::{
     engine::{
         Engine, EngineOutput, UpdateFromAccountOutput, UpdateFromMarketOutput,
-        audit::context::EngineContext, clock::EngineClock, error::UnrecoverableEngineError,
-        state::order::applied::OrderReportsApplied,
+        audit::context::EngineContext,
+        clock::EngineClock,
+        error::UnrecoverableEngineError,
+        state::{instrument::AccountEventApplied, order::applied::OrderReportsApplied},
     },
     strategy::{on_disconnect::OnDisconnectStrategy, on_trading_disabled::OnTradingDisabled},
 };
 use derive_more::Constructor;
-use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
+use rustrade_instrument::{
+    asset::AssetIndex, exchange::ExchangeIndex, instrument::InstrumentIndex,
+};
 use rustrade_integration::{FeedEnded, Terminal, collection::none_one_or_many::NoneOneOrMany};
 use serde::{Deserialize, Serialize};
 
@@ -253,27 +257,14 @@ impl<Event, OnTradingDisabled, OnDisconnect>
             UpdateFromAccountOutput::OnDisconnect(disconnect) => {
                 Self::with_output(event, EngineOutput::AccountDisconnect(disconnect))
             }
-            UpdateFromAccountOutput::Applied(applied) => order_outputs(applied.orders)
-                .chain(applied.cash_flow.map(EngineOutput::CashFlowRouted))
-                .chain(applied.fee_conversion.map(EngineOutput::FeeConversion))
-                .chain(
-                    applied
-                        .capped
-                        .into_iter()
-                        .map(EngineOutput::ReduceOnlyCapped),
-                )
-                .chain(
-                    applied
-                        .exited
-                        .map(|exit| EngineOutput::PositionExit(Box::new(exit))),
-                )
+            UpdateFromAccountOutput::Applied(applied) => applied_outputs(applied)
                 .fold(Self::with_event(event), |audit, output| {
                     audit.add_output(output)
                 }),
             UpdateFromAccountOutput::UntrackedExchange(untracked) => {
                 Self::with_output(event, EngineOutput::UntrackedExchange(untracked))
             }
-            UpdateFromAccountOutput::AccountSnapshot { drift, orders } => order_outputs(orders)
+            UpdateFromAccountOutput::AccountSnapshot { drift, applied } => applied_outputs(applied)
                 .chain(drift.into_iter().map(EngineOutput::PositionDrift))
                 .fold(Self::with_event(event), |audit, output| {
                     audit.add_output(output)
@@ -346,6 +337,30 @@ impl<Event, Output> ProcessAudit<Event, Output> {
         self.shutdown = true;
         self
     }
+}
+
+/// The outputs for `applied`, in the order [`UpdateFromAccountOutput::Applied`] documents.
+fn applied_outputs<OnTradingDisabled, OnDisconnect>(
+    applied: AccountEventApplied<AssetIndex>,
+) -> impl Iterator<Item = EngineOutput<OnTradingDisabled, OnDisconnect>> {
+    let AccountEventApplied {
+        exited,
+        fills,
+        capped,
+        fee_conversion,
+        orders,
+        cash_flow,
+    } = applied;
+    order_outputs(orders)
+        .chain(cash_flow.map(EngineOutput::CashFlowRouted))
+        .chain(fee_conversion.map(EngineOutput::FeeConversion))
+        .chain(capped.into_iter().map(EngineOutput::ReduceOnlyCapped))
+        .chain(
+            fills
+                .into_iter()
+                .map(|fill| EngineOutput::FillBooked(Box::new(fill))),
+        )
+        .chain(exited.map(|exit| EngineOutput::PositionExit(Box::new(exit))))
 }
 
 /// The outputs for `orders`: an [`EngineOutput::OrderReplaced`] per replace followed, an
