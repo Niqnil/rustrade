@@ -111,6 +111,7 @@ fn candle_at(close_time: Timestamp, close: Decimal) -> ScriptItem {
             volume: Some(dec!(1)),
             trade_count: Some(1),
             spread: None,
+            period: None,
         }),
     }))
 }

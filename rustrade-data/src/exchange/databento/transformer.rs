@@ -17,7 +17,7 @@ use super::error::DatabentoErrorKind;
 use crate::books::Level;
 use crate::error::DataError;
 use crate::subscription::book::OrderBookL1;
-use crate::subscription::candle::{Candle, CandleInterval, close_time_from_open};
+use crate::subscription::candle::{Candle, CandleInterval, candle_period, close_time_from_open};
 use crate::subscription::{quote::Quote, trade::PublicTrade};
 use databento::dbn::{Mbp1Msg, OhlcvMsg, Schema, TradeMsg};
 use jiff::Timestamp;
@@ -261,6 +261,7 @@ pub fn dbn_ohlcv_to_candle(
             // than fabricate a zero indistinguishable from a real zero-trade bar.
             trade_count: None,
             spread: None,
+            period: candle_period(open_time, close_time),
         },
     ))
 }
@@ -509,6 +510,7 @@ mod tests {
         assert_eq!(candle.volume, Some(dec!(1234)));
         // OhlcvMsg carries no trade-count: reported as `None` (unknown), not `0`.
         assert_eq!(candle.trade_count, None);
+        assert_eq!(candle.period, Some(std::time::Duration::from_secs(60)));
     }
 
     #[test]

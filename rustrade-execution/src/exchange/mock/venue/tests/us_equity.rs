@@ -437,13 +437,13 @@ fn a_market_order_held_for_a_bar_is_checked_again_at_the_bar_s_price() {
     let qqq_at = |price: &str| MarketObservation::new(book(price, price)).with_bar(Some(qqq_bar));
     let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
     fills(&mut venue, qqq_name(), Side::Buy, "100");
-    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
+    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(3));
     assert_eq!(balance(&venue, qqq()).total, d("100"));
     // Sold short at an equity of 3,000, and released at one of 1,990.
-    quote_at(&mut venue, qqq_name(), "30", "30", 2);
+    quote_at(&mut venue, qqq_name(), "30", "30", 3);
     fills(&mut venue, spy_name(), Side::Sell, "1");
-    quote_at(&mut venue, qqq_name(), "19.9", "19.9", 2);
-    assert!(unaffordable(&bar(&mut venue, "100", "100", 3)));
+    quote_at(&mut venue, qqq_name(), "19.9", "19.9", 3);
+    assert!(unaffordable(&bar(&mut venue, "100", "100", 4)));
 }
 
 #[test]

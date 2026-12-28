@@ -69,7 +69,7 @@ use crate::exchange::http::{
     HttpClientSource, MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str,
 };
 use crate::subscription::candle::{
-    Candle, CandleInterval, close_time_from_open, open_time_from_close,
+    Candle, CandleInterval, candle_period, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
@@ -722,6 +722,7 @@ impl BinanceKlineRow {
             volume: Some(self.volume),
             trade_count: Some(self.trade_count),
             spread: None,
+            period: candle_period(open_time, close_time),
         })
     }
 }
@@ -1197,6 +1198,7 @@ mod tests {
 
         assert_eq!(candles.len(), 1);
         assert_eq!(candles[0].close_time, ms(BASE_MS + 2 * MIN_MS));
+        assert_eq!(candles[0].period, Some(std::time::Duration::from_secs(60)));
         server.join().expect("mock server panicked");
     }
 

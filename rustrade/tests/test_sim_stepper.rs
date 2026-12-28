@@ -164,6 +164,7 @@ fn bar_from(instrument: usize, secs: i64, open: Decimal, close: Decimal) -> Engi
             volume: Some(dec!(10)),
             trade_count: Some(5),
             spread: None,
+            period: None,
         }),
     }))
 }
