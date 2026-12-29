@@ -1,0 +1,933 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics acceptable
+
+//! What a run records: each instrument's PnL at every instant, open positions included, the totals
+//! and drawdowns made from it, and the fills, closes, cash flows and balances beside it.
+//!
+//! The figures of [`one_round_trip`] are worked out by hand. Elsewhere a recording is checked
+//! against what the run reports by another route: the tear sheet, the unrecorded run, and the same
+//! data stepped rather than streamed.
+
+use futures::{FutureExt, stream};
+use jiff::{SignedDuration, Timestamp};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use rustrade::{
+    EngineEvent, SplitRoundingPolicy, Timed,
+    backtest::{
+        BacktestArgsConstant, BacktestArgsDynamic, backtest, market_data::MarketDataInMemory,
+        run_backtests, summary::BacktestResult,
+    },
+    engine::{
+        Engine, Processor,
+        clock::HistoricalClock,
+        execution_tx::MultiExchangeTxMap,
+        in_flight::InFlightDeadlines,
+        run::async_run,
+        state::{
+            EngineState,
+            builder::EngineStateBuilder,
+            global::DefaultGlobalData,
+            instrument::{
+                CashFlowRouted, data::DefaultInstrumentMarketData, filter::InstrumentFilter,
+            },
+            position::PositionSeed,
+            trading::TradingState,
+        },
+    },
+    execution::{
+        AccountStreamEvent,
+        sim::{SimEngine, SimExecutionBuild, SimExecutionBuilder, SimRunner, SimStepper},
+    },
+    recording::{
+        PnlRange, PositionSample, RECORDING_FORMAT, Recorder, Recording, RecordingEngine,
+        RecordingOptions,
+    },
+    risk::DefaultRiskManager,
+    statistic::time::Daily,
+    strategy::{
+        algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        on_trading_disabled::OnTradingDisabled,
+    },
+    system::config::ExecutionConfig,
+};
+use rustrade_data::{
+    event::{DataKind, MarketEvent},
+    streams::consumer::MarketStreamEvent,
+    subscription::candle::Candle,
+};
+use rustrade_execution::{
+    AccountEvent, AccountEventKind, AccountSnapshot,
+    balance::{AssetBalance, Balance},
+    cash_flow::{CashFlow, CashFlowKind},
+    client::mock::{MockExecutionConfig, VenueLatency},
+    fee::{FeeModelConfig, PercentageFeeModel},
+    order::{
+        OrderKey, OrderKind, TimeInForce,
+        id::{ClientOrderId, StrategyId},
+        request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
+    },
+};
+use rustrade_instrument::{
+    Side,
+    asset::{AssetIndex, name::AssetNameExchange},
+    corporate_action::{CorporateActionKind, SplitRatio},
+    exchange::{ExchangeId, ExchangeIndex},
+    index::IndexedInstruments,
+    instrument::{
+        InstrumentIndex,
+        kind::{
+            InstrumentKind,
+            cfd::CfdContract,
+            option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+        },
+    },
+    test_utils::instrument,
+};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
+/// Instruments are indexed by name: btc, eth, spx500 (a CFD of 10 a contract) and zcall (a call on
+/// btc struck at 90).
+const BTC: usize = 0;
+const ETH: usize = 1;
+const SPX: usize = 2;
+const CALL: usize = 3;
+/// When the call expires.
+const EXPIRY: i64 = 5;
+
+type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
+type TestEngine =
+    SimEngine<DefaultGlobalData, DefaultInstrumentMarketData, Plan, DefaultRiskManager<State>>;
+
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap()
+}
+
+fn instruments() -> IndexedInstruments {
+    let mut spx = instrument(EXCHANGE, "spx500", "usdt");
+    spx.kind = InstrumentKind::Cfd(CfdContract {
+        contract_size: dec!(10),
+        settlement_asset: spx.underlying.quote.clone(),
+    });
+    let mut call = instrument(EXCHANGE, "btc", "usdt");
+    (call.name_internal, call.name_exchange) = ("zcall".into(), "zcall".into());
+    call.kind = InstrumentKind::Option(OptionContract {
+        contract_size: dec!(1),
+        settlement_asset: call.underlying.quote.clone(),
+        kind: OptionKind::Call,
+        exercise: OptionExercise::European,
+        settlement: OptionSettlement::default(),
+        expiry: at(EXPIRY),
+        strike: dec!(90),
+    });
+    IndexedInstruments::new([
+        instrument(EXCHANGE, "btc", "usdt"),
+        instrument(EXCHANGE, "eth", "usdt"),
+        spx,
+        call,
+    ])
+}
+
+fn usdt() -> AssetIndex {
+    instruments().instruments()[BTC].value.underlying.quote
+}
+
+/// Opens with 100,000 usdt, and charges 0.1% of each fill.
+fn config(latency_ms: u64) -> MockExecutionConfig {
+    let balance = AssetBalance {
+        asset: AssetNameExchange::new("usdt"),
+        balance: Balance::new(dec!(100_000), dec!(100_000)),
+        time_exchange: at(0),
+    };
+    MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
+            exchange: EXCHANGE,
+            balances: vec![balance],
+            instruments: vec![],
+        },
+        VenueLatency::round_trip(Duration::from_millis(latency_ms)),
+    )
+    .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
+        0.001
+    ))))
+}
+
+/// One market order, sent on seeing the instrument's bar that closes at `secs`.
+#[derive(Debug, Clone, Copy)]
+struct Planned {
+    secs: i64,
+    instrument: usize,
+    side: Side,
+    quantity: Decimal,
+}
+
+/// Sends each planned order once.
+#[derive(Debug, Default)]
+struct Plan {
+    orders: Vec<Planned>,
+    sent: Mutex<HashSet<usize>>,
+}
+
+impl Plan {
+    fn new(orders: &[(i64, usize, Side, Decimal)]) -> Self {
+        let orders = orders
+            .iter()
+            .map(|&(secs, instrument, side, quantity)| Planned {
+                secs,
+                instrument,
+                side,
+                quantity,
+            })
+            .collect();
+        Self {
+            orders,
+            sent: Mutex::default(),
+        }
+    }
+}
+
+impl AlgoStrategy for Plan {
+    type State = State;
+
+    fn generate_algo_orders(
+        &self,
+        state: &Self::State,
+    ) -> (
+        impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
+        impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
+    ) {
+        let mut sent = self.sent.lock().unwrap();
+        let mut opens = Vec::new();
+        for (index, order) in self.orders.iter().enumerate() {
+            let key = InstrumentIndex::new(order.instrument);
+            let candle = state.instruments.instrument_index(&key).data.candle;
+            let seen = candle.is_some_and(|candle| candle.close_time == at(order.secs));
+            if !seen || !sent.insert(index) {
+                continue;
+            }
+            opens.push(OrderRequestOpen {
+                key: OrderKey {
+                    exchange: ExchangeIndex::new(0),
+                    instrument: key,
+                    strategy: StrategyId::new("plan"),
+                    cid: ClientOrderId::new(format!("order-{index}")),
+                },
+                state: RequestOpen::new(
+                    order.side,
+                    None,
+                    order.quantity,
+                    OrderKind::Market,
+                    TimeInForce::ImmediateOrCancel,
+                ),
+            });
+        }
+        (std::iter::empty(), opens)
+    }
+}
+
+impl ClosePositionsStrategy for Plan {
+    type State = State;
+
+    fn close_positions_requests<'a>(
+        &'a self,
+        _: &'a Self::State,
+        _: &'a InstrumentFilter,
+    ) -> (
+        impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>> + 'a,
+        impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>> + 'a,
+    )
+    where
+        ExchangeIndex: 'a,
+        AssetIndex: 'a,
+        InstrumentIndex: 'a,
+    {
+        (std::iter::empty(), std::iter::empty())
+    }
+}
+
+impl CashFlowAttributionStrategy for Plan {
+    type State = State;
+
+    fn attribute_cash_flow(
+        &mut self,
+        _: &Self::State,
+        _: ExchangeIndex,
+        _: &CashFlow<AssetIndex, InstrumentIndex>,
+    ) -> Option<InstrumentIndex> {
+        None
+    }
+}
+
+impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
+    for Plan
+{
+    type OnDisconnect = ();
+
+    fn on_disconnect(_: &mut TestEngine, _: ExchangeId) -> Self::OnDisconnect {}
+}
+
+impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
+    for Plan
+{
+    type OnTradingDisabled = ();
+
+    fn on_trading_disabled(_: &mut TestEngine) -> Self::OnTradingDisabled {}
+}
+
+/// A one-second bar of `instrument` closing at `secs`, all of it at `price`.
+fn market(
+    (secs, instrument, price): (i64, usize, Decimal),
+) -> MarketStreamEvent<InstrumentIndex, DataKind> {
+    MarketStreamEvent::Item(MarketEvent {
+        time_exchange: at(secs),
+        time_received: at(secs),
+        exchange: EXCHANGE,
+        instrument: InstrumentIndex::new(instrument),
+        kind: DataKind::Candle(
+            Candle::new(at(secs), price, price, price, price).with_volume(Some(dec!(1000))),
+        ),
+    })
+}
+
+type Bars = Vec<(i64, usize, Decimal)>;
+type Orders = Vec<(i64, usize, Side, Decimal)>;
+
+fn state(seeds: Vec<PositionSeed>) -> State {
+    EngineStateBuilder::new(&instruments(), DefaultGlobalData, |_| {
+        DefaultInstrumentMarketData::default()
+    })
+    .time_engine_start(at(0))
+    .trading_state(TradingState::Enabled)
+    .positions(seeds)
+    .build()
+}
+
+/// An engine and its venue, both starting at `secs`.
+fn venue(
+    secs: i64,
+    latency_ms: u64,
+    orders: &Orders,
+    seeds: Vec<PositionSeed>,
+) -> (
+    TestEngine,
+    HistoricalClock,
+    rustrade_integration::collection::FnvIndexMap<
+        ExchangeIndex,
+        rustrade::execution::sim::SimVenue,
+    >,
+) {
+    let SimExecutionBuild {
+        execution_tx_map,
+        venues,
+    } = SimExecutionBuilder::new(&instruments())
+        .add_venue(config(latency_ms))
+        .unwrap()
+        .build();
+    let clock = HistoricalClock::new(at(secs));
+    let engine = Engine::new(
+        clock.clone(),
+        state(seeds),
+        execution_tx_map,
+        InFlightDeadlines::default(),
+        Plan::new(orders),
+        DefaultRiskManager::default(),
+    );
+    (engine, clock, venues)
+}
+
+type Result = BacktestResult<Daily, State>;
+
+fn run(
+    latency_ms: u64,
+    bars: &Bars,
+    orders: &Orders,
+    recording: Option<RecordingOptions>,
+) -> Result {
+    let events = bars.iter().copied().map(market).collect::<Vec<_>>();
+    let mut args = BacktestArgsConstant::new(
+        instruments(),
+        vec![ExecutionConfig::Mock(config(latency_ms))],
+        MarketDataInMemory::new(Arc::new(events)),
+        Daily,
+        state(vec![]),
+    );
+    if let Some(options) = recording {
+        args = args.with_recording(options);
+    }
+    backtest(Arc::new(args), dynamic(orders))
+        .now_or_never()
+        .expect("data in memory is always ready")
+        .unwrap()
+}
+
+fn dynamic(orders: &Orders) -> BacktestArgsDynamic<Plan, DefaultRiskManager<State>> {
+    BacktestArgsDynamic {
+        id: "recorded".into(),
+        risk_free_return: Decimal::ZERO,
+        strategy: Plan::new(orders),
+        risk: DefaultRiskManager::default(),
+    }
+}
+
+fn record(latency_ms: u64, bars: &Bars, orders: &Orders, options: RecordingOptions) -> Recording {
+    let result = run(latency_ms, bars, orders, Some(options));
+    result.summary.recording.expect("a recording was asked for")
+}
+
+/// Two btc bought at 100 and sold at 105, by way of 110 and 90. The fees are 0.2 and 0.21.
+fn one_round_trip() -> (Bars, Orders) {
+    let bars = vec![
+        (1, BTC, dec!(100)),
+        (2, BTC, dec!(110)),
+        (3, BTC, dec!(90)),
+        (4, BTC, dec!(105)),
+    ];
+    let orders = vec![(1, BTC, Side::Buy, dec!(2)), (4, BTC, Side::Sell, dec!(2))];
+    (bars, orders)
+}
+
+/// Long, short and partly closed positions on three instruments, some bars at one instant.
+fn several_instruments() -> (Bars, Orders) {
+    let bars = vec![
+        (1, BTC, dec!(100)),
+        (1, SPX, dec!(50)),
+        (2, ETH, dec!(20)),
+        (2, SPX, dec!(48)),
+        (3, BTC, dec!(97)),
+        (3, ETH, dec!(23)),
+        (4, SPX, dec!(53)),
+        (6, BTC, dec!(104)),
+        (6, ETH, dec!(19)),
+        (6, SPX, dec!(47)),
+    ];
+    let orders = vec![
+        (1, BTC, Side::Buy, dec!(3)),
+        (1, SPX, Side::Sell, dec!(2)),
+        (2, ETH, Side::Buy, dec!(5)),
+        (3, BTC, Side::Sell, dec!(1)),
+        (4, SPX, Side::Buy, dec!(2)),
+        (6, ETH, Side::Sell, dec!(5)),
+        (6, BTC, Side::Sell, dec!(2)),
+    ];
+    (bars, orders)
+}
+
+/// `(close, high, low, drawdown, peak)`.
+fn figures(net: PnlRange) -> [Decimal; 5] {
+    [net.close, net.high, net.low, net.drawdown, net.peak]
+}
+
+fn of(recording: &Recording, instrument: usize) -> Vec<PositionSample> {
+    let key = InstrumentIndex::new(instrument);
+    let samples = recording.positions.iter();
+    samples
+        .filter(|sample| sample.instrument == key)
+        .copied()
+        .collect()
+}
+
+#[test]
+fn a_position_is_valued_at_every_instant_until_it_closes() {
+    let (bars, orders) = one_round_trip();
+    let recording = record(0, &bars, &orders, RecordingOptions::default());
+
+    let samples = of(&recording, BTC);
+    let parts = samples
+        .iter()
+        .map(|s| {
+            (
+                s.time,
+                s.quantity,
+                s.realised,
+                s.unrealised.unwrap(),
+                s.carry,
+            )
+        })
+        .collect::<Vec<_>>();
+    let none = Decimal::ZERO;
+    assert_eq!(
+        parts,
+        [
+            (at(1), dec!(2), dec!(-0.2), none, none),
+            (at(2), dec!(2), dec!(-0.2), dec!(20), none),
+            (at(3), dec!(2), dec!(-0.2), dec!(-20), none),
+            (at(4), none, dec!(9.59), none, none),
+        ]
+    );
+    let expected = [
+        // The first fee is already a fall from where the run began.
+        [dec!(-0.2), dec!(-0.2), dec!(-0.2), dec!(0.2), dec!(0)],
+        [dec!(19.8), dec!(19.8), dec!(19.8), dec!(0), dec!(19.8)],
+        [dec!(-20.2), dec!(-20.2), dec!(-20.2), dec!(40), dec!(19.8)],
+        [dec!(9.59), dec!(9.59), dec!(9.59), dec!(10.21), dec!(19.8)],
+    ];
+    assert_eq!(
+        samples.iter().map(|s| figures(s.net)).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        recording
+            .pnl
+            .iter()
+            .map(|s| figures(s.net))
+            .collect::<Vec<_>>(),
+        expected,
+        "the only instrument is the whole total"
+    );
+    assert!(
+        recording
+            .pnl
+            .iter()
+            .all(|s| s.asset == usdt() && !s.unvalued)
+    );
+
+    assert_eq!((recording.time_start, recording.time_end), (at(1), at(4)));
+    assert_eq!(recording.format, RECORDING_FORMAT);
+    let fills = recording.fills.iter();
+    assert_eq!(
+        fills
+            .map(|fill| (fill.trade.time_exchange, fill.quantity_after))
+            .collect::<Vec<_>>(),
+        [(at(1), dec!(2)), (at(4), none)]
+    );
+    assert_eq!(recording.exits.len(), 1);
+    assert_eq!(recording.exits[0].pnl_realised, dec!(9.59));
+
+    let cash = recording.balances.iter().filter(|s| s.asset == usdt());
+    assert_eq!(
+        cash.map(|s| (s.time, s.balance.total)).collect::<Vec<_>>(),
+        [(at(1), dec!(99_799.8)), (at(4), dec!(100_009.59))],
+        "one balance an instant, however many events stated it"
+    );
+}
+
+/// The recorder's interval ends with a bar's close, as the bar's own period does, and keeps the
+/// range of every instant in it.
+#[test]
+fn an_interval_keeps_the_range_of_every_instant_in_it() {
+    let (bars, orders) = one_round_trip();
+    let options = RecordingOptions::default().with_interval(Duration::from_secs(2));
+    let thinned = record(0, &bars, &orders, options);
+
+    let expected = [
+        (
+            at(2),
+            [dec!(19.8), dec!(19.8), dec!(-0.2), dec!(0.2), dec!(0)],
+        ),
+        (
+            at(4),
+            [dec!(9.59), dec!(9.59), dec!(-20.2), dec!(40), dec!(19.8)],
+        ),
+    ];
+    let positions = of(&thinned, BTC);
+    assert_eq!(
+        positions
+            .iter()
+            .map(|s| (s.time, figures(s.net)))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        thinned
+            .pnl
+            .iter()
+            .map(|s| (s.time, figures(s.net)))
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    let whole = record(0, &bars, &orders, RecordingOptions::default());
+    assert_eq!(thinned.fills, whole.fills, "only the samples are thinned");
+    assert_eq!(thinned.max_drawdown(usdt()), whole.max_drawdown(usdt()));
+
+    let zero = RecordingOptions::default().with_interval(Duration::ZERO);
+    assert_eq!(record(0, &bars, &orders, zero), whole);
+}
+
+#[test]
+fn a_drawdown_is_a_fraction_of_the_capital_and_pnl_it_fell_from() {
+    let (bars, orders) = one_round_trip();
+    let recording = record(0, &bars, &orders, RecordingOptions::default());
+    assert_eq!(recording.capital(usdt()), Some(dec!(100_000)));
+    let worst = recording.max_drawdown(usdt()).unwrap();
+    assert_eq!(worst.amount, dec!(40));
+    assert_eq!(worst.fraction, Some(dec!(40) / dec!(100_019.8)));
+
+    let btc = instruments().instruments()[BTC].value.underlying.base;
+    assert_eq!(recording.capital(btc), None);
+    assert_eq!(
+        recording.max_drawdown(btc),
+        None,
+        "nothing is quoted in btc"
+    );
+
+    // Given, the capital stands in for the balance, and the last given stands.
+    let options = RecordingOptions::default()
+        .with_capital(usdt(), dec!(1))
+        .with_capital(usdt(), dec!(80.2));
+    let given = record(0, &bars, &orders, options);
+    assert_eq!(given.capital(usdt()), Some(dec!(80.2)));
+    assert_eq!(
+        given.max_drawdown(usdt()).unwrap().fraction,
+        Some(dec!(0.4))
+    );
+
+    let nothing = RecordingOptions::default().with_capital(usdt(), dec!(-30));
+    let nothing = record(0, &bars, &orders, nothing);
+    let worst = nothing.max_drawdown(usdt()).unwrap();
+    assert_eq!((worst.amount, worst.fraction), (dec!(40), None));
+}
+
+/// The opening balance is the capital only when it is all the account had.
+#[test]
+fn the_opening_balance_is_no_capital_beside_other_holdings_or_debt() {
+    let (bars, orders) = one_round_trip();
+    let recording = record(0, &bars, &orders, RecordingOptions::default());
+    let btc = instruments().instruments()[BTC].value.underlying.base;
+    let of_btc = |balance| {
+        let mut sample = recording.opening_balances[0];
+        (sample.asset, sample.balance) = (btc, balance);
+        sample
+    };
+
+    let mut beside_nothing = recording.clone();
+    let empty = Balance::new(dec!(0), dec!(0));
+    beside_nothing.opening_balances.push(of_btc(empty));
+    assert_eq!(beside_nothing.capital(usdt()), Some(dec!(100_000)));
+
+    let mut beside_btc = recording.clone();
+    let held = Balance::new(dec!(1), dec!(1));
+    beside_btc.opening_balances.push(of_btc(held));
+    assert_eq!(beside_btc.capital(usdt()), None);
+
+    let mut beside_a_loan = recording.clone();
+    let borrowed = Balance::new_margin(dec!(0), dec!(0), dec!(1), dec!(0));
+    beside_a_loan.opening_balances.push(of_btc(borrowed));
+    assert_eq!(beside_a_loan.capital(usdt()), None);
+
+    let mut owing = recording.clone();
+    owing.opening_balances[0].balance = Balance::new_margin(dec!(100), dec!(100), dec!(0), dec!(1));
+    assert_eq!(owing.capital(usdt()), None);
+
+    let mut holding = recording;
+    holding.opened_with_positions = true;
+    assert_eq!(holding.capital(usdt()), None);
+}
+
+/// The engine's own tear sheets are the check on the PnL: once every position is closed, the two
+/// are the same money.
+#[test]
+fn a_flat_runs_last_pnl_is_its_summarys() {
+    let (bars, orders) = several_instruments();
+    for latency_ms in [0, 400] {
+        let result = run(
+            latency_ms,
+            &bars,
+            &orders,
+            Some(RecordingOptions::default()),
+        );
+        let recording = result.summary.recording.as_ref().unwrap();
+        let sheets = result.summary.trading_summary.instruments.values();
+        let mut total = Decimal::ZERO;
+        for (index, sheet) in sheets.enumerate() {
+            let last = of(recording, index).last().copied();
+            assert_eq!(last.map_or(Decimal::ZERO, |s| s.net.close), sheet.pnl);
+            assert_eq!(last.map_or(Decimal::ZERO, |s| s.quantity), Decimal::ZERO);
+            total += sheet.pnl;
+        }
+        assert_ne!(total, Decimal::ZERO);
+        assert_eq!(recording.pnl.last().unwrap().net.close, total);
+        assert_eq!(recording.fills.len(), orders.len());
+    }
+}
+
+/// A short of a contract worth 10 gains 10 for each unit the price falls.
+#[test]
+fn a_short_position_gains_as_the_price_falls() {
+    let (bars, orders) = several_instruments();
+    let recording = record(0, &bars, &orders, RecordingOptions::default());
+    let samples = of(&recording, SPX);
+    let held = samples
+        .iter()
+        .map(|s| (s.time, s.quantity, s.unrealised.unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        held,
+        [
+            (at(1), dec!(-2), dec!(0)),
+            (at(2), dec!(-2), dec!(40)),
+            (at(4), dec!(0), dec!(0)),
+        ],
+        "flat from the fourth second, so the sixth's bar adds nothing"
+    );
+}
+
+#[test]
+fn the_total_is_the_sum_of_the_instruments_at_every_instant() {
+    let (bars, orders) = several_instruments();
+    let recording = record(0, &bars, &orders, RecordingOptions::default());
+    let mut peak = Decimal::ZERO;
+    for total in &recording.pnl {
+        let sum = [BTC, ETH, SPX].iter().filter_map(|instrument| {
+            let samples = of(&recording, *instrument);
+            let until = samples.iter().rfind(|s| s.time <= total.time);
+            until.map(|sample| sample.net.close)
+        });
+        let sum = sum.sum::<Decimal>();
+        peak = peak.max(sum);
+        assert_eq!(figures(total.net), [sum, sum, sum, peak - sum, peak]);
+    }
+    let times = recording.pnl.iter().map(|s| s.time).collect::<Vec<_>>();
+    assert_eq!(times, [at(1), at(2), at(3), at(4), at(6)], "one an instant");
+}
+
+#[test]
+fn a_recorded_run_trades_as_an_unrecorded_one() {
+    let (bars, orders) = several_instruments();
+    for latency_ms in [0, 400] {
+        let mut recorded = run(
+            latency_ms,
+            &bars,
+            &orders,
+            Some(RecordingOptions::default()),
+        );
+        let plain = run(latency_ms, &bars, &orders, None);
+        assert!(recorded.summary.recording.take().is_some());
+        assert_eq!(recorded, plain);
+    }
+}
+
+/// Runs `bars` through a [`SimStepper`], recording what each call returns.
+fn stepped(latency_ms: u64, bars: &Bars, orders: &Orders) -> Recording {
+    let (mut engine, clock, venues) = venue(bars[0].0, latency_ms, orders, vec![]);
+    let mut stepper = SimStepper::<DataKind>::new(venues, clock).unwrap();
+    let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
+    for instant in bars.chunk_by(|a, b| a.0 == b.0) {
+        let events = instant.iter().copied().map(market).map(EngineEvent::Market);
+        let audits = stepper.step(&mut engine, at(instant[0].0), events).unwrap();
+        recorder.record(&engine, &audits);
+        let audits = stepper.settle(&mut engine).unwrap();
+        recorder.record(&engine, &audits);
+    }
+    let audits = stepper.finish(&mut engine).unwrap();
+    recorder.record(&engine, &audits);
+    recorder.finish()
+}
+
+/// The two hooks read the engine at different moments: one before each later event, the other after
+/// each call. They must find the same instants.
+#[test]
+fn stepping_records_what_a_backtest_over_the_same_bars_records() {
+    for (bars, orders) in [one_round_trip(), several_instruments()] {
+        let streamed = record(0, &bars, &orders, RecordingOptions::default());
+        assert_eq!(stepped(0, &bars, &orders), streamed);
+    }
+}
+
+/// A fill that arrives between two bars is an instant of its own: the last bar's sample is not
+/// moved to it, nor it to the next bar's.
+#[test]
+fn a_delayed_fill_is_sampled_when_it_arrives() {
+    let (bars, orders) = one_round_trip();
+    let recording = record(400, &bars, &orders, RecordingOptions::default());
+    let bought = recording.fills[0].trade.time_exchange;
+    assert!(at(1) < bought && bought < at(2), "{bought}");
+    let samples = of(&recording, BTC);
+    let sampled = samples.iter().map(|s| (s.time, s.quantity, s.net.close));
+    assert_eq!(
+        sampled.take(3).collect::<Vec<_>>(),
+        [
+            (bought, dec!(2), dec!(-0.2)),
+            (at(2), dec!(2), dec!(19.8)),
+            (at(3), dec!(2), dec!(-20.2)),
+        ]
+    );
+    assert!(
+        recording.time_end > at(4),
+        "the last sale arrives after the last bar"
+    );
+}
+
+#[test]
+fn a_sweep_returns_a_recording_for_each_run() {
+    let (bars, orders) = one_round_trip();
+    let events = bars.iter().copied().map(market).collect::<Vec<_>>();
+    let args = BacktestArgsConstant::new(
+        instruments(),
+        vec![ExecutionConfig::Mock(config(0))],
+        MarketDataInMemory::new(Arc::new(events)),
+        Daily,
+        state(vec![]),
+    )
+    .with_recording(RecordingOptions::default());
+    let runs = [dynamic(&orders), dynamic(&vec![])];
+    let summary = run_backtests(Arc::new(args), runs)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let fills = summary.summaries.iter();
+    let fills = fills.map(|run| run.recording.as_ref().unwrap().fills.len());
+    assert_eq!(fills.collect::<Vec<_>>(), [2, 0]);
+    let idle = summary.summaries[1].recording.as_ref().unwrap();
+    assert_eq!((idle.positions.len(), idle.pnl.len()), (0, 0));
+}
+
+#[test]
+fn a_recording_survives_json() {
+    let (bars, orders) = several_instruments();
+    let options = RecordingOptions::default()
+        .with_interval(Duration::from_secs(2))
+        .with_capital(usdt(), dec!(5));
+    let recording = record(400, &bars, &orders, options);
+    let json = serde_json::to_string(&recording).unwrap();
+    assert_eq!(serde_json::from_str::<Recording>(&json).unwrap(), recording);
+}
+
+/// An engine alone, holding `quantity` of `instrument` long from 100, for events given by hand.
+fn seeded(
+    instrument: usize,
+    quantity: Decimal,
+) -> RecordingEngine<DefaultGlobalData, DefaultInstrumentMarketData, Plan, DefaultRiskManager<State>>
+{
+    let name = instruments().instruments()[instrument]
+        .value
+        .name_internal
+        .clone();
+    let seed = PositionSeed::new(name, Side::Buy, quantity, dec!(100), at(0));
+    let (engine, ..) = venue(0, 0, &vec![], vec![seed]);
+    RecordingEngine::new(engine, RecordingOptions::default())
+}
+
+fn cash_flow(secs: i64, instrument: Option<usize>, amount: Decimal) -> EngineEvent<DataKind> {
+    EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex::new(0),
+        kind: AccountEventKind::CashFlow(CashFlow::new(
+            CashFlowKind::Funding {
+                rate: None,
+                position_quantity: None,
+            },
+            usdt(),
+            amount,
+            instrument.map(InstrumentIndex::new),
+            at(secs),
+            None,
+        )),
+    }))
+}
+
+/// An expiry carries no time of its own. It closes the position at the instrument's expiry, so the
+/// instants before it keep the position.
+#[test]
+fn an_expiry_is_recorded_at_the_instruments_expiry() {
+    let mut engine = seeded(CALL, dec!(3));
+    engine.process(EngineEvent::Market(market((1, CALL, dec!(104)))));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(102)))));
+    engine.process(EngineEvent::ContractExpiry(InstrumentIndex::new(CALL)));
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, CALL);
+    assert_eq!(
+        samples
+            .iter()
+            .map(|s| (s.time, s.quantity, s.unrealised, s.net.close))
+            .collect::<Vec<_>>(),
+        [
+            (at(0), dec!(3), None, dec!(0)),
+            (at(1), dec!(3), Some(dec!(12)), dec!(12)),
+            // Settled at 12, the price of btc less the strike, having cost 100.
+            (at(EXPIRY), dec!(0), Some(dec!(0)), dec!(-264)),
+        ]
+    );
+    assert_eq!(
+        recording.pnl.iter().map(|s| s.unvalued).collect::<Vec<_>>(),
+        [true, false, false],
+        "held with no price until the first bar"
+    );
+    assert_eq!(recording.time_end, at(EXPIRY));
+    assert!(recording.opened_with_positions);
+    assert_eq!(recording.capital(usdt()), None);
+}
+
+#[test]
+fn a_cash_flow_is_recorded_and_an_instruments_is_carry() {
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(cash_flow(2, Some(BTC), dec!(-7)));
+    engine.process(cash_flow(3, None, dec!(-50)));
+    let (_, recording) = engine.finish();
+
+    let last = of(&recording, BTC).last().copied().unwrap();
+    assert_eq!(
+        (last.time, last.carry, last.net.close),
+        (at(2), dec!(-7), dec!(-7))
+    );
+    let flows = recording.cash_flows.iter();
+    let flows = flows.map(|recorded| (recorded.flow.amount, recorded.routed));
+    let flows = flows.collect::<Vec<_>>();
+    assert_eq!(flows.len(), 2);
+    assert!(matches!(
+        flows[0],
+        (amount, CashFlowRouted::Instrument { instrument, .. })
+            if amount == dec!(-7) && instrument == InstrumentIndex::new(BTC)
+    ));
+    assert_eq!(flows[1], (dec!(-50), CashFlowRouted::Account));
+}
+
+/// The documented limit: until the next bar, the split position is valued at the price before the
+/// split.
+#[test]
+fn a_split_changes_the_quantity_at_its_own_instant() {
+    let mut engine = seeded(BTC, dec!(10));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(102)))));
+    engine.process(EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(BTC),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(2)).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(2),
+    });
+    engine.process(EngineEvent::Market(market((3, BTC, dec!(51)))));
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    assert_eq!(
+        samples
+            .iter()
+            .skip(1)
+            .map(|s| (s.time, s.quantity, s.net.close))
+            .collect::<Vec<_>>(),
+        [
+            (at(1), dec!(10), dec!(20)),
+            (at(2), dec!(20), dec!(1040)),
+            (at(3), dec!(20), dec!(20)),
+        ]
+    );
+}
+
+/// Driving the runner directly records what `backtest` does.
+#[test]
+fn a_runner_driven_directly_is_recorded_through_the_engine() {
+    let (bars, orders) = several_instruments();
+    let (engine, clock, venues) = venue(1, 0, &orders, vec![]);
+    let source = bars.iter().copied().map(|bar| {
+        let event = EngineEvent::Market(market(bar));
+        Timed::new(event, at(bar.0))
+    });
+    let mut feed = SimRunner::new(venues, stream::iter(source.collect::<Vec<_>>()), clock);
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    async_run(&mut feed, &mut engine).now_or_never().unwrap();
+    assert_eq!(engine.engine().state.trading, TradingState::Enabled);
+    let (_, recording) = engine.finish();
+    assert_eq!(
+        recording,
+        record(0, &bars, &orders, RecordingOptions::default())
+    );
+    let length = recording.time_end.duration_since(recording.time_start);
+    assert_eq!(length, SignedDuration::from_secs(5));
+}

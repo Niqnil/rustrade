@@ -165,6 +165,8 @@ pub mod system;
 /// Backtesting utilities.
 pub mod backtest;
 
+pub mod recording;
+
 /// Traits and types related to component shutdowns.
 pub mod shutdown;
 

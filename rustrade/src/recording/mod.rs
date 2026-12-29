@@ -1,0 +1,333 @@
+//! Recording a simulated run: its fills, closed positions, cash flows and balances, and its PnL
+//! over time.
+//!
+//! A backtest's [`TradingSummary`](crate::statistic::summary::TradingSummary) aggregates closed
+//! positions. A [`Recording`] keeps what a chart, a notebook or a statistic of one's own is made
+//! from: when each position was entered and left, and the PnL at every instant between, open
+//! positions included. It is plain data and serialises.
+//!
+//! Recording is opt-in, and a run that does not ask for it does exactly what it did without this
+//! module. How to ask depends on what drives the run:
+//! - [`backtest`](crate::backtest::backtest) and [`run_backtests`](crate::backtest::run_backtests):
+//!   [`BacktestArgsConstant::with_recording`](crate::backtest::BacktestArgsConstant::with_recording).
+//! - A [`SimRunner`](crate::execution::sim::SimRunner) driven directly: hand the run loop a
+//!   [`RecordingEngine`] in place of the `Engine`.
+//! - A [`SimStepper`](crate::execution::sim::SimStepper): pass what each call returns to
+//!   [`Recorder::record`].
+//!
+//! Live and paper runs are not recorded yet.
+//!
+//! # What the PnL is
+//!
+//! Trading PnL, per instrument, in the instrument's quote asset: what its closed and open positions
+//! have realised after fees, their carry, and what its open positions would gain or lose at the
+//! price the engine marks them with. It is read from the engine's positions, not from balances,
+//! which mean different things at different venues. The [`balances`](Recording::balances) and
+//! [`cash_flows`](Recording::cash_flows) are recorded beside it.
+//!
+//! - It differs from [`Position::pnl_unrealised`], which also takes off an estimate of the fee to
+//!   close. A sample takes off only fees charged.
+//! - Nothing is converted between assets. Instruments quoted in one asset of one exchange are
+//!   totalled ([`PnlSample`]); different quote assets stay apart.
+//! - Left out, as the engine's positions leave them out: carry on the account as a whole, carry in
+//!   an asset that is neither the instrument's base nor its quote, and fees with no quote
+//!   equivalent. The first two are in [`cash_flows`](Recording::cash_flows).
+//! - It starts from what the engine's state held when the recording began. That is zero unless the
+//!   state was seeded with positions or came from an earlier run.
+//!
+//! # When it is sampled
+//!
+//! Once per instant of simulated time, after everything at that instant: one fill is several
+//! events, so a sample between them would show a loss that never was. A sample is written only when
+//! something changed, so **a value holds until the next sample**, and an instrument with no position
+//! costs nothing. With [`RecordingOptions::with_interval`] the samples are thinned to one per
+//! interval, each keeping the interval's [high, low and worst drawdown](PnlRange).
+//!
+//! # Limits
+//!
+//! - Between two of the strategy's own market events an open position's price does not move. With a
+//!   [venue feed](crate::backtest::BacktestArgsConstant::with_venue_feed), which the engine never
+//!   sees, the PnL between the strategy's bars is known only at fills.
+//! - A split that takes effect between market events marks the position at the last price before
+//!   the split until the instrument's next one, so the PnL is wrong in that gap, by up to the
+//!   position's whole value.
+//! - When fills held back for their order's acknowledgement are booked together and close several
+//!   positions, [`exits`](Recording::exits) holds only the last. The PnL and the fills hold them all.
+//!
+//! # Data licences
+//!
+//! A recording holds prices: of fills, and of the market at each sample. If a data provider's terms
+//! forbid passing its data on, check them before sharing a recording, or a chart that embeds one.
+//!
+//! [`Position::pnl_unrealised`]: crate::engine::state::position::Position::pnl_unrealised
+
+use crate::engine::state::{
+    instrument::{CashFlowRouted, FillBooked},
+    position::PositionExited,
+};
+use jiff::Timestamp;
+use rust_decimal::Decimal;
+use rustrade_execution::{balance::Balance, cash_flow::CashFlow};
+use rustrade_instrument::{
+    asset::{AssetIndex, ExchangeAsset, name::AssetNameInternal},
+    exchange::{ExchangeId, ExchangeIndex},
+    instrument::{Instrument, InstrumentIndex},
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+mod engine;
+mod recorder;
+
+pub use engine::RecordingEngine;
+pub use recorder::Recorder;
+
+/// The [`Recording::format`] this version writes. It goes up when what a field means changes, not
+/// when a field is added.
+pub const RECORDING_FORMAT: u32 = 1;
+
+/// How a run is recorded. [`Default`] samples the PnL at every instant it changes.
+///
+/// `#[non_exhaustive]`: start from [`Default`] and use the `with_*` methods.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct RecordingOptions {
+    /// See [`with_interval`](Self::with_interval).
+    pub interval: Option<Duration>,
+    /// See [`with_capital`](Self::with_capital).
+    pub capital: Vec<(AssetIndex, Decimal)>,
+}
+
+impl RecordingOptions {
+    /// Keep at most one PnL sample per `interval`, for a long run on fine data. An `interval` of
+    /// zero samples every instant, as the default does.
+    ///
+    /// Intervals are aligned to the Unix epoch and include their end but not their start, as a bar
+    /// stamped at its close does: with an hour, a bar closing at 01:00 belongs to the hour before.
+    /// Each sample's [`PnlRange`] is worked out from every instant, so no drawdown is lost.
+    #[must_use]
+    pub fn with_interval(self, interval: Duration) -> Self {
+        Self {
+            interval: (!interval.is_zero()).then_some(interval),
+            ..self
+        }
+    }
+
+    /// Measure the drawdown of the PnL in `asset` as a fraction of `capital`, in that asset, in
+    /// place of the opening balance. See [`Recording::capital`] for when that is needed.
+    #[must_use]
+    pub fn with_capital(mut self, asset: AssetIndex, capital: Decimal) -> Self {
+        self.capital.retain(|(given, _)| *given != asset);
+        self.capital.push((asset, capital));
+        self
+    }
+}
+
+/// What a run did, as [`Recorder`] recorded it. See the [module docs](self).
+///
+/// Exchanges, assets and instruments are named by their index into [`exchanges`](Self::exchanges),
+/// [`assets`](Self::assets) and [`instruments`](Self::instruments), so a recording can be read
+/// without the program that made it.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Recording {
+    /// The version of this layout: [`RECORDING_FORMAT`] when it was written.
+    pub format: u32,
+    /// When the recording began, on the engine's clock.
+    pub time_start: Timestamp,
+    /// The last instant recorded, which the last value of every series holds until.
+    pub time_end: Timestamp,
+    /// The options it was made with.
+    pub options: RecordingOptions,
+    /// The engine's exchanges, each at its [`ExchangeIndex`].
+    pub exchanges: Vec<ExchangeId>,
+    /// The engine's assets, each at its [`AssetIndex`].
+    pub assets: Vec<ExchangeAsset<AssetNameInternal>>,
+    /// The engine's instruments, each at its [`InstrumentIndex`], as they were when the recording
+    /// began. A split changes an option's strike afterwards.
+    pub instruments: Vec<Instrument<ExchangeIndex, AssetIndex>>,
+    /// The balances the account opened with, which is what [`capital`](Self::capital) reads.
+    pub opening_balances: Vec<BalanceSample>,
+    /// Whether the engine held a position when the recording began.
+    pub opened_with_positions: bool,
+    /// Every fill the engine booked, in the order it booked them.
+    pub fills: Vec<FillBooked>,
+    /// Every position the engine reported closed, in that order. See the module's `# Limits`.
+    pub exits: Vec<PositionExited<AssetIndex>>,
+    /// Every cash flow the account was sent: funding, interest, borrow fees and transfers.
+    pub cash_flows: Vec<CashFlowRecorded>,
+    /// Each asset's balance, at each instant it changed.
+    pub balances: Vec<BalanceSample>,
+    /// Each instrument's position and PnL, at each instant or interval they changed.
+    pub positions: Vec<PositionSample>,
+    /// The PnL of all the instruments quoted in one asset, at each instant or interval it changed.
+    pub pnl: Vec<PnlSample>,
+}
+
+/// A cash flow, and which position it was applied to.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CashFlowRecorded {
+    /// The exchange that sent it.
+    pub exchange: ExchangeIndex,
+    /// The flow as the engine applied it, with the instrument the strategy attributed it to.
+    pub flow: CashFlow<AssetIndex, InstrumentIndex>,
+    /// Where it went, and what it did to that instrument's carry.
+    pub routed: CashFlowRouted,
+}
+
+/// An asset's balance from an instant on.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BalanceSample {
+    /// When the engine learned of it, on its clock.
+    pub time: Timestamp,
+    /// The asset.
+    pub asset: AssetIndex,
+    /// The balance, as the venue states it. What [`Balance::total`] covers differs by venue.
+    pub balance: Balance,
+}
+
+/// An instrument's position and PnL from an instant on.
+///
+/// The amounts are in the instrument's quote asset, and are totals since the recording began (see
+/// [What the PnL is](self#what-the-pnl-is)).
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PositionSample {
+    /// The instant sampled: the last in the interval that changed anything, when thinned.
+    pub time: Timestamp,
+    /// The instrument.
+    pub instrument: InstrumentIndex,
+    /// The quantity held, positive long and negative short, summed over the instrument's positions.
+    pub quantity: Decimal,
+    /// The price open positions are valued at, `None` before the instrument has one.
+    pub price: Option<Decimal>,
+    /// PnL realised by reducing and closing positions, after every fee charged so far, those of
+    /// entering included.
+    pub realised: Decimal,
+    /// Funding, interest and borrow fees applied to its positions, positive when received.
+    /// Base-asset carry is valued at [`price`](Self::price).
+    pub carry: Decimal,
+    /// What the open positions have gained since entry at [`price`](Self::price), before the fees
+    /// of closing them. `None` while a position is held with no price to value it at: it then
+    /// counts as zero in [`net`](Self::net), as does base-asset carry.
+    pub unrealised: Option<Decimal>,
+    /// The sum of the three.
+    pub net: PnlRange,
+}
+
+/// The PnL of every instrument quoted in one asset, from an instant on.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PnlSample {
+    /// The instant sampled: the last in the interval that changed anything, when thinned.
+    pub time: Timestamp,
+    /// The quote asset. The same asset at another exchange is another [`AssetIndex`].
+    pub asset: AssetIndex,
+    /// The sum of the instruments' [`PositionSample::net`].
+    pub net: PnlRange,
+    /// Whether any of them held a position with no price, whose unrealised PnL is left out.
+    pub unvalued: bool,
+}
+
+/// A PnL over a sample's interval. Sampled at every instant, the close, high and low are one value.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PnlRange {
+    /// The value at the end of the interval.
+    pub close: Decimal,
+    /// The highest value in the interval.
+    pub high: Decimal,
+    /// The lowest value in the interval.
+    pub low: Decimal,
+    /// The furthest the value was below its highest since the recording began, at any instant in
+    /// the interval. Never negative.
+    pub drawdown: Decimal,
+    /// The highest value since the recording began that [`drawdown`](Self::drawdown) is below.
+    pub peak: Decimal,
+}
+
+/// The worst fall of a PnL from its highest value so far. See [`Recording::max_drawdown`].
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RecordedDrawdown {
+    /// The largest fall, in the asset. Never negative.
+    pub amount: Decimal,
+    /// The largest fall as a fraction of the capital and PnL at the peak it fell from: 0.1 is a
+    /// tenth. It need not be the fall that gives [`amount`](Self::amount). `None` when the
+    /// [capital](Recording::capital) is unknown, or when it and the PnL at a peak were not positive.
+    pub fraction: Option<Decimal>,
+}
+
+impl Recording {
+    /// The capital the PnL in `asset` was made with, in that asset: what a drawdown in percent is
+    /// measured against.
+    ///
+    /// The amount given to [`RecordingOptions::with_capital`], if one was. Otherwise the opening
+    /// balance, when that is the account's whole worth: `asset` is the only asset it opened with,
+    /// free of debt, and it held no position. `None` in any other case, since what else the account
+    /// opened with would have to be valued in `asset`.
+    pub fn capital(&self, asset: AssetIndex) -> Option<Decimal> {
+        let given = self.options.capital.iter().find(|(of, _)| *of == asset);
+        if let Some((_, capital)) = given {
+            return Some(*capital);
+        }
+        if self.opened_with_positions {
+            return None;
+        }
+        let mut held = self
+            .opening_balances
+            .iter()
+            .filter(|opening| !opening.balance.total.is_zero() || owes(&opening.balance));
+        let opening = held.next().filter(|opening| opening.asset == asset)?;
+        (held.next().is_none() && !owes(&opening.balance)).then_some(opening.balance.total)
+    }
+
+    /// The worst drawdown of the PnL in `asset`, open positions included, over the whole recording.
+    /// `None` when nothing quoted in `asset` ever had any PnL.
+    ///
+    /// It counts every instant, whatever interval the samples were thinned to. The fraction alone
+    /// can then be slightly low: within an interval, only the largest fall by amount is kept.
+    pub fn max_drawdown(&self, asset: AssetIndex) -> Option<RecordedDrawdown> {
+        let falls = || {
+            let samples = self.pnl.iter().filter(move |sample| sample.asset == asset);
+            samples.map(|sample| sample.net)
+        };
+        let amount = falls().map(|net| net.drawdown).max()?;
+        let fraction = self.capital(asset).and_then(|capital| {
+            falls().try_fold(Decimal::ZERO, |worst, net| {
+                if net.drawdown.is_zero() {
+                    return Some(worst);
+                }
+                let worth = capital.checked_add(net.peak)?;
+                let positive = worth > Decimal::ZERO;
+                let fraction = positive.then(|| net.drawdown.checked_div(worth))??;
+                Some(worst.max(fraction))
+            })
+        });
+        Some(RecordedDrawdown { amount, fraction })
+    }
+}
+
+/// Whether `balance` states a debt.
+fn owes(balance: &Balance) -> bool {
+    balance
+        .margin
+        .is_some_and(|margin| !margin.owed().is_zero())
+}

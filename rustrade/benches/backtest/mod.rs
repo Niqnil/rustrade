@@ -10,7 +10,6 @@ use rustrade::{
         BacktestArgsConstant, BacktestArgsDynamic,
         aux_events::NoAuxEvents,
         market_data::{BacktestMarketData, MarketDataInMemory},
-        summary::BacktestSummary,
         venue_feed::BacktestVenueFeed,
     },
     engine::{
@@ -32,7 +31,7 @@ use rustrade::{
     error::RustradeError,
     execution::builder::{ExecutionBuild, ExecutionBuilder},
     risk::DefaultRiskManager,
-    statistic::time::Daily,
+    statistic::{summary::TradingSummary, time::Daily},
     strategy::{
         algo::AlgoStrategy,
         cash_flow_attribution::CashFlowAttributionStrategy,
@@ -527,7 +526,7 @@ async fn backtest_market_only(
     market_events: Arc<Vec<MarketStreamEvent<InstrumentIndex, DataKind>>>,
     args_dynamic: SeamDynamic,
     audit_mode: AuditMode,
-) -> Result<BacktestSummary<Daily>, RustradeError> {
+) -> Result<TradingSummary<Daily>, RustradeError> {
     let market_first = args_constant.market_data.time_first_event().await?;
     let raw_market = futures::stream::iter(
         (0..market_events.len()).map(move |index| market_events[index].clone()),
@@ -600,15 +599,9 @@ async fn backtest_market_only(
     }
 
     // Mirror the seam case's downstream work so the A/B isolates the merge, not summary generation.
-    let trading_summary = engine
+    Ok(engine
         .trading_summary_generator(args_dynamic.risk_free_return)
-        .generate(args_constant.summary_interval);
-
-    Ok(BacktestSummary {
-        id: args_dynamic.id,
-        risk_free_return: args_dynamic.risk_free_return,
-        trading_summary,
-    })
+        .generate(args_constant.summary_interval))
 }
 
 /// Zero-work strategy for the aux-seam A/B: emits no orders on any event, so the benchmark measures
