@@ -83,7 +83,7 @@ pub mod epoch_millis;
 
 /// Corporate-action market facts (e.g. stock splits) and date-resolution helpers.
 ///
-/// eg/ `CorporateActionKind`, `split_effective_instant`, etc.
+/// eg/ `CorporateActionKind`, `split_event_instant`, etc.
 pub mod corporate_action;
 
 /// Interactive Brokers support types (behind `ibkr` feature).

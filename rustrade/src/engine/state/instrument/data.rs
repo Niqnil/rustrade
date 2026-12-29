@@ -16,7 +16,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     asset::AssetIndex,
-    corporate_action::SplitRatio,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     instrument::InstrumentIndex,
 };
@@ -119,6 +119,15 @@ pub trait InstrumentDataState<
     /// and log it, as keeping it would leave it on the old scale. A state that wraps
     /// [`DefaultInstrumentMarketData`] or [`OptionInstrumentMarketData`] delegates to it.
     ///
+    /// `policy` is how the `Engine` rounds this instrument's own positions for the split, and
+    /// matters only to a state that keeps positions itself, such as one for each of several
+    /// strategies: restate those with
+    /// [`Position::apply_split`](crate::engine::state::position::Position::apply_split) under it.
+    /// It is the action's policy for the split equity, and
+    /// [`Fractional`](SplitRoundingPolicy::Fractional) for an option, whatever the action's, since
+    /// whole contracts times a whole ratio leave nothing to round. Prices and sizes in the market
+    /// are not rounded by it.
+    ///
     /// # What it does not cover
     ///
     /// An observation from before the split that arrives after this call. The library's states hold
@@ -130,7 +139,12 @@ pub trait InstrumentDataState<
     /// A default could only do nothing, and a state that keeps a price would then mark positions
     /// wrongly with no error. A state that holds nothing in the instrument's prices or sizes
     /// implements it empty.
-    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp);
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    );
 }
 
 /// Basic [`InstrumentDataState`] implementation that tracks the [`OrderBookL1`], last traded price,
@@ -386,7 +400,12 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// *after* it (a trade delivered late, or a bar closing at `effective_time` itself, which a
     /// backtest shows the engine after the split) is held as it came, on the old scale, until a
     /// newer one replaces it.
-    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        _: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
         if let Some(last) = &mut self.last_traded_price
             && last.time < effective_time
         {
@@ -894,8 +913,13 @@ impl InstrumentDataState for OptionInstrumentMarketData {
     /// Restates [`market`](Self::market) as [`DefaultInstrumentMarketData`] does, and the greeks
     /// where stamped before `effective_time`, with [`OptionGreeks::after_split`]. They keep their
     /// stamp.
-    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.market.apply_split(ratio, effective_time);
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        self.market.apply_split(ratio, policy, effective_time);
         if let Some(greeks) = &mut self.greeks
             && greeks.time < effective_time
         {
@@ -1791,7 +1815,7 @@ mod tests {
                         greeks
                     }),
                 ));
-                state.apply_split(ratio(dec!(4)), at(10));
+                state.apply_split(ratio(dec!(4)), SplitRoundingPolicy::Fractional, at(10));
                 assert_eq!(state.price(), Some(dec!(3)));
                 let held = state.greeks().unwrap().clone();
                 assert_eq!(held.time, at(time), "the stamp stays");
@@ -1823,7 +1847,7 @@ mod tests {
             ));
             data.process(&event(at(time), candle(at(time), dec!(120))));
 
-            data.apply_split(ratio(dec!(10)), at(10));
+            data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
 
             assert_eq!(
                 data.last_traded_price,
@@ -1840,7 +1864,7 @@ mod tests {
     #[test]
     fn a_split_leaves_a_state_that_holds_nothing_empty() {
         let mut data = DefaultInstrumentMarketData::default();
-        data.apply_split(ratio(dec!(10)), at(10));
+        data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
         assert_eq!(data, DefaultInstrumentMarketData::default());
     }
 
@@ -1850,7 +1874,7 @@ mod tests {
     fn a_bar_from_before_a_split_that_arrives_after_it_is_held_as_it_came() {
         let mut data = DefaultInstrumentMarketData::default();
         data.process(&event(at(5), candle(at(5), dec!(100))));
-        data.apply_split(ratio(dec!(10)), at(10));
+        data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
         assert_eq!(data.price(), Some(dec!(10)));
 
         data.process(&event(at(10), candle(at(10), dec!(103))));
@@ -1869,7 +1893,7 @@ mod tests {
         data.process(&event(at(7), candle(at(7), dec!(100))));
 
         let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
-            data.apply_split(tiny, at(10));
+            data.apply_split(tiny, SplitRoundingPolicy::Fractional, at(10));
         });
 
         assert_eq!(data.price(), None);

@@ -64,7 +64,7 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side,
     asset::AssetIndex,
-    corporate_action::SplitRatio,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
@@ -1070,8 +1070,13 @@ impl InstrumentDataState for LoseMoneyInstrumentData {
         self.market_data.price()
     }
 
-    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.market_data.apply_split(ratio, effective_time);
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        self.market_data.apply_split(ratio, policy, effective_time);
     }
 }
 

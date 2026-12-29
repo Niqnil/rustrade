@@ -1264,7 +1264,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         // Bring the held market onto the post-split scale before reading a price from it: the
         // next event may carry no price, or one the held input outranks, so a pre-split price left
         // here would keep marking the position.
-        instrument_state.data.apply_split(ratio, effective_time);
+        instrument_state
+            .data
+            .apply_split(ratio, policy, effective_time);
 
         // Last price for the eager `pnl_unrealised` recompute. None ⇒ 0 (+ warn); the split is
         // still applied and the `id` recorded (NOT retryable).
@@ -1494,8 +1496,10 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             let option_orders = option_state.orders.commit_split(opt_plan.orders);
 
             // The option's own held market, held or unheld for the same reason: an order sent on it
-            // next is priced from this.
-            option_state.data.apply_split(ratio, effective_time);
+            // next is priced from this. `Fractional`, as Step 2c pre-computed its positions with.
+            option_state
+                .data
+                .apply_split(ratio, SplitRoundingPolicy::Fractional, effective_time);
 
             // Unheld option: the strike correction + resting-order snapshot above are the whole
             // job — no positions to split (`opt_plan.positions` is empty). Still surface any

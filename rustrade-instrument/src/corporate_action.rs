@@ -117,7 +117,7 @@ impl<'de> Deserialize<'de> for SplitRatio {
 /// account context, and no resolved timestamp: a data source emitting a split knows the ratio,
 /// not how a particular broker will round fractional shares or when a particular engine should
 /// stamp the adjustment. Those concerns live with the consumer (see [`SplitRoundingPolicy`] and
-/// the `effective_time` resolved via [`split_effective_instant`]).
+/// the `effective_time` resolved via [`split_event_instant`]).
 ///
 /// `#[non_exhaustive]`: further corporate actions (dividends, spin-offs, symbol changes, …) can
 /// be added without breaking downstream exhaustive matches.
@@ -307,11 +307,8 @@ pub enum SplitAdjustmentKind {
 ///
 /// This is a convenience default tuned for **US equities**, where corporate actions take effect
 /// at the start of the effective session. Midnight UTC falls in the overnight gap after the prior
-/// session's close and before the effective session's open, so when the resulting instant is used
-/// as a merge-sort key against intraday market events, the adjustment lands exactly where a broker
-/// applies it — after the previous day's trading, before the effective day's first print. This
-/// avoids look-ahead (the split is not applied to prior-session events) without skipping into the
-/// effective session's data.
+/// session's close and before the effective session's open, so it divides the two sessions' data:
+/// a bar opening before it is on the old scale, and one opening at it or later on the new.
 ///
 /// # When to override
 ///
@@ -319,16 +316,43 @@ pub enum SplitAdjustmentKind {
 /// a different resolution. Callers owning that context should construct the [`Timestamp`]
 /// themselves rather than relying on this default.
 ///
-/// The same goes for a feed that carries US extended hours. Midnight UTC is 19:00 in New York in
-/// winter and 20:00 in summer, and after-hours trading runs to 20:00, so in winter the last hour of
-/// it trades at the old scale after this instant. Resolve the date to 20:00 New York time on the
-/// day before it there.
+/// # Not for an engine event
 ///
-/// This instant doubles as the **sort key** when interleaving a corporate-action event into a
-/// time-ordered backtest replay stream.
+/// A daily bar commonly closes at midnight UTC, and an event injected into a backtest goes ahead of
+/// a market event at the same instant. A split injected at this instant is therefore applied before
+/// the previous day's bar, which then puts the old price on the split position. Stamp an engine
+/// event with [`split_event_instant`]. This instant suits comparing with bars keyed by their open,
+/// as [`SplitHistory`] does.
 pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
     Offset::UTC
         .to_timestamp(date.to_datetime(Time::midnight()))
+        .ok()
+}
+
+/// The instant to stamp an engine's split event with, for a **US equity** split effective on
+/// `date`: **08:00 UTC** on that date.
+///
+/// `None` if that instant is outside [`Timestamp`]'s range: only for dates at its very ends.
+///
+/// # Why 08:00 UTC
+///
+/// It lies between the last trade at the old scale and the first at the new one, all year:
+/// - after-hours trading ends at 20:00 New York time, which is 00:00 UTC in summer and 01:00 in
+///   winter, and a daily bar stamped by its end closes at 00:00 UTC;
+/// - pre-market trading opens at 04:00 New York time, 08:00 UTC in summer and 09:00 in winter.
+///
+/// So a backtest that merges the event with market data by time shows the engine the previous day's
+/// last bar and prints, then the split, then the effective day's first print.
+///
+/// # When to override
+///
+/// Construct the [`Timestamp`] yourself where that gap does not hold: for a feed with overnight
+/// trading (20:00 to 04:00 New York), which is already at the new scale, or for another market.
+/// Choose an instant after every observation at the old scale, including the end of its last bar,
+/// and no later than the first at the new one.
+pub fn split_event_instant(date: Date) -> Option<Timestamp> {
+    Offset::UTC
+        .to_timestamp(date.to_datetime(Time::constant(8, 0, 0, 0)))
         .ok()
 }
 
@@ -344,7 +368,7 @@ pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
 /// know the account/broker) and **no resolved `effective_time` instant**. `effective_date` is the
 /// calendar date the action takes effect (the market fact; `None` if the source omits it);
 /// resolving it to the [`Timestamp`] the engine stamps is the caller's job via
-/// [`split_effective_instant`].
+/// [`split_event_instant`].
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Constructor, Deserialize, Serialize,
 )]
@@ -365,7 +389,7 @@ pub struct CorporateAction<K> {
     /// The corporate-action market fact (e.g. a stock-split ratio).
     pub kind: CorporateActionKind,
     /// The calendar date the action takes effect, if the source supplies one. Resolve it to the
-    /// engine's stamping instant with [`split_effective_instant`].
+    /// engine's stamping instant with [`split_event_instant`].
     pub effective_date: Option<Date>,
 }
 
@@ -383,6 +407,30 @@ mod tests {
         // The last date's midnight is past the last instant.
         assert_eq!(split_effective_instant(Date::MAX), None);
         assert!(split_effective_instant(Date::MAX.yesterday().unwrap()).is_some());
+    }
+
+    /// After the last after-hours trade and the previous day's bar, and no later than the first
+    /// pre-market trade, on both sides of the clock change.
+    #[test]
+    fn split_event_instant_is_between_the_old_scale_and_the_new() {
+        for (date, after_hours_end, pre_market_open) in [
+            (
+                jiff::civil::date(2026, 1, 15),
+                "2026-01-14T20:00:00-05:00",
+                "2026-01-15T04:00:00-05:00",
+            ),
+            (
+                jiff::civil::date(2026, 7, 15),
+                "2026-07-14T20:00:00-04:00",
+                "2026-07-15T04:00:00-04:00",
+            ),
+        ] {
+            let instant = split_event_instant(date).unwrap();
+            assert!(instant > after_hours_end.parse().unwrap(), "{date}");
+            assert!(instant > split_effective_instant(date).unwrap(), "{date}");
+            assert!(instant <= pre_market_open.parse().unwrap(), "{date}");
+        }
+        assert_eq!(split_event_instant(Date::MAX), None);
     }
 
     #[test]

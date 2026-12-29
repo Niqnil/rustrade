@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's
   value. It lasted until the next price, or, where the state held an L1 book, until the next book,
   however many trades came first. `InstrumentDataState` has a new required method,
-  `apply_split(ratio, effective_time)`, which the engine calls on the split instrument and on each
-  option it adjusts, before it marks their positions. `DefaultInstrumentMarketData` divides the
+  `apply_split(ratio, policy, effective_time)`, which the engine calls on the split instrument and on
+  each option it adjusts, before it marks their positions. `DefaultInstrumentMarketData` divides the
   prices it holds from before `effective_time` by the ratio and multiplies the sizes, and
   `OptionInstrumentMarketData` does so for the greeks too. A price from `effective_time` or later is
   left alone, so a split that arrives late marks right too. A position's unrealised PnL now stays as
@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
   method empty. `Engine::process_corporate_action` takes the `effective_time`, and
   `Position::apply_split` expects its `last_price` on the post-split scale.
+- **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
+  stamp an `EngineEvent::CorporateAction` with, 08:00 UTC on a US split's effective date. Use it in
+  place of `split_effective_instant` (midnight UTC), at which a daily bar commonly closes. A backtest
+  applied the split before the previous day's bar, whose old price then marked the split position,
+  so a strategy selling on that bar sold ten times what it held at the old price.
+  `split_effective_instant` is unchanged, for bars keyed by their open, as `SplitHistory` compares.
 
 ## [0.27.0] - 2026-12-29
 

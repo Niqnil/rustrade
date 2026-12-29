@@ -16,7 +16,7 @@ use rustrade_integration::collection::none_one_or_many::NoneOneOrMany;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{AccountEvent, order::request::ReduceOnly, trade::TradeId};
 use rustrade_instrument::{
-    corporate_action::CorporateActionKind,
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     instrument::{InstrumentIndex, kind::InstrumentKind},
 };
 use rustrade_integration::Terminal;
@@ -467,7 +467,9 @@ where
                 // Restate the held market, then read the last price for the eager `pnl_unrealised`
                 // recompute, as the live handler does. Identical here because the replica replayed
                 // the same market data.
-                instrument_state.data.apply_split(ratio, effective_time);
+                instrument_state
+                    .data
+                    .apply_split(ratio, policy, effective_time);
                 let last_price = instrument_state.data.price();
 
                 // Commit the split to ALL positions (N in Hedging), driving from the plan's
@@ -573,7 +575,11 @@ where
 
                         // Restate the option's held market, held or unheld (mirrors the live
                         // handler).
-                        option_state.data.apply_split(ratio, effective_time);
+                        option_state.data.apply_split(
+                            ratio,
+                            SplitRoundingPolicy::Fractional,
+                            effective_time,
+                        );
 
                         // Unheld option: strike correction and order rescale are the whole job,
                         // mirroring the live handler.

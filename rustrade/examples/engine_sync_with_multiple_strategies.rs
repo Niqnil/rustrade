@@ -52,7 +52,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     asset::AssetIndex,
-    corporate_action::SplitRatio,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
@@ -60,7 +60,7 @@ use rustrade_instrument::{
 use rustrade_integration::Terminal;
 use smol_str::SmolStr;
 use std::{fs::File, io::BufReader, time::Duration};
-use tracing::debug;
+use tracing::{debug, warn};
 
 const FILE_PATH_SYSTEM_CONFIG: &str = "rustrade/examples/config/system_config.json";
 const RISK_FREE_RETURN: Decimal = dec!(0.05);
@@ -99,6 +99,31 @@ impl StrategyCustomInstrumentData {
         Self {
             tear: TearSheetGenerator::init(time_engine_start),
             position: PositionManager::default(),
+        }
+    }
+
+    /// Apply a stock split to this strategy's position, closing one it rounds down to nothing.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        price: Option<Decimal>,
+        effective_time: Timestamp,
+    ) {
+        let positions = &mut self.position.positions;
+        let Some(position) = positions.get_mut(&PositionId::NETTING) else {
+            return;
+        };
+        if let Err(error) = position.apply_split(ratio, policy, price) {
+            warn!(?error, "split not applied to a strategy's position");
+            return;
+        }
+        if position.quantity_abs.is_zero()
+            && let Some(position) = positions.swap_remove(&PositionId::NETTING)
+        {
+            let mut exited = position.into_exited(None);
+            exited.time_exit = effective_time;
+            self.tear.update_from_position(&exited);
         }
     }
 
@@ -297,10 +322,19 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
         self.market_data.price()
     }
 
-    /// Restates the market data only. A system whose instruments can split would also restate each
-    /// strategy's own position here, with `Position::apply_split`.
-    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.market_data.apply_split(ratio, effective_time);
+    /// Restates the market data, then each strategy's own position at the restated price, as the
+    /// engine does with the account's.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        self.market_data.apply_split(ratio, policy, effective_time);
+        let price = self.market_data.price();
+        for strategy in [&mut self.strategy_a, &mut self.strategy_b] {
+            strategy.apply_split(ratio, policy, price, effective_time);
+        }
     }
 }
 

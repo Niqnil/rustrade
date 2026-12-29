@@ -107,11 +107,12 @@ pub use crate::engine::state::position::SplitRoundingPolicy;
 /// [`EngineEvent::CorporateAction`] without a direct `rustrade_instrument` dependency — mirroring
 /// the [`SplitRoundingPolicy`] re-export above. [`CorporateActionKind`] is the event's market-fact
 /// `kind`, [`SplitRatio`]/[`InvalidSplitRatio`] are its validated ratio and construction error,
-/// [`SplitAdjustmentKind`] is the OCC option classification, and [`split_effective_instant`]
-/// resolves an effective date to the engine's stamping instant.
+/// [`SplitAdjustmentKind`] is the OCC option classification, and [`split_event_instant`] resolves an
+/// effective date to the event's `effective_time` ([`split_effective_instant`] is for comparing with
+/// bars keyed by their open).
 pub use rustrade_instrument::corporate_action::{
     CorporateActionKind, InvalidSplitRatio, SplitAdjustmentKind, SplitRatio,
-    split_effective_instant,
+    split_effective_instant, split_event_instant,
 };
 
 /// This crate's version, as set in its `Cargo.toml`.
@@ -268,7 +269,9 @@ pub enum EngineEvent<
     ///   [`UnknownInstrument`](engine::UnsupportedCorporateActionReason::UnknownInstrument); a valid
     ///   key for the wrong instrument cannot be detected.
     /// - Supply the `policy` (matching the broker's rounding behaviour) and a resolved
-    ///   `effective_time` (see [`split_effective_instant`]).
+    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at the
+    ///   old scale: a backtest applies the action before a market event at the same instant, so a
+    ///   bar closing exactly then would put its old price on the split position.
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
     /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
