@@ -2,7 +2,9 @@
 //! open within the grace period, and the close after it.
 
 use super::*;
-use crate::client::mock::{SessionCalendarConfig, SessionConfig, VenueLatency};
+use crate::client::mock::{
+    ClosedSessionPolicy, SessionCalendarConfig, SessionConfig, VenueLatency,
+};
 use rustrade_instrument::calendar::DailySession;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -149,6 +151,96 @@ fn an_order_sent_in_a_gap_trades_at_the_open_of_a_bar_that_says_it_began_after_i
     }
 }
 
+/// New York's hours, with orders that arrive outside them kept for the open.
+fn new_york_hours() -> SessionConfig {
+    let hours = DailySession::new(
+        Time::new(9, 30, 0, 0).unwrap(),
+        Time::new(16, 0, 0, 0).unwrap(),
+        rustrade_instrument::zone::new_york().clone(),
+    )
+    .unwrap();
+    SessionConfig::new(SessionCalendarConfig::Daily(hours))
+        .with_when_closed(ClosedSessionPolicy::Hold)
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+/// The last hourly bar of a session is half an hour long and still labelled an hour, so it began
+/// where the bar before it ended. A print inside it does not change that.
+#[test]
+fn a_bar_cut_short_by_its_session_began_where_the_bar_before_it_ended() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    let (last, close) = (at("2023-11-15T20:30:00Z"), at("2023-11-15T21:00:00Z"));
+    for printed in [false, true] {
+        for (sent, price) in [
+            ("2023-11-15T20:30:00.05Z", "101"),
+            ("2023-11-15T20:40:00Z", "110"),
+        ] {
+            let config = config().with_sessions(new_york_hours());
+            let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+            advance(&mut venue, last);
+            let first = observation(ohlc("100", "100", "100", "100"), Some(HOUR));
+            let _ = venue.apply_market(&instrument_name(), first, last);
+            advance(&mut venue, at(sent));
+            let _ = venue.open_order(gtc_buy("held", "1"));
+            if printed {
+                let print = MarketObservation::new(traded("104"))
+                    .with_trade(Some(MarketTrade::new(d("104"))));
+                let at = at("2023-11-15T20:45:00Z");
+                assert!(venue.apply_market(&instrument_name(), print, at).is_empty());
+            }
+
+            let cut = observation(ohlc("101", "112", "95", "110"), Some(HOUR));
+            let events = venue.apply_market(&instrument_name(), cut, close);
+            assert_eq!(
+                trades_in(&events)[0].price,
+                d(price),
+                "sent {sent}, printed: {printed}"
+            );
+        }
+    }
+}
+
+/// A finer bar inside a coarse one does not make the coarse one begin later.
+#[test]
+fn a_bar_of_another_timeframe_does_not_move_where_a_bar_began() {
+    let mut venue = venue_from(&config(), Some(MINUTE));
+    let fine = observation(
+        ohlc("104", "104", "104", "104"),
+        Some(Duration::from_secs(1)),
+    );
+    let _ = venue.apply_market(&instrument_name(), fine, time(90));
+    assert_eq!(
+        price_of(&mut venue, Some(MINUTE), Side::Buy, time(90)),
+        d("110")
+    );
+}
+
+/// An order queued while the session is closed is there for the open.
+#[test]
+fn an_order_queued_for_the_session_trades_at_its_first_bars_open() {
+    let config = config().with_sessions(new_york_hours());
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    let tuesday = at("2023-11-14T21:00:00Z");
+    advance(&mut venue, tuesday);
+    let last = observation(ohlc("100", "100", "100", "100"), Some(MINUTE));
+    let _ = venue.apply_market(&instrument_name(), last, tuesday);
+    advance(&mut venue, at("2023-11-15T02:00:00Z"));
+    assert!(
+        venue
+            .open_order(gtc_buy("queued", "1"))
+            .response
+            .state
+            .is_accepted()
+    );
+
+    let first = observation(ohlc("101", "112", "95", "110"), Some(MINUTE));
+    let events = venue.apply_market(&instrument_name(), first, at("2023-11-15T14:31:00Z"));
+    assert_eq!(trades_in(&events)[0].price, d("101"));
+}
+
 /// The bar's spread is measured around the price the order is given.
 #[test]
 fn a_late_order_crosses_the_spread_around_the_close() {
@@ -197,15 +289,7 @@ fn a_limit_order_held_for_the_next_bar_is_decided_at_the_close_if_it_arrived_lat
 #[test]
 fn an_order_sent_overnight_trades_at_a_daily_bars_open_where_a_calendar_says_when_that_is() {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-    let at = |text: &str| text.parse::<Timestamp>().unwrap();
     let (tuesday, wednesday) = (at("2023-11-14T21:00:00Z"), at("2023-11-15T21:00:00Z"));
-    let session = DailySession::new(
-        Time::new(9, 30, 0, 0).unwrap(),
-        Time::new(16, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    )
-    .unwrap();
-    let sessions = SessionConfig::new(SessionCalendarConfig::Daily(session));
 
     for (sent, with_calendar, without) in [
         ("2023-11-14T21:00:00.03Z", "101", "101"),
@@ -214,7 +298,7 @@ fn an_order_sent_overnight_trades_at_a_daily_bars_open_where_a_calendar_says_whe
         ("2023-11-15T16:00:00Z", "110", "110"),
     ] {
         for (config, price) in [
-            (config().with_sessions(sessions.clone()), with_calendar),
+            (config().with_sessions(new_york_hours()), with_calendar),
             (config(), without),
         ] {
             let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());

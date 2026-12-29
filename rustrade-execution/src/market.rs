@@ -183,8 +183,11 @@ impl MarketSnapshot {
 /// If the instrument's first observation is a bar with no period, its low and high count for no
 /// resting order. An order that reaches the venue after a bar began, latency included, is tested
 /// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
-/// count for an order". So does whether a market order held for the bar was there for its open: see
-/// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
+/// count for an order".
+///
+/// It says too whether a market order held for the bar was there for its open. For that, a bar with
+/// no period is taken to have begun where the instrument's last bar ended, whatever was observed
+/// between them: see [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
 ///
 /// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
 /// than one, or trades beside bars, does not match its resting orders against the same trading
@@ -224,8 +227,8 @@ pub struct MarketBar {
     /// where it prices from the bar alone: a market order it holds for the next bar is priced
     /// from a market this wide around the bar's reference price (see
     /// [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar)). That price may
-    /// be the bar's open or an extreme, while the spread was measured at its close, so it stands
-    /// in for the spread at that moment.
+    /// be the bar's open or an extreme, while the spread was measured at its close, so it then
+    /// stands in for the spread at that moment.
     ///
     /// `None` is "the feed does not say", and a held order is then priced from the bare
     /// reference price. A spread below zero describes no market and counts as `None`. One wider

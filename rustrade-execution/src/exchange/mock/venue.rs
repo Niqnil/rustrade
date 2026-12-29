@@ -375,6 +375,23 @@ impl VenueInstrumentMarket {
         matches_in(self.trading, self.resumed_at)
     }
 
+    /// When `bar`, observed at `at` as the next of this market, began, as an order held for it is
+    /// judged: its period before it ended, but no earlier than the end of the last bar, if that was
+    /// of its timeframe. For a bar that states no period, where the last bar ended, whatever ticks
+    /// came between them. `None` for the first bar, if it states none.
+    ///
+    /// Not [`RestingBar::began`], which a print since the last bar moves.
+    fn began(&self, bar: &MarketBar, at: Timestamp) -> Option<Timestamp> {
+        let Some(period) = bar.period else {
+            return self.bar_at;
+        };
+        let follows = self
+            .bar
+            .and_then(|last| last.period)
+            .is_some_and(|last| same_timeframe(last, period));
+        session::bar_start(at, period).max(self.bar_at.filter(|_| follows))
+    }
+
     /// Records the trading state `observation` reports, if any, then whether it is the first to
     /// renew the market since a resume, at `time_exchange`. `renews` is what [`renews_market`]
     /// says of it.
@@ -4069,7 +4086,6 @@ impl SimulatedVenue {
         let resting_bar =
             bar.map(|bar| self.resting_bar(instrument, bar, time_exchange, observed_at));
         let repeats = resting_bar.and_then(|bar| bar.repeats);
-        let began = resting_bar.and_then(|bar| bar.began);
         let renews = renews_market(fresh, repeats);
         let takes_print = self.takes_print(&snapshot);
         let entry = self.market.entry(instrument.clone()).or_default();
@@ -4109,12 +4125,8 @@ impl SimulatedVenue {
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
-        // A bar that does not say its period began where the last one ended, whatever ticks came
-        // between them.
-        let began = match bar.and_then(|bar| bar.period) {
-            Some(_) => began,
-            None => entry.bar_at,
-        };
+        // Before this bar replaces the last, which says where it began.
+        let began = bar.and_then(|bar| entry.began(&bar, time_exchange));
         // A bar at the instant of the last one opened before anything sent on that one arrived.
         let next_bar = bar.filter(|_| entry.bar_at != Some(observed_at));
         if bar.is_some() {
@@ -4144,8 +4156,13 @@ impl SimulatedVenue {
                     let releases = self.bar_releases(&observation, repeats, matches);
                     // Asked first, so that a bar with nothing held for it looks up no session.
                     if releases != BarReleases::Nothing && self.account.orders().holds(instrument) {
-                        let on_time_until =
-                            self.on_time_until(instrument, &bar, began, time_exchange);
+                        let on_time_until = match price {
+                            NextBarPrice::Open => {
+                                self.on_time_until(instrument, &bar, began, time_exchange)
+                            }
+                            // The same whenever the order arrived.
+                            NextBarPrice::AdverseExtreme => Timestamp::MAX,
+                        };
                         let release = BarRelease {
                             bar: &bar,
                             price,
@@ -4495,7 +4512,7 @@ impl SimulatedVenue {
 
     /// The last instant an order may have arrived at `instrument` and still trade at the open of
     /// `bar`, which `began` then and is observed at `at`: [`next_bar_grace`](Self::next_bar_grace)
-    /// after the bar's trading began. `None` for no limit, as where nothing says when it began.
+    /// after the bar's trading began.
     ///
     /// Its trading begins no earlier than the first session it holds anything from: a daily bar is
     /// labelled from the close before, and an order sent overnight is there for its open.
@@ -4505,10 +4522,18 @@ impl SimulatedVenue {
         bar: &MarketBar,
         began: Option<Timestamp>,
         at: Timestamp,
-    ) -> Option<Timestamp> {
-        let began = began.max(self.first_session_open(instrument, at, bar))?;
-        let grace = SignedDuration::try_from(self.next_bar_grace).ok()?;
-        began.checked_add(grace).ok()
+    ) -> Timestamp {
+        let session = self.first_session_open(instrument, at, bar);
+        let Some(began) = [began, session].into_iter().flatten().max() else {
+            // The first bar this venue has seen of the instrument, with no period, as after a
+            // restore that brought back a held order. Nothing says the order was late.
+            return Timestamp::MAX;
+        };
+        // A grace past the last instant there is makes no order late.
+        SignedDuration::try_from(self.next_bar_grace)
+            .ok()
+            .and_then(|grace| began.checked_add(grace).ok())
+            .unwrap_or(Timestamp::MAX)
     }
 
     /// Retires every order still held as expired, filled nothing, stamped `time_exchange`:
@@ -12232,19 +12257,17 @@ struct BarRelease<'a> {
     /// What [`MarketOrderTiming::NextBar`] picks for an order that was there for the bar's open.
     price: NextBarPrice,
     /// See [`SimulatedVenue::on_time_until`].
-    on_time_until: Option<Timestamp>,
+    on_time_until: Timestamp,
 }
 
 impl BarRelease<'_> {
     /// The bar's price for `order`: see [`NextBarPrice`]. A held order cannot be amended, so its
     /// [`Open::time_exchange`] is when it arrived.
     fn reference(self, order: &OpenOrder) -> Decimal {
-        let late = self
-            .on_time_until
-            .is_some_and(|until| until < order.state.time_exchange);
-        match self.price {
-            NextBarPrice::Open if late => self.bar.close,
-            price => price.reference(order.side, self.bar),
+        let late = self.on_time_until < order.state.time_exchange;
+        match late {
+            true => self.price.late_reference(order.side, self.bar),
+            false => self.price.reference(order.side, self.bar),
         }
     }
 }
