@@ -14,6 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IbkrFlexError::Parse`: "ill-formed XML: expected `</a>`, but `</b>` was found". The message is
   still token-scrubbed and bounded to 1 KiB. 0.43 also refuses some invalid XML that 0.42 read, such
   as a namespace prefix declared twice on one element.
+- **Breaking: a split restates the market an instrument's state holds** (`rustrade`,
+  `rustrade-data`, #1392). After a stock split the engine marked the position at the last price from
+  before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's
+  value. It lasted until the next price, or, where the state held an L1 book, until the next book,
+  however many trades came first. `InstrumentDataState` has a new required method,
+  `apply_split(ratio, effective_time)`, which the engine calls on the split instrument and on each
+  option it adjusts, before it marks their positions. `DefaultInstrumentMarketData` divides the
+  prices it holds from before `effective_time` by the ratio and multiplies the sizes, and
+  `OptionInstrumentMarketData` does so for the greeks too. A price from `effective_time` or later is
+  left alone, so a split that arrives late marks right too. The unrealised PnL now stays as it was
+  across a split, and so do the price a fee is valued at and the market an order request carries.
+  To migrate: a custom state that wraps one of these two delegates to it. One that keeps prices
+  itself divides those from before `effective_time`, for which `Candle::after_split`,
+  `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
+  method empty. `Engine::process_corporate_action` takes the `effective_time`, and
+  `Position::apply_split` expects its `last_price` on the post-split scale.
 
 ## [0.27.0] - 2026-12-29
 

@@ -1,6 +1,7 @@
 use super::SubscriptionKind;
 use jiff::{SignedDuration, Span, Timestamp, tz::Offset};
 use rust_decimal::Decimal;
+use rustrade_instrument::corporate_action::SplitRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{str::FromStr, time::Duration};
 use thiserror::Error;
@@ -68,6 +69,45 @@ mod tests {
             spread: None,
             period: None,
         }
+    }
+
+    #[test]
+    fn a_candle_after_a_split_divides_its_prices_and_multiplies_its_volume() {
+        let ratio = |ratio| SplitRatio::new(ratio).unwrap();
+        let before = bar(
+            "2026-01-05T14:31:00Z",
+            dec!(100),
+            dec!(104),
+            dec!(98),
+            dec!(102),
+            dec!(50),
+            7,
+        )
+        .with_spread(Some(dec!(1)))
+        .with_period(Some(Duration::from_secs(60)));
+
+        let after = bar(
+            "2026-01-05T14:31:00Z",
+            dec!(50),
+            dec!(52),
+            dec!(49),
+            dec!(51),
+            dec!(100),
+            7,
+        )
+        .with_spread(Some(dec!(0.5)))
+        .with_period(Some(Duration::from_secs(60)));
+        assert_eq!(before.after_split(ratio(dec!(2))), Some(after));
+
+        let unknown = before.with_volume(None).with_spread(None);
+        assert_eq!(
+            unknown.after_split(ratio(dec!(2))),
+            Some(after.with_volume(None).with_spread(None))
+        );
+
+        // The prices overflow, then only the volume does.
+        assert_eq!(before.after_split(ratio(Decimal::new(1, 28))), None);
+        assert_eq!(before.after_split(ratio(Decimal::MAX)), None);
     }
 
     /// `candles`, each of `seconds`.
@@ -1527,6 +1567,32 @@ impl Candle {
             spread: None,
             period: None,
         }
+    }
+
+    /// This candle restated for a stock split of `ratio`: its prices and
+    /// [`spread`](Self::spread) divided by it, its [`volume`](Self::volume) multiplied by it, so
+    /// it reads beside candles from after the split. The times and the trade count stay.
+    ///
+    /// `None` if a value overflows. The caller decides whether the candle is from before the
+    /// split: this does not look at [`close_time`](Self::close_time).
+    #[must_use]
+    pub fn after_split(self, ratio: SplitRatio) -> Option<Self> {
+        let ratio = ratio.get();
+        Some(Self {
+            open: self.open.checked_div(ratio)?,
+            high: self.high.checked_div(ratio)?,
+            low: self.low.checked_div(ratio)?,
+            close: self.close.checked_div(ratio)?,
+            volume: match self.volume {
+                Some(volume) => Some(volume.checked_mul(ratio)?),
+                None => None,
+            },
+            spread: match self.spread {
+                Some(spread) => Some(spread.checked_div(ratio)?),
+                None => None,
+            },
+            ..self
+        })
     }
 
     /// This candle, in which `volume` traded, or whose volume is unknown for `None`. See

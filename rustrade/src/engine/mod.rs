@@ -273,9 +273,10 @@ where
                 instrument,
                 kind,
                 policy,
-                effective_time: _,
+                effective_time,
             } => {
-                let outputs = self.process_corporate_action(id, instrument, kind, *policy);
+                let outputs =
+                    self.process_corporate_action(id, instrument, kind, *policy, *effective_time);
                 // Fold each observable output (SplitRemainder / OpenOrdersAtSplit /
                 // OptionPositionAdjustedForSplit / OptionPositionsRequireIdentityChange /
                 // PositionExit / UnsupportedCorporateAction) into the audit. Like ContractExpiry, a
@@ -1085,26 +1086,27 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// zero with a warning and corrected on the next market tick. This is **not** retryable —
     /// contrast `process_contract_expiry`, which bails and is retryable.
     ///
-    /// # Approximate `pnl_unrealised` immediately after the split
-    /// Even *with* a last price, the eagerly recomputed `pnl_unrealised` is approximate until the
-    /// next market tick: in live the split arrives before the first post-split print, so a pre-split
-    /// price is valued against the post-split basis (overstated for forward splits, understated for
-    /// reverse). Do not drive hard risk checks off the immediate post-split snapshot — see
-    /// [`Position::apply_split`](crate::engine::state::position::Position::apply_split).
+    /// # The price after the split
+    /// Before marking anything, the handler has the instrument's data state restate the prices it
+    /// holds from before `effective_time`, with [`InstrumentDataState::apply_split`], and does the
+    /// same for each option it adjusts. So a position held through the split keeps its unrealised
+    /// PnL (less the share of any fraction `Floor` disposes) until a newer price arrives. That
+    /// price is the one the split implies, not one the market has traded at yet.
     pub fn process_corporate_action<OnTradingDisabled, OnDisconnect>(
         &mut self,
         id: &SmolStr,
         key: &InstrumentIndex,
         kind: &CorporateActionKind,
         policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
     ) -> Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>
     where
         Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
         let mut outputs = Vec::new();
-        // Engine clock time for deterministic stamping (the clock was already advanced to the
-        // event's `effective_time` before this handler runs).
+        // Engine clock time for deterministic stamping. Not `effective_time`, which the clock may
+        // already be past: a split can arrive late.
         let engine_time = self.time();
 
         // Step 0: reject an index this engine was not built with. The event is built by the
@@ -1255,6 +1257,11 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             .orders
             .commit_split(split_plan.equity_orders);
 
+        // Bring the held market onto the post-split scale before reading a price from it: the
+        // next event may carry no price, or one the held input outranks, so a pre-split price left
+        // here would keep marking the position.
+        instrument_state.data.apply_split(ratio, effective_time);
+
         // Last price for the eager `pnl_unrealised` recompute. None ⇒ 0 (+ warn); the split is
         // still applied and the `id` recorded (NOT retryable).
         let last_price = instrument_state.data.price();
@@ -1395,7 +1402,13 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                     },
                 ));
             }
-            self.commit_standard_option_split(id, ratio, split_plan.options, &mut outputs);
+            self.commit_standard_option_split(
+                id,
+                ratio,
+                effective_time,
+                split_plan.options,
+                &mut outputs,
+            );
         } else {
             self.emit_option_identity_change(id, key, ratio, &mut outputs);
         }
@@ -1437,6 +1450,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         &mut self,
         id: &SmolStr,
         ratio: SplitRatio,
+        effective_time: Timestamp,
         options: Vec<OptionSplitPlan>,
         outputs: &mut Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>,
     ) where
@@ -1474,6 +1488,10 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             // carry a resting order to *open* a position, so it must be rescaled and surfaced just
             // the same.
             let option_orders = option_state.orders.commit_split(opt_plan.orders);
+
+            // The option's own held market, held or unheld for the same reason: an order sent on it
+            // next is priced from this.
+            option_state.data.apply_split(ratio, effective_time);
 
             // Unheld option: the strike correction + resting-order snapshot above are the whole
             // job — no positions to split (`opt_plan.positions` is empty). Still surface any

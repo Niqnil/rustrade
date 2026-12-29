@@ -1616,13 +1616,16 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
     ///   a tradeable share lot.
     ///
     /// # `last_price` — eager unrealised-PnL recompute
-    /// Pass the instrument's most recent price (the same source the caller uses elsewhere,
-    /// e.g. `InstrumentState::data.price()`). After rescaling, `pnl_unrealised` is recomputed
-    /// from it. If `None` (no market data yet) `pnl_unrealised` is set to `0` and the caller
-    /// should emit a warning; it is corrected on the next market tick. This closes the window
-    /// in which a risk check between the split and the next tick would read a stale pre-split
-    /// value. `pnl_unrealised` is **never** scaled by `ratio` (that would assume the price moved
-    /// exactly as the split predicted).
+    /// Pass the instrument's most recent price **on the post-split scale**. After rescaling,
+    /// `pnl_unrealised` is recomputed from it. A price from before the split must be divided by
+    /// `ratio` first: paired with the post-split basis as it is, it overstates a 10-for-1 split's
+    /// `pnl_unrealised` by about nine times the position's value (and understates a reverse
+    /// split's), until the next market tick. The engine has
+    /// [`InstrumentDataState::apply_split`](crate::engine::state::instrument::data::InstrumentDataState::apply_split)
+    /// restate the price first. This method cannot tell which scale `last_price` is on.
+    ///
+    /// If `None` (no market data yet) `pnl_unrealised` is set to `0` and the caller should emit a
+    /// warning; it is corrected on the next market tick.
     ///
     /// An extreme `last_price` whose recompute would overflow `Decimal` is treated the **same** as
     /// `None`: `pnl_unrealised` is set to `0`, [`SplitResult::pnl_unrealised_overflowed`] is set,
@@ -1631,17 +1634,6 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
     /// the whole-action atomicity the engine's pre-validation guarantees; a caught panic on retry
     /// could double-apply a partially-split hedging book). Only the ratio-driven fields can fail the
     /// call (see `# Errors`); the derived `pnl_unrealised` degrades gracefully.
-    ///
-    /// ## The immediate post-split `pnl_unrealised` is approximate — do not use it for risk checks
-    /// The recompute pairs `last_price` with the **post-split** basis. In live trading a split is
-    /// typically injected at split-open *before* the first post-split print, so `last_price` is
-    /// still a **pre-split** price valued against a post-split basis — transiently **overstating**
-    /// `pnl_unrealised` for a forward split (and understating it for a reverse split) by roughly the
-    /// split ratio. It self-corrects on the next market tick. The arithmetic is correct given its
-    /// inputs; it is the price/basis era mismatch that makes the value unreliable. Treat the
-    /// post-split snapshot's `pnl_unrealised` as approximate and **do not** drive hard risk decisions
-    /// off it until a post-split price has arrived. (In backtests this window does not arise: the
-    /// split is injected at its own simulated timestamp, ordered before same-instant prints.)
     ///
     /// # What is left untouched
     /// `pnl_realised`, `fees_enter`, `fees_exit` (all `$`-denominated and already realised),

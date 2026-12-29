@@ -64,6 +64,7 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side,
     asset::AssetIndex,
+    corporate_action::SplitRatio,
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
@@ -1067,6 +1068,10 @@ impl InstrumentDataState for LoseMoneyInstrumentData {
 
     fn price(&self) -> Option<Decimal> {
         self.market_data.price()
+    }
+
+    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
+        self.market_data.apply_split(ratio, effective_time);
     }
 }
 

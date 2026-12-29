@@ -319,6 +319,11 @@ pub enum SplitAdjustmentKind {
 /// a different resolution. Callers owning that context should construct the [`Timestamp`]
 /// themselves rather than relying on this default.
 ///
+/// The same goes for a feed that carries US extended hours. Midnight UTC is 19:00 in New York in
+/// winter and 20:00 in summer, and after-hours trading runs to 20:00, so in winter the last hour of
+/// it trades at the old scale after this instant. Resolve the date to 20:00 New York time on the
+/// day before it there.
+///
 /// This instant doubles as the **sort key** when interleaving a corporate-action event into a
 /// time-ordered backtest replay stream.
 pub fn split_effective_instant(date: Date) -> Option<Timestamp> {

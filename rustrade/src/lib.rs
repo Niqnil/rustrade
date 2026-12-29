@@ -251,9 +251,13 @@ pub enum EngineEvent<
     ///   option contract counts are whole integers and are never floored, so a standard option
     ///   adjustment is exact regardless of this `policy`. A simulated venue the event is routed to
     ///   rounds its balances and adjusted orders by the same `policy`.
-    /// - `effective_time`: the resolved instant the adjustment takes effect. In backtest the
-    ///   [`HistoricalClock`](engine::clock::HistoricalClock) advances to this instant so the
-    ///   adjustment is stamped and ordered exactly (no look-ahead); in live it is honest metadata.
+    /// - `effective_time`: the first instant the instrument trades at the new scale. Every price
+    ///   the engine holds from before it is restated with the positions, and one from that instant
+    ///   or later is left alone (see
+    ///   [`InstrumentDataState::apply_split`](engine::state::instrument::data::InstrumentDataState::apply_split)),
+    ///   so in live a split that arrives after its first post-split print still marks positions
+    ///   right. In backtest the [`HistoricalClock`](engine::clock::HistoricalClock) also advances
+    ///   to this instant, so the adjustment is stamped and ordered exactly (no look-ahead).
     ///
     /// # Caller obligations
     /// - Assign a unique `id` per action.
@@ -269,7 +273,8 @@ pub enum EngineEvent<
     ///   the post-split scale.
     /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
     ///   reversal (`ratio = 1 / old`) followed by the corrected split — so neither is suppressed
-    ///   by the idempotency guard.
+    ///   by the idempotency guard. Give both the original split's `effective_time`: a later one
+    ///   would restate prices that arrived since, which are already on the new scale.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it
     ///   still classifies as non-standard and emits `OptionPositionsRequireIdentityChange` for any
     ///   option positions on the underlying, and — under [`SplitRoundingPolicy::Floor`] — it floors

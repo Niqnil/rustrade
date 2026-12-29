@@ -52,6 +52,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     asset::AssetIndex,
+    corporate_action::SplitRatio,
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
@@ -294,6 +295,12 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
 
     fn price(&self) -> Option<Decimal> {
         self.market_data.price()
+    }
+
+    /// Restates the market data only. A system whose instruments can split would also restate each
+    /// strategy's own position here, with `Position::apply_split`.
+    fn apply_split(&mut self, ratio: SplitRatio, effective_time: Timestamp) {
+        self.market_data.apply_split(ratio, effective_time);
     }
 }
 
