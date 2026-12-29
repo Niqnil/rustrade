@@ -40,14 +40,15 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     client::{
-        ExecutionClient,
+        ExecutionClient, OrderStatusClient, VenueOrderStatus,
         hyperliquid::{Network, config::HyperliquidConfig, spot::HyperliquidSpotClient},
     },
     order::{
-        OrderKey, OrderKind, TimeInForce,
-        id::{ClientOrderId, StrategyId},
-        request::RequestOpen,
-        state::{ActiveOrderState, OrderState},
+        OrderEvent, OrderKey, OrderKind, TimeInForce,
+        amend::{AmendPatch, AmendTarget, RequestAmend},
+        id::{ClientOrderId, StrategyId, VenueOrderId},
+        request::{ReduceOnly, RequestCancel, RequestOpen},
+        state::{ActiveOrderState, InactiveOrderState, OrderState},
     },
 };
 use rustrade_instrument::{
@@ -437,6 +438,114 @@ async fn test_spot_minimum_notional_validation() {
             panic!("Expected rejection, got: {:?}", other);
         }
     }
+}
+
+/// A lookup by client order id finds an amended spot order live under its new oid while it rests,
+/// and its own end once it is cancelled.
+#[tokio::test]
+#[ignore]
+async fn test_a_spot_lookup_finds_an_amended_order() {
+    let config = test_config();
+    assert_eq!(config.network, Network::Testnet, "testnet only");
+    let client = HyperliquidSpotClient::connect(config)
+        .await
+        .expect("Failed to connect");
+    let instrument = hype_spot_instrument();
+    let key = OrderKey {
+        exchange: ExchangeId::HyperliquidSpot,
+        instrument: instrument.clone(),
+        strategy: StrategyId::new("amend-test"),
+        cid: ClientOrderId::uuid(),
+    };
+    let request_key = || OrderKey {
+        exchange: key.exchange,
+        instrument: &instrument,
+        strategy: key.strategy.clone(),
+        cid: key.cid.clone(),
+    };
+    let price = resting_hype_price().await;
+    let new_price = (price * dec!(0.98)).round_sf(4).expect("price rounds");
+    let quantity = hype_quantity(dec!(20), price);
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: true };
+
+    let response = client
+        .open_order(OrderEvent {
+            key: request_key(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(price),
+                quantity,
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = response.state else {
+        panic!("not resting: {:?}", response.state);
+    };
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(price),
+        quantity,
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: Some(ReduceOnly::No),
+    };
+    let patch = AmendPatch::default().with_price(new_price);
+    let response = client
+        .amend_order(OrderEvent {
+            key: request_key(),
+            state: RequestAmend::new(open.id.clone(), patch, current, Decimal::ZERO),
+        })
+        .await;
+    let cancel = async |id| {
+        let request = OrderEvent {
+            key: request_key(),
+            state: RequestCancel { id: Some(id) },
+        };
+        client.cancel_order(request).await
+    };
+    let amended = match response.state {
+        Ok(amended) => amended,
+        Err(error) => {
+            // By cloid: the outcome may be unknown, so either order may rest under it.
+            let cancelled = cancel(VenueOrderId::ClientAssigned).await;
+            panic!(
+                "the amend is not made: {error:?}; cancelled: {:?}",
+                cancelled.state
+            );
+        }
+    };
+
+    // Judged once the order is cancelled, so a failure leaves none open.
+    let mut resting = Vec::new();
+    for wait_ms in [0, 500, 2000] {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        resting.push(client.fetch_order_status(&key).await);
+    }
+    let cancelled = cancel(amended.open.id.clone()).await;
+    assert!(cancelled.state.is_ok(), "{:?}", cancelled.state);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let ended = client.fetch_order_status(&key).await;
+    println!("spot {} -> {}", open.id, amended.open.id);
+    println!("  resting: {resting:?}\n  ended: {ended:?}");
+
+    for status in resting {
+        let Ok(VenueOrderStatus::Live(order)) = status else {
+            panic!("expected the replacement live, got {status:?}");
+        };
+        assert_eq!(
+            (order.state.id, order.price),
+            (amended.open.id.clone(), Some(new_price))
+        );
+    }
+    let Ok(VenueOrderStatus::Ended(order)) = ended else {
+        panic!("expected the replacement ended, got {ended:?}");
+    };
+    let InactiveOrderState::Cancelled(cancelled) = order.state else {
+        panic!("expected cancelled, got {:?}", order.state);
+    };
+    assert_eq!(Some(&cancelled.id), amended.open.id.assigned());
 }
 
 // ============================================================================

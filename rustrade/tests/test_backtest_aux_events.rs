@@ -158,15 +158,10 @@ fn args_constant_with_market_data(
     .trading_state(TradingState::Enabled)
     .build();
 
-    Arc::new(BacktestArgsConstant {
-        instruments,
-        venue_options: Default::default(),
-        executions,
-        market_data,
-        summary_interval: Daily,
-        engine_state,
-        aux_events,
-    })
+    Arc::new(
+        BacktestArgsConstant::new(instruments, executions, market_data, Daily, engine_state)
+            .with_aux_events(aux_events),
+    )
 }
 
 fn args_dynamic(

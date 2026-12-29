@@ -437,15 +437,17 @@ async fn run_venue(
     .expiry_handling(EXCHANGE, ExpiryHandling::Venue)
     .build();
 
-    let args_constant = Arc::new(BacktestArgsConstant {
-        instruments,
-        venue_options: FnvHashMap::from_iter([(EXCHANGE, venue_options)]),
-        executions: vec![ExecutionConfig::Mock(config)],
-        market_data: MarketDataInMemory::new(Arc::new(market_events)),
-        summary_interval: Daily,
-        engine_state,
-        aux_events,
-    });
+    let args_constant = Arc::new(
+        BacktestArgsConstant::new(
+            instruments,
+            vec![ExecutionConfig::Mock(config)],
+            MarketDataInMemory::new(Arc::new(market_events)),
+            Daily,
+            engine_state,
+        )
+        .with_venue_options(FnvHashMap::from_iter([(EXCHANGE, venue_options)]))
+        .with_aux_events(aux_events),
+    );
 
     backtest(
         args_constant,

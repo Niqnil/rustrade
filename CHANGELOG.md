@@ -7,6 +7,175 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-29
+
+### Added
+
+- **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
+  simulated margin account follows, without their configuration.
+- **`Candle::period` and `candle_period`** (`rustrade-data`, #1384): how long a candle lasted, so
+  that candles of several timeframes can be told apart. Every historical client, stream and
+  `aggregate_candles` sets it. A candle stored without it still loads, as `None`, from a
+  self-describing format such as JSON.
+  `MassiveAggregate` gains `start_timestamp`, which the period of a streamed candle comes from.
+- **A backtest can match orders against finer data than its strategy sees** (`rustrade`, #1384).
+  `BacktestArgsConstant::with_venue_feed` takes market data for the simulated venues alone, such as
+  one-second bars or trades beside a strategy's hourly bars. Any `BacktestMarketData` serves. Orders
+  fill at the feed's instants, and the strategy is shown the fills but never the feed.
+  `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
+  has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
+  every bar beside a feed of quotes alone, or of quotes and trades unless the venue models the queue
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed`, which holds a
+  `VenueFeedError`, if the feed is out of order or reaches no venue, or if the strategy's data has a
+  bar with no period on an instrument the feed covers. `SimStepper` refuses a venue event stamped
+  outside its step with `SimStepError::VenueEventOffStep`. The feed is the new trait
+  `BacktestVenueFeed`, with `NoVenueFeed` for none, the default of `BacktestArgsConstant`'s new
+  type parameter.
+  - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
+    an arm for `VenueFeed`.
+  - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
+    trade print as evidence for resting orders.
+- **The engine reports each fill as it booked it** (`rustrade`, #1389). The new
+  `EngineOutput::FillBooked` carries the trade its position took and the position's size before and
+  after. The trade a venue reports can differ from it: the engine may add its own fee, value a fee
+  in a third asset, net a base-asset fee from the quantity, or cut a reduce-only fill. It is emitted
+  for the event that booked the fill, a contract expiry the engine settles included. For an account
+  event, `AccountEventApplied::fills` holds the same.
+- **`NoneOneOrMany::push`** (`rustrade-integration`, #1389) appends one item without the temporary
+  `Vec` that `extend` uses.
+
+### Changed
+
+- **Breaking: `Candle` and `MassiveAggregate` have a new public field, and are now
+  `#[non_exhaustive]`** (`rustrade-data`, #1384, #1387), so that the next new field breaks no code
+  that builds or matches one. Build a `Candle` with the new
+  `Candle::new(close_time, open, high, low, close)` and `with_volume`, `with_trade_count`,
+  `with_spread` and `with_period`, in place of a struct literal (`..candle` included). A pattern
+  that names the fields of either ends with `..`. Reading and assigning the fields still works. A
+  serialised `Candle` gains the `period` key.
+- **Breaking: `BacktestArgsConstant` is `#[non_exhaustive]`** (`rustrade`, #1384), so that the next
+  optional input breaks no caller. Build one with the new
+  `BacktestArgsConstant::new(instruments, executions, market_data, summary_interval, engine_state)`
+  and `with_venue_options`, `with_aux_events` and `with_venue_feed`, in place of a struct literal.
+  `backtest` and `run_backtests` have one more type parameter, which matters only to a call that
+  names them.
+- **Breaking: an account event that books a fill always says so** (`rustrade`, #1389). A fill that
+  closed no position used to give `UpdateFromAccountOutput::None` and an audit with no output. It
+  now gives `Applied` and an `EngineOutput::FillBooked`, so code that takes an output as a sign of
+  something unusual, or expects a `PositionExit` first, must look for the variant it wants.
+  `UpdateFromAccountOutput::AccountSnapshot` holds `applied` in place of `orders`
+  (`applied.orders`), so one serialised earlier does not load, and
+  `InstrumentState::update_from_account_snapshot` returns an `AccountEventApplied`.
+  `EngineState::replay_account` takes `(InstrumentIndex, TradeId, ReduceOnly)`, naming the
+  instrument of each fill, since trade IDs can repeat between instruments.
+- **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
+  changes the results of some candle backtests:
+  - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
+    instrument's session fills no resting or held order. Every candle used to count as in the
+    session.
+  - Under a session calendar, a daily candle stamped after its session is taken as that session's
+    first. A resting order it opens beyond fills at the open, which used to fill at its limit.
+  - After a gap in the candles, an order placed during the gap is tested against the next candle's
+    low and high, as is an order that rested before the instrument's first candle. Both used to be
+    tested against its close alone.
+
+### Fixed
+
+- **What a resting option order holds on the simulated venue follows the position**
+  (`rustrade-execution`, #1370). It was set when the order rested, so a sale resting to close a long
+  held nothing after another sale had closed it, and the free balance was overstated until the
+  order was cancelled at its price for want of funds. A sale behind one that was cancelled or
+  expired kept holding a strike it no longer needed. Each fill, cancel and expiry on the option
+  now restates the holds of the orders left, with a balance event for each that moves, and an
+  order the account can no longer cover is cancelled at once as `EndReason::InsufficientFunds`.
+- **An option order that trades on arrival or at its release, and would leave another resting
+  uncovered, is refused by the simulated venue** (`rustrade-execution`, #1370). A sale already was
+  on arrival, unless `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed
+  the long another rests to close was accepted without the collateral that one then needs. So was a
+  buy that bought back the short put another rests to buy back, without the premium that one then
+  pays. An order held for a bar or a fresh market is checked at its release, and cancelled as
+  `EndReason::InsufficientFunds`. To close a position that an order already rests to close, cancel
+  that order first.
+- **The simulated venue reports the shares a call sale gives back when it closes a long instead**
+  (`rustrade-execution`, #1370). A sale resting, or held for a bar or a fresh market, to open a
+  covered call holds its shares. If an order filled just before it left it a long to close, the
+  shares became free again with no balance event, so a client kept counting them as held.
+- **A simulated venue fed trades and candles, or candles of two timeframes, no longer fills a
+  resting order from the same trading twice** (`rustrade-execution`, `rustrade`, #1384). A candle
+  that repeats trades or finer candles already matched is left out for resting orders. Before, a
+  candle beside a feed of trades could fill an order from a low that traded before the order
+  arrived, and under `RestingLiquidity::Capped` its volume was given out again. When two candles of
+  different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
+  first, but now warns, and the venue is given both. Of an instrument's bars at one instant, only
+  the first now releases a market order held under `MarketOrderTiming::NextBar`.
+- **A candle that repeats trading already matched no longer makes a stale market fresh on a
+  simulated venue** (`rustrade-execution`, `rustrade`, #1384). Beside trades or finer candles, an
+  hourly candle reset the market's age at its close, however long before the last trade was. The
+  market is now as old as the trading the candle repeats:
+  - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
+    than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
+    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or
+    fill-or-kill order does not wait: it is refused on that close, and one already held for the next
+    bar is ended by the candle if the venue has seen nothing trade since it arrived.
+  - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
+  - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
+    trades unless the queue is modelled (`QueueModel::Displayed`).
+- **A market order that arrives partway through a bar no longer fills at that bar's open**
+  (`rustrade-execution`, #1385). Under `MarketOrderTiming::NextBar(NextBarPrice::Open)` it filled at
+  a price from before it was sent, by up to a whole bar. It now fills at the bar's close, unless it
+  arrived within a grace period of the bar's beginning. The new
+  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to two round trips of the
+  venue's latency, so an order sent on a bar's close still fills at the next bar's open, one in a
+  cancel-then-open group included. The same goes for a limit order that `StaleMarketPolicy::Wait`
+  holds for the next bar.
+  - Give bars their `period`: without it, an order sent in a gap between bars of one session, or of
+    a venue with no session calendar, fills at the close.
+  - An order sent on daily bars between one trading day and the next, later than the grace period
+    after the close, fills at the open only if the venue has a session calendar.
+- **A simulated margin account's snapshot is refused by a restore into the other kind of margin
+  account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
+  cross margin account, had its stock sold whatever its margin level, with no notice, and the
+  margin calls of either kind outlived a restore into the other. `SimulatedVenue::from_snapshot`
+  now fails with the new `VenueRestoreError::MarginKindMismatch`. The snapshot records its kind to
+  tell. One written by an earlier release does not: it still loads, and is refused only if it
+  holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
+  restored as a cross margin account.
+- **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
+  `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
+  names the order. When an account snapshot was that report, the position the fill closed and its
+  reduce-only cut were applied but reported nowhere, and a `StateReplicaManager` did not make the
+  cut. When one snapshot closes several positions, only the last `PositionExit` is emitted, with a
+  warning.
+- **A fill on an amended order's new venue order id reaches the order's position**
+  (`rustrade`, #1394). A venue that amends by replacing the order, as Hyperliquid does, can report a
+  fill of the replacement before it answers the amend. In `OmsMode::Hedging`, such a fill opened a
+  position of its own or, while another order awaited its venue order id, waited for a report of the
+  new id, and was never booked if the answer came first. A fill that names its client order id is
+  now booked to the order's position at once, and one that waited is booked by the amend's answer.
+  - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
+    what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
+  - Still open: a fill that names no client order id, when no other order awaits an id, and one
+    of an order cancelled before its amend was answered.
+- **An amended Hyperliquid order is no longer looked up as ended while it rests**
+  (`rustrade-execution`, feature `hyperliquid`, #1399). While the replacement of an amended order
+  rests, Hyperliquid answers a lookup by client order id with the order it replaced, as cancelled.
+  So `fetch_order_status` and `fetch_ended_orders` reported a live order ended, and after an amend
+  whose answer was lost, or a cancel refused because the order had been replaced, the engine could
+  stop tracking it. An order found cancelled is now looked for among the open orders, and asked
+  about once more if it is not there. That costs one `frontendOpenOrders` (weight 20) per DEX and
+  up to one more `orderStatus` for each such order, and nothing where none is found cancelled.
+- **A cancel refused because an amend had replaced the order moves the engine to the new venue
+  order id** (`rustrade`, #1399). The `ExecutionManager` looks the order up, and when it found it
+  live under a new venue order id, the engine went on holding the old one, so the next cancel named
+  an order the venue no longer had. The report now links the id replaced, and states the order's
+  price, quantity and kind, which the amend may have changed.
+- **Some fills of an order with no `PositionId` are no longer lost while another order awaits its
+  venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
+  never came: one that had waited for the report that retired its order, one on an id its order was
+  replaced from, and one of an order with an amend in flight. It is now booked under its order id
+  and counted on `TearSheet::fills_routed_by_fallback`. A fill that first arrives after such an
+  order has retired can still be lost this way.
+
 ## [0.26.0] - 2026-12-26
 
 ### Added

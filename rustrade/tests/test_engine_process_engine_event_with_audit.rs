@@ -27,7 +27,7 @@ use rustrade::{
             connectivity::{ConnectivityDimension, Health, UntrackedExchange},
             global::DefaultGlobalData,
             instrument::{
-                ExpiryHandling, LongOptionExpiry,
+                ExpiryHandling, FillBooked, LongOptionExpiry,
                 data::{DefaultInstrumentMarketData, InstrumentDataState},
                 filter::InstrumentFilter,
             },
@@ -279,8 +279,9 @@ fn test_engine_process_engine_event_with_audit() {
 
     // Simulate Trade update for Sequence(3) btc_usdt_buy_order (fees 10% -> 1000usdt)
     let event = account_event_trade(0, 2, Side::Buy, 10_000.0, 1.0);
-    let audit = process_with_audit(&mut engine, event.clone());
+    let mut audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(6));
+    assert_booked_as_reported(&mut audit.event, dec!(0), dec!(1));
     assert_eq!(audit.event, EngineAudit::process(event));
 
     // Simulate Balance update for Sequence(3) btc_usdt_buy_order, AssetIndex(2)/usdt reduction
@@ -335,8 +336,9 @@ fn test_engine_process_engine_event_with_audit() {
 
     // Simulate Trade update for Sequence(3) eth_btc_buy_order (fees 10% -> 0.01btc)
     let event = account_event_trade(1, 2, Side::Buy, 0.1, 1.0);
-    let audit = process_with_audit(&mut engine, event.clone());
+    let mut audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(10));
+    assert_booked_as_reported(&mut audit.event, dec!(0), dec!(1));
     assert_eq!(audit.event, EngineAudit::process(event));
 
     // Simulate Balance update for Sequence(3) eth_btc_buy_order, AssetIndex(0)/btc reduction
@@ -506,8 +508,9 @@ fn test_engine_process_engine_event_with_audit() {
 
     // Simulate Trade update for Sequence(15) btc_usdt_sell_order (fees 10% -> 2000usdt)
     let event = account_event_trade(0, 3, Side::Sell, 20_000.0, 1.0);
-    let audit = process_with_audit(&mut engine, event.clone());
+    let mut audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(19));
+    assert_booked_as_reported(&mut audit.event, dec!(1), dec!(0));
     assert_eq!(
         audit.event,
         EngineAudit::process_with_output(
@@ -705,8 +708,9 @@ fn test_engine_process_engine_event_with_audit() {
 
     // Simulate Trade update for Sequence(21) LIMIT eth_btc_sell_order (fees 10% -> 0.05btc)
     let event = account_event_trade(1, 5, Side::Sell, 0.05, 1.0);
-    let audit = process_with_audit(&mut engine, event.clone());
+    let mut audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(25));
+    assert_booked_as_reported(&mut audit.event, dec!(1), dec!(0));
     assert_eq!(
         audit.event,
         EngineAudit::process_with_output(
@@ -1485,18 +1489,88 @@ fn send_spot_price(engine: &mut TestEngine, instrument: usize, price: Decimal) {
     engine.process(event);
 }
 
-/// The `PositionExit`s from a direct `process_contract_expiry` call, panicking on any other output
-/// so a test expecting a settlement (or a silent no-op) cannot pass on a `ContractExpiryNotSettled`.
+/// The `PositionExit`s from a direct `process_contract_expiry` call, checking that each follows the
+/// `FillBooked` of the settlement that closed it, and panicking on any other output so a test
+/// expecting a settlement (or a silent no-op) cannot pass on a `ContractExpiryNotSettled`.
 fn expiry_exits(
     outputs: Vec<EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>>,
 ) -> Vec<PositionExited<AssetIndex, InstrumentIndex>> {
-    outputs
-        .into_iter()
-        .map(|output| match output {
-            EngineOutput::PositionExit(exit) => *exit,
-            other => panic!("expected only PositionExit outputs, got {other:?}"),
-        })
-        .collect()
+    let mut outputs = outputs.into_iter();
+    let mut exits = Vec::new();
+    while let Some(output) = outputs.next() {
+        let EngineOutput::FillBooked(booked) = output else {
+            panic!("expected a settlement's FillBooked, got {output:?}");
+        };
+        let Some(EngineOutput::PositionExit(exit)) = outputs.next() else {
+            panic!("expected the PositionExit of {booked:?}");
+        };
+        assert_eq!(booked.trade.origin, TradeOrigin::Expiry);
+        assert_eq!(booked.position_id, exit.position_id);
+        assert_eq!(Some(booked.trade.price), exit.price_exit);
+        assert_eq!(booked.trade.time_exchange, exit.time_exit);
+        let held = match exit.side {
+            Side::Buy => booked.trade.quantity,
+            Side::Sell => -booked.trade.quantity,
+        };
+        assert_eq!(
+            (booked.quantity_before, booked.quantity_after),
+            (held, Decimal::ZERO)
+        );
+        exits.push(*exit);
+    }
+    exits
+}
+
+/// Take the one `FillBooked` out of the audit of a trade event, checking that the fill was booked
+/// as the venue reported it, to the netting position, moving it from `before` to `after`.
+fn assert_booked_as_reported(
+    audit: &mut EngineAudit<
+        EngineEvent<DataKind>,
+        EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>,
+    >,
+    before: Decimal,
+    after: Decimal,
+) {
+    let EngineAudit::Process(audit) = audit else {
+        panic!("expected EngineAudit::Process");
+    };
+    let EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        kind: AccountEventKind::Trade(reported),
+        ..
+    })) = &audit.event
+    else {
+        panic!("expected a trade event");
+    };
+    let (booked, rest) = split_booked(std::mem::replace(&mut audit.outputs, NoneOneOrMany::None));
+    let [booked] = booked.as_slice() else {
+        panic!("expected one booked fill, got {booked:?}");
+    };
+    assert_eq!(booked.trade, *reported);
+    assert_eq!(booked.position_id, PositionId::NETTING);
+    assert_eq!(
+        (booked.quantity_before, booked.quantity_after),
+        (before, after)
+    );
+    audit.outputs = rest.into_iter().collect();
+}
+
+/// The fills `outputs` says were booked, and its other outputs, each in order.
+#[allow(clippy::type_complexity)] // Test helper: naming the pair would say no more
+fn split_booked(
+    outputs: NoneOneOrMany<EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>>,
+) -> (
+    Vec<FillBooked>,
+    Vec<EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>>,
+) {
+    let mut booked = Vec::new();
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            EngineOutput::FillBooked(fill) => booked.push(*fill),
+            other => rest.push(other),
+        }
+    }
+    (booked, rest)
 }
 
 /// Open a long position in the option instrument (index 0) by sending a buy trade.
@@ -6704,7 +6778,15 @@ fn test_fee_model_per_contract_augments_trade_fees() {
             AssetFees::new(AssetIndex(1), Decimal::ZERO, Some(Decimal::ZERO)),
         )),
     }));
-    engine.process(event);
+    let EngineAudit::Process(audit) = engine.process(event) else {
+        panic!("expected EngineAudit::Process");
+    };
+    let (booked, _) = split_booked(audit.outputs);
+    assert_eq!(
+        booked[0].trade.fees,
+        AssetFees::new(AssetIndex(1), dec!(0.65), Some(dec!(0.65))),
+        "booked with the fee the engine added"
+    );
 
     let instr = engine
         .state
@@ -9486,11 +9568,19 @@ fn reduce_only_fill_is_cut_and_the_replica_cuts_it_too(reduce_only: ReduceOnly) 
     let outputs: Vec<_> = outputs.into_iter().collect();
     let [
         EngineOutput::ReduceOnlyCapped(capped),
+        EngineOutput::FillBooked(booked),
         EngineOutput::PositionExit(exited),
     ] = outputs.as_slice()
     else {
-        panic!("expected the cut, then the exit; got {outputs:?}");
+        panic!("expected the cut, the fill booked, then the exit; got {outputs:?}");
     };
+    // Booked as cut: 1 of the 1.5, with its share of the fee of 30.
+    assert_eq!(booked.trade.quantity, dec!(1));
+    assert_eq!(booked.trade.fees.fees_quote, Some(dec!(20)));
+    assert_eq!(
+        (booked.quantity_before, booked.quantity_after),
+        (dec!(-1), dec!(0))
+    );
     assert_eq!(capped.client_order_id, Some(ClientOrderId::new("repay")));
     let trades_free_base = reduce_only == ReduceOnly::PositionAndFreeBase;
     assert_eq!(
@@ -9587,9 +9677,15 @@ fn test_third_asset_fee_is_valued_reported_and_mirrored_by_the_replica() {
     )
     .into_iter()
     .collect();
-    let [EngineOutput::FeeConversion(entered)] = outputs.as_slice() else {
-        panic!("expected one fee conversion; got {outputs:?}");
+    let [
+        EngineOutput::FeeConversion(entered),
+        EngineOutput::FillBooked(booked),
+    ] = outputs.as_slice()
+    else {
+        panic!("expected the fee conversion, then the fill booked; got {outputs:?}");
     };
+    // Booked with the value the engine gave its fee, which the trade reported did not have.
+    assert_eq!(booked.trade.fees.fees_quote, Some(dec!(0.0002)));
     assert_eq!(
         entered.outcome,
         FeeConversionOutcome::Converted {
@@ -9608,10 +9704,11 @@ fn test_third_asset_fee_is_valued_reported_and_mirrored_by_the_replica() {
     .collect();
     let [
         EngineOutput::FeeConversion(exit_fee),
+        EngineOutput::FillBooked(_),
         EngineOutput::PositionExit(exited),
     ] = outputs.as_slice()
     else {
-        panic!("expected the fee conversion, then the exit; got {outputs:?}");
+        panic!("expected the fee conversion, the fill booked, then the exit; got {outputs:?}");
     };
     assert_eq!(exit_fee.trade_id, TradeId::new("exit"));
     // 0.01 BTC gained, less two fees of 10 USDT at 0.00002 BTC each.
@@ -9668,7 +9765,7 @@ fn test_hedging_pending_fill_keeps_the_fee_value_it_arrived_with() {
     );
 
     process_with_audit(&mut engine, market_event_trade(3, 0, dec!(40_000)));
-    process_with_audit(
+    let acked = process_with_audit(
         &mut engine,
         EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
             exchange: ExchangeIndex(0),
@@ -9700,6 +9797,179 @@ fn test_hedging_pending_fill_keeps_the_fee_value_it_arrived_with() {
         .position
         .positions[&position_id];
     assert_eq!(position.fees_enter.fees_quote, Some(dec!(0.0002)));
+
+    // Booked by the ack, not on arrival, and still stamped with when it happened.
+    let EngineAudit::Process(acked) = acked.event else {
+        panic!("expected EngineAudit::Process");
+    };
+    let (booked, rest) = split_booked(acked.outputs);
+    let [booked] = booked.as_slice() else {
+        panic!("expected one booked fill, got {booked:?}");
+    };
+    assert!(rest.is_empty(), "{rest:?}");
+    assert_eq!(booked.position_id, position_id);
+    assert_eq!(
+        booked.trade.time_exchange,
+        time_plus_days(STARTING_TIMESTAMP, 2)
+    );
+    assert_eq!(booked.trade.fees.fees_quote, Some(dec!(0.0002)));
+}
+
+/// Fills waiting for their order's venue id are booked when an account snapshot is what names it,
+/// on the live engine and on its replica alike. A reduce-only one is cut on both, though the
+/// replica never learns what its order was sent as.
+#[test]
+fn test_hedging_pending_fills_booked_by_an_account_snapshot_are_reported_and_mirrored() {
+    use rustrade::engine::audit::{context::EngineContext, state_replica::StateReplicaManager};
+
+    let position_id = PositionId::new("leg");
+    let close = OrderId::new("exch-close");
+    // A long of 1, and an order closing it that awaits its ack, sent as `reduce_only` says.
+    let holding_a_long_and_closing_it = |reduce_only| {
+        let (execution_tx, execution_rx) = mpsc_unbounded();
+        let mut engine = build_hedging_option_engine(TradingState::Disabled, execution_tx);
+        let open = OrderId::new("exch-open");
+        send_open_order_with_position_id(
+            &mut engine,
+            ClientOrderId::new("open"),
+            position_id.clone(),
+            Side::Buy,
+            dec!(1_000),
+            ReduceOnly::No,
+        );
+        send_order_ack(
+            &mut engine,
+            ClientOrderId::new("open"),
+            open.clone(),
+            Side::Buy,
+        );
+        send_fill(&mut engine, open, Side::Buy, dec!(1_000));
+        send_open_order_with_position_id(
+            &mut engine,
+            ClientOrderId::new("close"),
+            position_id.clone(),
+            Side::Sell,
+            dec!(1_200),
+            reduce_only,
+        );
+        (engine, execution_rx)
+    };
+    let (mut engine, _execution_rx) = holding_a_long_and_closing_it(ReduceOnly::Position);
+    // Seeded from a twin whose order was not reduce-only, so what the replica cuts, it learns from
+    // the live engine's outputs alone.
+    let (twin, _twin_rx) = holding_a_long_and_closing_it(ReduceOnly::No);
+    let mut replica = StateReplicaManager::new(
+        AuditTick {
+            event: twin.state,
+            context: EngineContext {
+                time: STARTING_TIMESTAMP,
+                sequence: Sequence(0),
+            },
+        },
+        DummyAuditUpdates::default(),
+    );
+
+    // The close's fills, 1.5 in all against the long of 1, arrive before its ack.
+    let part = |id: &str, quantity| {
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::Trade(Trade::new(
+                TradeId::new(id),
+                close.clone(),
+                InstrumentIndex(0),
+                strategy_id(),
+                time_plus_days(STARTING_TIMESTAMP, 3),
+                Side::Sell,
+                dec!(1_200),
+                quantity,
+                None,
+                asset_fees(0, Decimal::ZERO),
+            )),
+        }))
+    };
+    for fill in [part("first", dec!(0.4)), part("second", dec!(1.1))] {
+        let outputs = process_live_and_replica!(&mut engine, replica, fill);
+        assert!(outputs.is_empty(), "parked, not booked: {outputs:?}");
+    }
+
+    let listed = OrderReport::state_only(Order {
+        key: OrderKey {
+            exchange: ExchangeIndex(0),
+            instrument: InstrumentIndex(0),
+            strategy: strategy_id(),
+            cid: ClientOrderId::new("close"),
+        },
+        side: Side::Sell,
+        price: Some(dec!(1_200)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+        state: OrderState::active(Open {
+            id: VenueOrderId::Assigned(close.clone()),
+            time_exchange: time_plus_days(STARTING_TIMESTAMP, 3),
+            filled_quantity: dec!(0),
+        }),
+    });
+    let outputs = process_live_and_replica!(
+        &mut engine,
+        replica,
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::Snapshot(AccountSnapshot {
+                exchange: ExchangeIndex(0),
+                balances: vec![],
+                instruments: vec![InstrumentAccountSnapshot::new(
+                    InstrumentIndex(0),
+                    vec![listed],
+                    false,
+                    PositionReport::Unreported,
+                    None,
+                )],
+            }),
+        }))
+    );
+
+    let (booked, rest) = split_booked(outputs);
+    let moves: Vec<_> = booked
+        .iter()
+        .map(|fill| {
+            assert_eq!(fill.position_id, position_id);
+            (
+                fill.trade.id.0.as_str(),
+                fill.trade.quantity,
+                fill.quantity_before,
+                fill.quantity_after,
+            )
+        })
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            ("first", dec!(0.4), dec!(1), dec!(0.6)),
+            ("second", dec!(0.6), dec!(0.6), dec!(0)),
+        ]
+    );
+    let [
+        EngineOutput::ReduceOnlyCapped(capped),
+        EngineOutput::PositionExit(exited),
+    ] = rest.as_slice()
+    else {
+        panic!("expected the second fill's cut and the exit; got {rest:?}");
+    };
+    assert_eq!(capped.trade_id, TradeId::new("second"));
+    assert_eq!(exited.pnl_realised, dec!(200));
+
+    let live = engine
+        .state
+        .instruments
+        .instrument_index(&InstrumentIndex(0));
+    let mirrored = replica
+        .replica_engine_state()
+        .instruments
+        .instrument_index(&InstrumentIndex(0));
+    assert!(live.position.positions.is_empty());
+    assert_eq!(mirrored.position, live.position);
+    assert_eq!(mirrored.tear_sheet, live.tear_sheet);
 }
 
 // ---------------------------------------------------------------------------

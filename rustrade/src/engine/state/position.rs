@@ -389,6 +389,17 @@ impl<AssetKey, InstrumentKey> PositionManager<AssetKey, InstrumentKey> {
         self.time_history_start
     }
 
+    /// The size of the position at `position_id`, signed: positive for a long, negative for a
+    /// short, zero when none is open.
+    pub(crate) fn quantity_signed(&self, position_id: &PositionId) -> Decimal {
+        self.positions
+            .get(position_id)
+            .map_or(Decimal::ZERO, |position| match position.side {
+                Side::Buy => position.quantity_abs,
+                Side::Sell => -position.quantity_abs,
+            })
+    }
+
     /// Move [`Self::time_history_start`] to `time` when that is later.
     pub(crate) fn record_position_end(&mut self, time: Timestamp) {
         self.time_history_start = Some(self.time_history_start.map_or(time, |t| t.max(time)));
@@ -937,8 +948,8 @@ pub enum PositionSeedError {
 /// that pays funding) and understates that of one that receives it. A venue charges carry to the
 /// account's cash or collateral, so its balances can include carry that no `Position` shows.
 /// Each execution client's rustdoc says what its balances include, how fresh they are, and which
-/// payments it reports. The simulated venue charges no carry at all (see
-/// [`SimulatedVenue`](rustrade_execution::exchange::mock::SimulatedVenue)).
+/// payments it reports. The simulated venue charges only the carry it is configured to, and none
+/// by default (see [`SimulatedVenue`](rustrade_execution::exchange::mock::SimulatedVenue)).
 ///
 /// A fill's fee reaches PnL only as its quote equivalent,
 /// [`AssetFees::fees_quote`]. A fee in a third asset, such as BNB on a `BTCUSDT` fill, gets one

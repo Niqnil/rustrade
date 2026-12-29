@@ -437,13 +437,13 @@ fn a_market_order_held_for_a_bar_is_checked_again_at_the_bar_s_price() {
     let qqq_at = |price: &str| MarketObservation::new(book(price, price)).with_bar(Some(qqq_bar));
     let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
     fills(&mut venue, qqq_name(), Side::Buy, "100");
-    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
+    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(3));
     assert_eq!(balance(&venue, qqq()).total, d("100"));
     // Sold short at an equity of 3,000, and released at one of 1,990.
-    quote_at(&mut venue, qqq_name(), "30", "30", 2);
+    quote_at(&mut venue, qqq_name(), "30", "30", 3);
     fills(&mut venue, spy_name(), Side::Sell, "1");
-    quote_at(&mut venue, qqq_name(), "19.9", "19.9", 2);
-    assert!(unaffordable(&bar(&mut venue, "100", "100", 3)));
+    quote_at(&mut venue, qqq_name(), "19.9", "19.9", 3);
+    assert!(unaffordable(&bar(&mut venue, "100", "100", 4)));
 }
 
 #[test]
@@ -487,6 +487,45 @@ fn of_orders_held_for_one_bar_the_first_to_arrive_is_decided_first() {
     let events = bar(&mut venue, "100", "100", 4);
     assert_eq!(traded(&events), [(Side::Sell, d("100"))]);
     assert!(unaffordable(&events));
+}
+
+/// A bar that repeats a print releases the sell that print came after, and not the one sent since.
+/// The first is still ahead of the other, so it only closes the long, and is let through by an
+/// account below its requirement.
+#[test]
+fn a_sell_released_ahead_of_one_left_held_only_closes_the_long() {
+    let max_age = Duration::from_secs(3_600);
+    let mut config = config_with("10000", finra())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_stale_market(StaleMarketPolicy::Wait { max_age });
+    config.initial_state.balances = vec![
+        funded(usd(), d("10000")),
+        funded(spy(), d("100")),
+        AssetBalance::new(
+            qqq(),
+            Balance::new_margin(d("0"), d("0"), d("100"), d("0")),
+            time(0),
+        ),
+    ];
+    let mut venue = venue_of(&config);
+    quote_at(&mut venue, qqq_name(), "50", "50", 2);
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    fills(&mut venue, spy_name(), Side::Sell, "100");
+    let print = MarketObservation::new(traded("100")).with_trade(Some(MarketTrade::new(d("100"))));
+    assert!(venue.apply_market(&spy_name(), print, time(5)).is_empty());
+    fills(&mut venue, spy_name(), Side::Sell, "101");
+    quote_at(&mut venue, qqq_name(), "160", "160", 6);
+
+    let minute =
+        MarketBar::new(d("100"), d("100"), d("100"), d("100")).with_period(Duration::from_secs(60));
+    let repeat = MarketObservation::new(traded("100")).with_bar(Some(minute));
+    let events = venue.apply_market(&spy_name(), repeat, time(60));
+
+    let sold = trades_in(&events)
+        .iter()
+        .map(|trade| trade.quantity)
+        .collect::<Vec<_>>();
+    assert_eq!(sold, [d("100")]);
 }
 
 #[test]

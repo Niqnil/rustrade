@@ -482,7 +482,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
     /// Updates the internal state from an `AccountEvent`.
     ///
-    /// Returns what the event did: to positions, the
+    /// Returns what the event did: to positions, each fill booked, the
     /// [`PositionExited`](position::PositionExited) its fills closed and each reduce-only fill cut
     /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade));
     /// how a fee in a third asset was valued (below); what its order report did to its order; and,
@@ -562,16 +562,19 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     /// of its state does, taking the fills `reduce_only_fills` names as sent as each says.
     ///
     /// A replica records no requests in flight, so it cannot tell a reduce-only order's fill from
-    /// another. Pass the [`ReduceOnlyCapped::trade_id`](instrument::ReduceOnlyCapped::trade_id)
-    /// and [`ReduceOnlyCapped::reduce_only`](instrument::ReduceOnlyCapped::reduce_only) of every
+    /// another. Pass the
+    /// [`ReduceOnlyCapped::instrument`](instrument::ReduceOnlyCapped::instrument),
+    /// [`ReduceOnlyCapped::trade_id`](instrument::ReduceOnlyCapped::trade_id) and
+    /// [`ReduceOnlyCapped::reduce_only`](instrument::ReduceOnlyCapped::reduce_only) of every
     /// [`EngineOutput::ReduceOnlyCapped`](crate::engine::EngineOutput::ReduceOnlyCapped) the
-    /// `Engine` emitted for this event, and the replica cuts and counts those fills as the
-    /// `Engine` did.
+    /// `Engine` emitted for this event, and the replica cuts and counts those fills as the `Engine`
+    /// did. The instrument is needed because a venue may number its trades per instrument, and one
+    /// account snapshot can book fills on several.
     /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) does so.
     pub fn replay_account(
         &mut self,
         event: &AccountEvent,
-        reduce_only_fills: &[(TradeId, ReduceOnly)],
+        reduce_only_fills: &[(InstrumentIndex, TradeId, ReduceOnly)],
     ) -> AccountEventApplied<AssetIndex>
     where
         GlobalData: for<'a> Processor<&'a AccountEvent>,
@@ -602,9 +605,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         .instruments
                         .instrument_index_mut(&instrument.instrument);
 
-                    applied
-                        .orders
-                        .extend(instrument_state.update_from_account_snapshot(instrument));
+                    applied.extend(
+                        instrument_state.replay_account_snapshot(instrument, reduce_only_fills),
+                    );
                     instrument_state.data.process(event);
                 }
                 applied
@@ -640,9 +643,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     .instruments
                     .instrument_index_mut(&response.key.instrument);
 
-                instrument_state.update_from_amend_response(response);
+                let applied = instrument_state.replay_amend_response(response, reduce_only_fills);
                 instrument_state.data.process(event);
-                AccountEventApplied::default()
+                applied
             }
             AccountEventKind::OrderCancelled(response) => {
                 let instrument_state = self
@@ -1123,10 +1126,12 @@ mod tests {
         assert_eq!(state.trading, before.trading);
     }
 
-    /// A cancel's answer on the account stream reaches the order's instrument, and what the fills
-    /// it replays did comes back: here, the position a fill parked before the order's ack closed.
+    /// The answer to a cancel or an amend on the account stream reaches the order's instrument, and
+    /// what the fills it replays did comes back: here, the position closed by a fill parked before
+    /// anything named its venue order id. A copy of the state, told that the engine cut the fill,
+    /// cuts it too.
     #[test]
-    fn a_cancel_answer_returns_what_the_fills_it_replays_did() {
+    fn a_cancel_or_amend_answer_returns_what_the_fills_it_replays_did() {
         use crate::engine::state::{
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
             position::OmsMode,
@@ -1135,20 +1140,19 @@ mod tests {
         use rustrade_execution::{
             order::{
                 Order, OrderKey, OrderKind, TimeInForce,
+                amend::{AmendPatch, Amended},
                 id::{OrderId, PositionId, StrategyId, VenueOrderId},
-                request::OrderResponseCancel,
-                state::{CancelInFlight, Cancelled, Open, OpenInFlight, OrderState},
+                request::{OrderResponseAmend, OrderResponseCancel},
+                state::{
+                    ActiveOrderState, AmendInFlight, CancelInFlight, Cancelled, Open, OpenInFlight,
+                    OrderState,
+                },
             },
             trade::{AssetFees, Trade},
         };
         use rustrade_instrument::Side;
 
         let instruments = IndexedInstruments::new([test_instrument(EXECUTION, "btc", "usdt")]);
-        let mut state: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
-            EngineState::builder(&instruments, DefaultGlobalData, |_| {
-                DefaultInstrumentMarketData::default()
-            })
-            .build();
         let key = |cid: &str| OrderKey {
             exchange: ExchangeIndex::new(0),
             instrument: InstrumentIndex::new(0),
@@ -1164,7 +1168,14 @@ mod tests {
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
             state,
         };
-        let fill = |order_id: &str, side| {
+        let open = |order_id: &str, filled| {
+            Open::new(
+                VenueOrderId::Assigned(OrderId::new(order_id)),
+                Timestamp::MIN,
+                filled,
+            )
+        };
+        let fill = |order_id: &str, side, quantity| {
             Trade::new(
                 TradeId::new(order_id),
                 OrderId::new(order_id),
@@ -1173,7 +1184,7 @@ mod tests {
                 Timestamp::MIN,
                 side,
                 Decimal::ONE,
-                Decimal::ONE,
+                quantity,
                 None,
                 AssetFees {
                     asset: AssetIndex::new(0),
@@ -1183,66 +1194,103 @@ mod tests {
             )
         };
         let position_id = PositionId::new("strategy-chosen");
-        let instrument = state
-            .instruments
-            .instrument_index_mut(&InstrumentIndex::new(0));
-        instrument.position.mode = OmsMode::Hedging;
-        // A long the strategy holds.
-        instrument.update_from_state_only_snapshot(Snapshot(&order(
-            "opening",
-            OrderState::active(OpenInFlight::new(Timestamp::MIN)),
-        )));
-        instrument
-            .position_ids
-            .insert(ClientOrderId::new("opening"), position_id.clone());
-        instrument.update_from_state_only_snapshot(Snapshot(&order(
-            "opening",
-            OrderState::active(Open::new(
-                VenueOrderId::Assigned(OrderId::new("oid-opening")),
-                Timestamp::MIN,
-                Decimal::ZERO,
-            )),
-        )));
-        let _ = instrument.update_from_trade(&fill("oid-opening", Side::Buy));
-        // An order closing it, cancelled before its ack, its fill parked first.
-        instrument.update_from_state_only_snapshot(Snapshot(&order(
-            "closing",
-            OrderState::active(OpenInFlight::new(Timestamp::MIN)),
-        )));
-        instrument
-            .position_ids
-            .insert(ClientOrderId::new("closing"), position_id.clone());
-        let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell));
-        instrument.update_from_state_only_snapshot(Snapshot(&order(
-            "closing",
-            OrderState::active(CancelInFlight::new(None, Timestamp::MIN, None)),
-        )));
-        assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
 
-        let applied = state.update_from_account(&AccountEvent::new(
-            ExchangeIndex::new(0),
+        // The closing order as it stood when its fill of 2 parked, and the answer naming the id
+        // the fill is on, which leaves nothing to fill.
+        let cancelled = (
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Timestamp::MIN, None)),
             AccountEventKind::OrderCancelled(OrderResponseCancel {
                 key: key("closing"),
                 state: Ok(Cancelled::new(
                     OrderId::new("oid-closing"),
                     Timestamp::MIN,
-                    Some(Decimal::ONE),
+                    Some(Decimal::TWO),
                 )),
             }),
-        ));
+        );
+        let amended = (
+            ActiveOrderState::AmendInFlight(AmendInFlight::new(
+                open("oid-replaced", Decimal::ZERO),
+                AmendPatch::default().with_quantity(Decimal::TWO),
+                Timestamp::MIN,
+            )),
+            AccountEventKind::OrderAmended(OrderResponseAmend {
+                key: key("closing"),
+                state: Ok(Amended::new(
+                    open("oid-closing", Decimal::TWO),
+                    Some(Decimal::ONE),
+                    Decimal::TWO,
+                    OrderKind::Limit,
+                    Some(VenueOrderId::Assigned(OrderId::new("oid-replaced"))),
+                )),
+            }),
+        );
 
-        assert_eq!(
-            applied.exited.map(|exited| exited.position_id),
-            Some(position_id)
-        );
-        let instrument = state.instruments.instrument_index(&InstrumentIndex::new(0));
-        assert!(
-            !instrument
-                .orders
-                .0
-                .contains_key(&ClientOrderId::new("closing"))
-        );
-        assert!(instrument.pending_fills.is_empty());
+        for (closing, answer) in [cancelled, amended] {
+            let mut state: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
+                EngineState::builder(&instruments, DefaultGlobalData, |_| {
+                    DefaultInstrumentMarketData::default()
+                })
+                .build();
+            let instrument = state
+                .instruments
+                .instrument_index_mut(&InstrumentIndex::new(0));
+            instrument.position.mode = OmsMode::Hedging;
+            for cid in ["opening", "closing", "awaiting"] {
+                instrument.update_from_state_only_snapshot(Snapshot(&order(
+                    cid,
+                    OrderState::active(OpenInFlight::new(Timestamp::MIN)),
+                )));
+            }
+            for cid in ["opening", "closing"] {
+                instrument
+                    .position_ids
+                    .insert(ClientOrderId::new(cid), position_id.clone());
+            }
+            // A long of 1 the strategy holds.
+            instrument.update_from_state_only_snapshot(Snapshot(&order(
+                "opening",
+                OrderState::active(open("oid-opening", Decimal::ZERO)),
+            )));
+            let _ = instrument.update_from_trade(&fill("oid-opening", Side::Buy, Decimal::ONE));
+            let Some(tracked) = instrument.orders.0.get_mut(&ClientOrderId::new("closing")) else {
+                panic!("the closing order is tracked");
+            };
+            tracked.order.state = closing;
+            let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell, Decimal::TWO));
+            assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
+            let mut copy = state.clone();
+            let event = AccountEvent::new(ExchangeIndex::new(0), answer);
+
+            let applied = state.update_from_account(&event);
+
+            assert_eq!(applied.fills.len(), 1, "{event:?}");
+            assert_eq!(applied.capped, [], "{event:?}");
+            assert_eq!(
+                applied.exited.map(|exited| exited.position_id),
+                Some(position_id.clone()),
+                "{event:?}"
+            );
+            let instrument = state.instruments.instrument_index(&InstrumentIndex::new(0));
+            assert!(
+                !instrument
+                    .orders
+                    .0
+                    .contains_key(&ClientOrderId::new("closing")),
+                "{event:?}"
+            );
+            assert!(instrument.pending_fills.is_empty(), "{event:?}");
+
+            let applied = copy.replay_account(
+                &event,
+                &[(
+                    InstrumentIndex::new(0),
+                    TradeId::new("oid-closing"),
+                    ReduceOnly::Position,
+                )],
+            );
+            assert_eq!(applied.capped.len(), 1, "{event:?}");
+        }
     }
 
     /// A notice, rising risk or not, attributed or not, changes no engine state.

@@ -147,6 +147,30 @@ impl DefaultInstrumentMarketData {
                 .is_none_or(|current| current.close_time < candle.close_time)
     }
 
+    /// Whether `candle`, on an event stamped `time_exchange`, is a bar to count: one
+    /// [`takes_candle`](Self::takes_candle) keeps, or one it drops only because a candle of another
+    /// timeframe closing at the same instant came first.
+    ///
+    /// Both describe trading, and a simulated venue tells for itself what one repeats of the other.
+    /// The candle held counts once however often it is delivered. The other is not held, so it
+    /// counts each time, and the venue leaves out the repeat.
+    pub(crate) fn counts_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
+        self.takes_candle(candle, time_exchange) || self.shadows_candle(candle, time_exchange)
+    }
+
+    /// Whether the candle held keeps `candle` out by closing at the same instant, though the two
+    /// are of different timeframes. A candle that does not say its period is not told apart.
+    fn shadows_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
+        candle.close_time <= time_exchange
+            && self.candle.is_some_and(|current| {
+                current.close_time == candle.close_time
+                    && current
+                        .period
+                        .zip(candle.period)
+                        .is_some_and(|(current, candle)| current != candle)
+            })
+    }
+
     /// Whether processing a trade on an event stamped `time_exchange` keeps it as this
     /// instrument's last traded price: it is newer than the one held. See the [`Processor`] impl.
     pub(crate) fn takes_trade(&self, time_exchange: Timestamp) -> bool {
@@ -321,6 +345,11 @@ static LOOKAHEAD_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// or too wide to quote around the close, in this process. Rate-limits their warning, as
 /// [`LOOKAHEAD_CANDLES_DROPPED`] does.
 static INVALID_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Candles [`DefaultInstrumentMarketData`] dropped because one of another timeframe closing at the
+/// same instant came first, in this process. Rate-limits their warning, as
+/// [`LOOKAHEAD_CANDLES_DROPPED`] does.
+static SHADOWED_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Candles or books after which [`DefaultInstrumentMarketData`] dropped an older L1 book's sides
 /// from its market snapshot, because the candle gave no usable spread and its close fell outside
@@ -632,6 +661,23 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                     }
                     self.candle = Some(*candle);
                     self.warn_if_book_sides_dropped(&event.exchange);
+                } else if self.shadows_candle(candle, event.time_exchange)
+                    && let Some(dropped) = crate::logging::rate_limited(&SHADOWED_CANDLES_DROPPED)
+                {
+                    tracing::warn!(
+                        exchange = %event.exchange,
+                        close_time = %candle.close_time,
+                        period = ?candle.period,
+                        kept = ?self.candle.and_then(|current| current.period),
+                        dropped,
+                        "dropping candle from the market state: one of another timeframe closing \
+                         at the same instant is already held, and this state holds one candle. A \
+                         strategy that needs both must keep them in its own instrument state. A \
+                         simulated venue keeps a state of this kind too, so it also logs this, \
+                         though the venue is still given both and leaves out what one repeats of \
+                         the other. This warning is rate-limited; `dropped` is the running total \
+                         for the process"
+                    );
                 }
             }
             // L2 depth is excluded, not overlooked. Deriving a mid-price from a full book is a real
@@ -842,16 +888,11 @@ mod tests {
 
     /// A candle closing at `close_time` with `close` as its close price.
     fn candle(close_time: Timestamp, close: Decimal) -> DataKind {
-        DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-        })
+        DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1)),
+        )
     }
 
     /// An L1 with a symmetric book, so the volume-weighted mid-price is exactly `price`.
@@ -881,10 +922,7 @@ mod tests {
         let DataKind::Candle(candle) = candle(close_time, close) else {
             unreachable!("`candle` builds a candle")
         };
-        DataKind::Candle(Candle {
-            spread: Some(spread),
-            ..candle
-        })
+        DataKind::Candle(candle.with_spread(Some(spread)))
     }
 
     #[test]

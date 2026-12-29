@@ -788,6 +788,26 @@ pub enum SpotMarginRegime {
     UsEquity(UsEquityMarginConfig),
 }
 
+/// Which rules a [`SpotMarginRegime`] follows, without their configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SpotMarginKind {
+    /// [`SpotMarginRegime::Cross`].
+    Cross,
+    /// [`SpotMarginRegime::UsEquity`].
+    UsEquity,
+}
+
+impl std::fmt::Display for SpotMarginKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cross => "cross margin",
+            Self::UsEquity => "US stock margin",
+        })
+    }
+}
+
 impl From<SpotMarginConfig> for SpotMarginRegime {
     fn from(config: SpotMarginConfig) -> Self {
         Self::Cross(config)
@@ -801,6 +821,14 @@ impl From<UsEquityMarginConfig> for SpotMarginRegime {
 }
 
 impl SpotMarginRegime {
+    /// Which rules the account follows.
+    pub fn kind(&self) -> SpotMarginKind {
+        match self {
+            Self::Cross(_) => SpotMarginKind::Cross,
+            Self::UsEquity(_) => SpotMarginKind::UsEquity,
+        }
+    }
+
     /// The configuration of a [`Cross`](Self::Cross) account, or `None` for any other.
     pub fn cross(&self) -> Option<&SpotMarginConfig> {
         match self {

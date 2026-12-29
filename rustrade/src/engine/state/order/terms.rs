@@ -75,7 +75,8 @@ impl OrderTerms {
 }
 
 /// The engine adopted terms a venue reported for an order it tracks: the order changed at the
-/// venue, other than by an amend the engine sent.
+/// venue, other than by an amend the engine sent and has the answer to. An amend still unanswered
+/// when a cancel sent behind it is refused can show this way, from the lookup of the cancel.
 ///
 /// Emitted as [`EngineOutput::OrderTermsChanged`](crate::engine::EngineOutput::OrderTermsChanged).
 /// `to` may leave the order nothing to fill, in which case the engine stopped tracking it.

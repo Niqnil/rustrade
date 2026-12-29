@@ -315,6 +315,20 @@ impl AccountState {
         self.orders_open.set_queue_ahead(cid, queue_ahead);
     }
 
+    /// Sets what is held against the order resting under `cid`: see [`OpenOrders::set_hold`]. The
+    /// caller moves the balance.
+    ///
+    /// # Panics
+    /// As [`OpenOrders::set_hold`].
+    pub(crate) fn set_hold(
+        &mut self,
+        cid: &ClientOrderId,
+        asset: AssetNameExchange,
+        amount: Decimal,
+    ) {
+        self.orders_open.set_hold(cid, asset, amount);
+    }
+
     /// Counts one more client amend made to the order resting under `cid`: see
     /// [`OpenOrders::count_amend`].
     pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {

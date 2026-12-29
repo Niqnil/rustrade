@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     client::mock::{ClosedSessionPolicy, SessionCalendarConfig, SessionConfig},
+    margin::{SpotMarginKind, SpotMarginLiquidation, SpotMarginRegime},
     market::VenueTradingState,
     notice::{AccountNotice, NoticeKind},
     stock_margin::{MarginBand, MarginEnforcement, MarginSchedule, StockMarginRequirement},
@@ -1025,4 +1026,128 @@ fn an_account_being_liquidated_may_still_borrow_to_close_a_short() {
         &market(&mut venue, spy_name(), Side::Buy, "100"),
         "being liquidated",
     );
+}
+
+/// A cross margin account in dollars, liquidated at a level of 1.1 and called at 1.3.
+fn cross() -> SpotMarginConfig {
+    SpotMarginConfig::new(usd(), d("5"), MarginEffect::Borrow)
+        .unwrap()
+        .with_liquidation(
+            SpotMarginLiquidation::new(d("1.1"), Decimal::ZERO)
+                .unwrap()
+                .with_margin_call(d("1.3"))
+                .unwrap(),
+        )
+        .unwrap()
+}
+
+/// `snapshot`, written to JSON and read back, restored into an account following `regime`.
+fn restore_as(
+    snapshot: serde_json::Value,
+    regime: impl Into<SpotMarginRegime>,
+) -> Result<SimulatedVenue, VenueRestoreError> {
+    let config = config_with("10000", finra())
+        .with_spot_margin(regime)
+        .with_sessions(sessions());
+    SimulatedVenue::from_snapshot(
+        &config,
+        instruments(),
+        serde_json::from_value(snapshot).unwrap(),
+    )
+}
+
+fn json(venue: &SimulatedVenue) -> serde_json::Value {
+    serde_json::to_value(venue.snapshot()).unwrap()
+}
+
+/// [`json`] as a release that did not record the kind of margin account wrote it.
+fn json_without_kind(venue: &SimulatedVenue) -> serde_json::Value {
+    let mut snapshot = json(venue);
+    let removed = snapshot.as_object_mut().unwrap().remove("margin_kind");
+    assert!(removed.is_some());
+    snapshot
+}
+
+/// A cross margin account of 400 SPY at 96 against 30,000 owed, with a margin call outstanding.
+fn called_cross() -> SimulatedVenue {
+    let config = config_with("10000", finra()).with_spot_margin(cross());
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    let events = set_at(&mut venue, spy_name(), "96", time(2));
+    assert_eq!(told(&events), says(NoticeKind::MarginCall, "margin call"));
+    venue
+}
+
+/// Carried on as a cross margin account, the liquidation would sell stock at any margin level.
+#[test]
+fn a_stock_margin_snapshot_is_not_restored_as_a_cross_margin_account() {
+    let venue = waiting_on_a_halt();
+    let error = restore_as(json(&venue), cross()).unwrap_err();
+    assert_eq!(
+        error,
+        VenueRestoreError::MarginKindMismatch {
+            snapshot: SpotMarginKind::UsEquity,
+            config: SpotMarginKind::Cross,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "venue snapshot is of a US stock margin account, but the configuration sets a cross \
+         margin account"
+    );
+    let restored = restore_as(json(&venue), finra().with_enforcement(LIQUIDATE)).unwrap();
+    assert!(restored.liquidation.under_way());
+}
+
+/// Without a [`MarginEnforcement`] the account records no calls or positions, so only the recorded
+/// kind tells.
+#[test]
+fn a_stock_margin_snapshot_without_calls_is_refused_by_its_recorded_kind() {
+    let venue = venue_of(&config_with("10000", finra()));
+    assert!(venue.stock_calls.is_empty());
+    assert_eq!(
+        restore_as(json(&venue), cross()).unwrap_err(),
+        VenueRestoreError::MarginKindMismatch {
+            snapshot: SpotMarginKind::UsEquity,
+            config: SpotMarginKind::Cross,
+        }
+    );
+}
+
+#[test]
+fn a_cross_margin_snapshot_is_not_restored_as_a_stock_margin_account() {
+    let venue = called_cross();
+    assert_eq!(
+        restore_as(json(&venue), finra().with_enforcement(LIQUIDATE)).unwrap_err(),
+        VenueRestoreError::MarginKindMismatch {
+            snapshot: SpotMarginKind::Cross,
+            config: SpotMarginKind::UsEquity,
+        }
+    );
+    let restored = restore_as(json(&venue), cross()).unwrap();
+    assert!(restored.liquidation.margin_called());
+}
+
+#[test]
+fn a_snapshot_that_does_not_say_its_kind_is_refused_only_where_its_calls_show_it() {
+    let mut called = account_at("10000", call(1), "2023-11-15T15:00:00Z");
+    fills(&mut called, spy_name(), Side::Buy, "400");
+    let _ = called.advance_time(at("2023-11-15T20:50:00Z"));
+    assert_eq!(
+        restore_as(json_without_kind(&called), cross()).unwrap_err(),
+        VenueRestoreError::MarginKindMismatch {
+            snapshot: SpotMarginKind::UsEquity,
+            config: SpotMarginKind::Cross,
+        }
+    );
+    let restored = restore_as(
+        json_without_kind(&called),
+        finra().with_enforcement(call(1)),
+    )
+    .unwrap();
+    assert_eq!(restored.stock_calls, called.stock_calls);
+
+    // Nothing in this one says which kind it is of.
+    let restored = restore_as(json_without_kind(&called_cross()), cross()).unwrap();
+    assert!(restored.liquidation.margin_called());
 }

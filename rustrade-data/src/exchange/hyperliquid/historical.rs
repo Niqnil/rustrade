@@ -29,7 +29,8 @@ use super::{Network, info};
 use crate::{
     error::DataError,
     subscription::candle::{
-        Candle, CandleInterval, IntervalStep, close_time_from_open, open_time_from_close,
+        Candle, CandleInterval, IntervalStep, candle_period, close_time_from_open,
+        open_time_from_close,
     },
 };
 use jiff::{SignedDuration, Timestamp};
@@ -451,6 +452,7 @@ fn snapshot_candle_to_candle(
         volume: Some(raw.volume),
         trade_count: Some(raw.num_trades),
         spread: None,
+        period: candle_period(open_time, close_time),
     })
 }
 
@@ -925,6 +927,7 @@ mod tests {
         assert_eq!(candle.low, dec!(44800.0));
         assert_eq!(candle.close, dec!(45250.0));
         assert_eq!(candle.volume, Some(dec!(1234.56)));
+        assert_eq!(candle.period, Some(Duration::from_secs(3600)));
         assert_eq!(candle.trade_count, Some(5000));
     }
 

@@ -65,7 +65,8 @@ impl LocatedShares {
 /// could make disagree with the one the client was told about. A CFD fill is the exception: what
 /// it costs depends on the position it trades against, which can move while the order rests, so
 /// its hold is released and the fill costed afresh (see `SimulatedVenue`'s reserved balances). So
-/// is a fill under a dated fee model whose schedule changed while the order rested.
+/// is a fill under a dated fee model whose schedule changed while the order rested. A resting
+/// option order's hold is restated as the position and the orders before it change.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Reservation {
     /// The asset the order pays with: quote for a buy or a CFD, base for a spot sell.
@@ -680,6 +681,29 @@ impl OpenOrders {
         resting.queue_ahead = queue_ahead;
     }
 
+    /// Sets what is held against the order resting under `cid` to `amount` of `asset`, leaving the
+    /// rest of its reservation. Moves nothing on the book.
+    ///
+    /// # Panics
+    /// If no order rests under `cid`, or nothing was reserved for it, as for a seeded one. The
+    /// caller has just read its reservation off this book, so either is a bug in the venue.
+    pub(crate) fn set_hold(
+        &mut self,
+        cid: &ClientOrderId,
+        asset: AssetNameExchange,
+        amount: Decimal,
+    ) {
+        let reservation = self
+            .by_id
+            .get_mut(cid)
+            .and_then(|resting| resting.reservation.as_mut());
+        let Some(reservation) = reservation else {
+            panic!("OpenOrders set the hold of {cid}, for which nothing is reserved");
+        };
+        reservation.asset = asset;
+        reservation.amount = amount;
+    }
+
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market
     /// order, or a limit order that arrived on a stale market.
     ///
@@ -711,10 +735,39 @@ impl OpenOrders {
     /// Whether any order held on `instrument` is still working after `at`: one that does not retire
     /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
     pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.any_held_past(instrument, at, |_| true)
+    }
+
+    /// [`holds_past`](Self::holds_past), asked only of the orders that arrived before `arrival`.
+    pub(crate) fn holds_past_from_before(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        arrival: Timestamp,
+    ) -> bool {
+        self.any_held_past(instrument, at, |cid| self.arrived_before(cid, arrival))
+    }
+
+    /// Whether any order held on `instrument` that is `counted` is still working after `at`.
+    fn any_held_past(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        counted: impl Fn(&ClientOrderId) -> bool,
+    ) -> bool {
         self.held_on(instrument)
             .iter()
+            .filter(|cid| counted(cid))
             .filter_map(|cid| self.by_id.get(cid))
             .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
+    }
+
+    /// Whether the order held under `cid` arrived before `instant`. A held order cannot be amended,
+    /// so its [`Open::time_exchange`] is when it arrived.
+    pub(crate) fn arrived_before(&self, cid: &ClientOrderId, instant: Timestamp) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| resting.order.state.time_exchange < instant)
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.
