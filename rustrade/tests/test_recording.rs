@@ -58,10 +58,11 @@ use rustrade_data::{
 };
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot,
-    balance::{AssetBalance, Balance},
+    balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate, MarginDetails},
     cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, VenueLatency},
     fee::{FeeModelConfig, PercentageFeeModel},
+    margin_debt::{MarginDebtKind, MarginDebtUpdate},
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, OrderId, StrategyId},
@@ -590,6 +591,23 @@ fn a_drawdown_is_a_fraction_of_the_capital_and_pnl_it_fell_from() {
     assert_eq!((worst.amount, worst.fraction), (dec!(40), None));
 }
 
+/// Of two equal falls in one interval, the one from the lower peak is the larger fraction.
+#[test]
+fn an_interval_with_two_equal_falls_keeps_the_larger_fraction() {
+    let interval = RecordingOptions::default().with_interval(Duration::from_secs(10));
+    for options in [RecordingOptions::default(), interval] {
+        let (engine, ..) = venue(0, 0, &vec![], vec![seed(BTC, dec!(1))]);
+        let options = options.with_capital(usdt(), dec!(100));
+        let mut engine = RecordingEngine::new(engine, options);
+        for (secs, price) in [(1, dec!(90)), (2, dec!(120)), (3, dec!(110))] {
+            engine.process(EngineEvent::Market(market((secs, BTC, price))));
+        }
+        let (_, recording) = engine.finish();
+        let worst = recording.max_drawdown(usdt()).unwrap();
+        assert_eq!((worst.amount, worst.fraction), (dec!(10), Some(dec!(0.1))));
+    }
+}
+
 /// The opening balance is the capital only when it is all the account had.
 #[test]
 fn the_opening_balance_is_no_capital_beside_other_holdings_or_debt() {
@@ -911,6 +929,86 @@ fn a_balance_known_beforehand_is_recorded_from_the_start() {
     assert_eq!(recording.capital(usdt()), Some(dec!(500)));
 }
 
+/// A venue can restate a balance in part, or only its debt, and each is a change to record.
+#[test]
+fn a_partial_balance_and_a_debt_are_recorded() {
+    let (engine, ..) = venue(0, 0, &vec![], vec![]);
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(account_snapshot(vec![balance(0, usdt(), dec!(500))]));
+    let (free, locked) = (dec!(300), dec!(100));
+    let update = AssetBalanceUpdate::new(usdt(), BalanceUpdate { free, locked }, at(1));
+    engine.process(account(AccountEventKind::BalanceStreamUpdate(Snapshot(
+        update,
+    ))));
+    let debt = MarginDetails::new(dec!(50), dec!(2));
+    engine.process(account(AccountEventKind::MarginDebt(
+        MarginDebtUpdate::new(
+            usdt(),
+            None,
+            debt,
+            MarginDebtKind::Borrow,
+            "BORROW".into(),
+            at(2),
+        ),
+    )));
+    let (_, recording) = engine.finish();
+    let samples = recording.balances.iter();
+    let samples = samples.map(|s| (s.time, s.balance.total, s.balance.free, s.balance.margin));
+    assert_eq!(
+        samples.collect::<Vec<_>>(),
+        [
+            (at(0), dec!(500), dec!(500), None),
+            (at(1), dec!(400), free, None),
+            (at(2), dec!(400), free, Some(debt)),
+        ]
+    );
+}
+
+/// A bar at the price of the last one changes nothing, so it adds no sample.
+#[test]
+fn a_repeated_price_adds_no_sample() {
+    let mut engine = seeded(BTC, dec!(1));
+    for (secs, price) in [(1, dec!(103)), (2, dec!(103)), (3, dec!(104))] {
+        engine.process(EngineEvent::Market(market((secs, BTC, price))));
+    }
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    let samples = samples.iter().map(|s| (s.time, s.price));
+    assert_eq!(
+        samples.collect::<Vec<_>>(),
+        [
+            (at(0), None),
+            (at(1), Some(dec!(103))),
+            (at(3), Some(dec!(104)))
+        ]
+    );
+    let totals = recording.pnl.iter().map(|s| s.time);
+    assert_eq!(totals.collect::<Vec<_>>(), [at(0), at(1), at(3)]);
+}
+
+/// Daily data can reach back before the Unix epoch, where times are negative.
+#[test]
+fn a_run_before_1970_is_recorded() {
+    let (engine, ..) = venue(-5, 0, &vec![], vec![seed(BTC, dec!(1))]);
+    let options = RecordingOptions::default().with_interval(Duration::from_secs(2));
+    let mut engine = RecordingEngine::new(engine, options);
+    for (secs, price) in [(-4, dec!(101)), (-3, dec!(102)), (-2, dec!(103))] {
+        engine.process(EngineEvent::Market(market((secs, BTC, price))));
+    }
+    let (_, recording) = engine.finish();
+    assert_eq!((recording.time_start, recording.time_end), (at(-5), at(-2)));
+    let samples = of(&recording, BTC);
+    let samples = samples.iter().map(|s| (s.time, s.net.low, s.net.close));
+    assert_eq!(
+        samples.collect::<Vec<_>>(),
+        [
+            // Two instants each: after -6 up to -4, and after -4 up to -2.
+            (at(-4), dec!(0), dec!(1)),
+            (at(-2), dec!(2), dec!(3)),
+        ]
+    );
+}
+
 /// A buy whose fee, in the asset bought, takes all of it opens no position, and still costs the fee.
 #[test]
 fn a_fee_that_takes_the_whole_fill_is_a_loss() {
@@ -1024,6 +1122,33 @@ fn a_cash_flow_is_recorded_and_an_instruments_is_carry() {
             if amount == dec!(-7) && instrument == InstrumentIndex::new(BTC)
     ));
     assert_eq!(flows[1], (dec!(-50), CashFlowRouted::Account));
+}
+
+/// What a position was paid in carry stays apart from what it realised after it closes.
+#[test]
+fn carry_is_kept_once_the_position_closes() {
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(cash_flow(2, Some(BTC), dec!(-7)));
+    engine.process(account(AccountEventKind::Trade(Trade::new(
+        TradeId::new("fill"),
+        OrderId::new("order"),
+        InstrumentIndex::new(BTC),
+        StrategyId::new("plan"),
+        at(3),
+        Side::Sell,
+        dec!(110),
+        dec!(1),
+        None,
+        AssetFees::new(usdt(), dec!(0), Some(dec!(0))),
+    ))));
+    let (_, recording) = engine.finish();
+    let last = of(&recording, BTC).last().copied().unwrap();
+    assert_eq!((last.time, last.quantity), (at(3), dec!(0)));
+    assert_eq!(
+        (last.realised, last.carry, last.net.close),
+        (dec!(10), dec!(-7), dec!(3))
+    );
 }
 
 /// The documented limit: until the next bar, the split position is valued at the price before the

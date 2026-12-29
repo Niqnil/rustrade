@@ -207,7 +207,8 @@ impl RangeTrack {
             peak,
         };
         let Some(held) = held else { return now };
-        let worst = if held.drawdown > drawdown { held } else { now };
+        // Of two equal falls the first is from the lower peak, and so the larger as a fraction.
+        let worst = if held.drawdown >= drawdown { held } else { now };
         PnlRange {
             close: value,
             high: held.high.max(value),
