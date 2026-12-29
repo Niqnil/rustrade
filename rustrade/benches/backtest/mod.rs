@@ -30,6 +30,7 @@ use rustrade::{
     },
     error::RustradeError,
     execution::builder::{ExecutionBuild, ExecutionBuilder},
+    recording::RecordingOptions,
     risk::DefaultRiskManager,
     statistic::{summary::TradingSummary, time::Daily},
     strategy::{
@@ -229,22 +230,28 @@ fn bench_backtest(
     group.sample_size(50);
     group.throughput(Throughput::Elements(1));
 
-    group.bench_function("Single", |b| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    let recorded = Arc::new(
+        BacktestArgsConstant::clone(args_constant.as_ref())
+            .with_recording(RecordingOptions::default()),
+    );
+    for (name, args_constant) in [("Single", args_constant), ("SingleRecorded", recorded)] {
+        group.bench_function(name, |b| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
 
-        b.iter_batched(
-            || (Arc::clone(&args_constant), args_dynamic.clone()),
-            |(constant, dynamic)| {
-                rt.block_on(
-                    async move { backtest::backtest(constant, dynamic).await.unwrap().summary },
-                )
-            },
-            criterion::BatchSize::SmallInput,
-        );
-    });
+            b.iter_batched(
+                || (Arc::clone(&args_constant), args_dynamic.clone()),
+                |(constant, dynamic)| {
+                    rt.block_on(async move {
+                        backtest::backtest(constant, dynamic).await.unwrap().summary
+                    })
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+    }
 
     group.finish();
 }

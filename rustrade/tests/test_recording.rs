@@ -19,7 +19,8 @@ use rustrade::{
     },
     engine::{
         Engine, Processor,
-        clock::HistoricalClock,
+        clock::{EngineClock, HistoricalClock},
+        command::Command,
         execution_tx::MultiExchangeTxMap,
         in_flight::InFlightDeadlines,
         run::async_run,
@@ -30,7 +31,7 @@ use rustrade::{
             instrument::{
                 CashFlowRouted, data::DefaultInstrumentMarketData, filter::InstrumentFilter,
             },
-            position::PositionSeed,
+            position::{OmsMode, PositionSeed},
             trading::TradingState,
         },
     },
@@ -65,7 +66,7 @@ use rustrade_execution::{
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
     order::{
         OrderKey, OrderKind, TimeInForce,
-        id::{ClientOrderId, OrderId, StrategyId},
+        id::{ClientOrderId, OrderId, PositionId, StrategyId},
         request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
     },
     trade::{AssetFees, Trade, TradeId},
@@ -86,7 +87,7 @@ use rustrade_instrument::{
     },
     test_utils::instrument,
 };
-use rustrade_integration::collection::snapshot::Snapshot;
+use rustrade_integration::collection::{one_or_many::OneOrMany, snapshot::Snapshot};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -425,9 +426,15 @@ fn several_instruments() -> (Bars, Orders) {
     (bars, orders)
 }
 
-/// `(close, high, low, drawdown, peak)`.
+/// `(close, high, low, drawdown, drawdown_peak)`.
 fn figures(net: PnlRange) -> [Decimal; 5] {
-    [net.close, net.high, net.low, net.drawdown, net.peak]
+    [
+        net.close,
+        net.high,
+        net.low,
+        net.drawdown,
+        net.drawdown_peak,
+    ]
 }
 
 fn of(recording: &Recording, instrument: usize) -> Vec<PositionSample> {
@@ -599,7 +606,8 @@ fn an_interval_with_two_equal_falls_keeps_the_larger_fraction() {
         let (engine, ..) = venue(0, 0, &vec![], vec![seed(BTC, dec!(1))]);
         let options = options.with_capital(usdt(), dec!(100));
         let mut engine = RecordingEngine::new(engine, options);
-        for (secs, price) in [(1, dec!(90)), (2, dec!(120)), (3, dec!(110))] {
+        let prices = [dec!(100), dec!(90), dec!(120), dec!(110)];
+        for (secs, price) in (1..).zip(prices) {
             engine.process(EngineEvent::Market(market((secs, BTC, price))));
         }
         let (_, recording) = engine.finish();
@@ -744,6 +752,50 @@ fn stepped(latency_ms: u64, bars: &Bars, orders: &Orders) -> Recording {
     recorder.finish()
 }
 
+/// The documented limit: an order sent after a step and not settled is filled when it was sent, but
+/// the engine is next read at the following step. Settled, both are at that instant.
+#[test]
+fn an_action_is_sampled_when_it_is_settled() {
+    for settled in [true, false] {
+        let (mut engine, clock, venues) = venue(1, 0, &vec![], vec![]);
+        let mut stepper = SimStepper::<DataKind>::new(venues, clock).unwrap();
+        let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
+        let bar = EngineEvent::Market(market((1, BTC, dec!(100))));
+        let audits = stepper.step(&mut engine, at(1), [bar]).unwrap();
+        recorder.record(&engine, &audits);
+
+        engine.action(&Command::SendOpenRequests(OneOrMany::One(
+            OrderRequestOpen {
+                key: OrderKey {
+                    exchange: ExchangeIndex::new(0),
+                    instrument: InstrumentIndex::new(BTC),
+                    strategy: StrategyId::new("plan"),
+                    cid: ClientOrderId::new("by-hand"),
+                },
+                state: RequestOpen::new(
+                    Side::Buy,
+                    None,
+                    dec!(2),
+                    OrderKind::Market,
+                    TimeInForce::ImmediateOrCancel,
+                ),
+            },
+        )));
+        if settled {
+            let audits = stepper.settle(&mut engine).unwrap();
+            recorder.record(&engine, &audits);
+        }
+        let bar = EngineEvent::Market(market((2, BTC, dec!(110))));
+        let audits = stepper.step(&mut engine, at(2), [bar]).unwrap();
+        recorder.record(&engine, &audits);
+
+        let recording = recorder.finish();
+        assert_eq!(recording.fills[0].trade.time_exchange, at(1));
+        let sampled = of(&recording, BTC)[0].time;
+        assert_eq!(sampled, if settled { at(1) } else { at(2) });
+    }
+}
+
 /// The two hooks read the engine at different moments: one before each later event, the other after
 /// each call. They must find the same instants.
 #[test]
@@ -813,6 +865,52 @@ fn a_recording_survives_json() {
     assert_eq!(serde_json::from_str::<Recording>(&json).unwrap(), recording);
 }
 
+/// A stored recording outlives the version that wrote it. This is one of format 1, by hand: it must
+/// go on loading, and a change to a field's name fails here.
+#[test]
+fn a_stored_recording_of_format_1_loads_and_a_newer_one_is_refused() {
+    let range = serde_json::json!({
+        "close": "1", "high": "2", "low": "-1", "drawdown": "3", "drawdown_peak": "2"
+    });
+    let time = "2026-01-02T03:04:05Z";
+    let balance = serde_json::json!({
+        "time": time, "asset": 0, "balance": { "total": "100", "free": "90" }
+    });
+    let mut stored = serde_json::json!({
+        "format": 1,
+        "time_start": time,
+        "time_end": time,
+        "options": { "interval": { "secs": 60, "nanos": 0 }, "capital": [[0, "7"], [0, "50"]] },
+        "exchanges": ["binance_spot"],
+        "assets": [],
+        "instruments": [],
+        "opening_balances": [balance],
+        "opened_with_positions": false,
+        "opening_pnl": [{ "asset": 0, "net": "-8" }],
+        "fills": [],
+        "exits": [],
+        "cash_flows": [],
+        "balances": [balance],
+        "positions": [{
+            "time": time, "instrument": 0, "quantity": "2", "price": "10", "realised": "1",
+            "carry": "0", "unrealised": null, "net": range
+        }],
+        "pnl": [{ "time": time, "asset": 0, "net": range, "unvalued": true }]
+    });
+    let recording = serde_json::from_value::<Recording>(stored.clone()).unwrap();
+    // 3 of the 50 it opened with and the 10 it had made since.
+    let worst = recording.max_drawdown(AssetIndex(0)).unwrap();
+    assert_eq!((worst.amount, worst.fraction), (dec!(3), Some(dec!(0.05))));
+    assert_eq!(serde_json::to_value(&recording).unwrap(), stored);
+
+    stored["format"] = (RECORDING_FORMAT + 1).into();
+    let refused = serde_json::from_value::<Recording>(stored).unwrap_err();
+    assert!(
+        refused.to_string().contains("format 2 is newer"),
+        "{refused}"
+    );
+}
+
 /// `quantity` of `instrument`, long from 100.
 fn seed(instrument: usize, quantity: Decimal) -> PositionSeed {
     let name = instruments().instruments()[instrument]
@@ -841,13 +939,44 @@ fn account(
     }))
 }
 
+/// A btc trade free of fees.
+fn fill(
+    id: &str,
+    secs: i64,
+    side: Side,
+    quantity: Decimal,
+    price: Decimal,
+) -> EngineEvent<DataKind> {
+    account(AccountEventKind::Trade(Trade::new(
+        TradeId::new(id),
+        OrderId::new(id),
+        InstrumentIndex::new(BTC),
+        StrategyId::new("plan"),
+        at(secs),
+        side,
+        price,
+        quantity,
+        None,
+        AssetFees::new(usdt(), dec!(0), Some(dec!(0))),
+    )))
+}
+
 fn cash_flow(secs: i64, instrument: Option<usize>, amount: Decimal) -> EngineEvent<DataKind> {
+    cash_flow_in(usdt(), secs, instrument, amount)
+}
+
+fn cash_flow_in(
+    asset: AssetIndex,
+    secs: i64,
+    instrument: Option<usize>,
+    amount: Decimal,
+) -> EngineEvent<DataKind> {
     account(AccountEventKind::CashFlow(CashFlow::new(
         CashFlowKind::Funding {
             rate: None,
             position_quantity: None,
         },
-        usdt(),
+        asset,
         amount,
         instrument.map(InstrumentIndex::new),
         at(secs),
@@ -986,6 +1115,68 @@ fn a_repeated_price_adds_no_sample() {
     assert_eq!(totals.collect::<Vec<_>>(), [at(0), at(1), at(3)]);
 }
 
+/// A figure too large for a `Decimal` keeps the last one, and is warned of once however long it lasts,
+/// then again if it comes back.
+#[test]
+fn a_figure_that_does_not_fit_keeps_the_last_and_warns_once() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .finish();
+    let recording = tracing::subscriber::with_default(subscriber, || {
+        let seeds = vec![
+            seed(BTC, dec!(10)),
+            seed(ETH, dec!(1)),
+            seed(SPX, dec!(0.1)),
+        ];
+        let (engine, ..) = venue(0, 0, &vec![], seeds);
+        let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+        // Each of these fits, and ten btc at it do not.
+        let huge = Decimal::MAX / dec!(2);
+        for (secs, btc) in (1..).zip([dec!(100), huge, huge, dec!(101), huge]) {
+            engine.process(EngineEvent::Market(market((secs, BTC, btc))));
+        }
+        // Two that fit, whose sum does not.
+        for secs in 6..=7 {
+            let price = Decimal::MAX - Decimal::from(secs * 100);
+            engine.process(EngineEvent::Market(market((secs, ETH, price))));
+            engine.process(EngineEvent::Market(market((secs, SPX, price))));
+        }
+        // It fits again, and then does not.
+        engine.process(EngineEvent::Market(market((8, SPX, dec!(100)))));
+        engine.process(EngineEvent::Market(market((9, SPX, Decimal::MAX))));
+        engine.finish().1
+    });
+
+    let btc = of(&recording, BTC);
+    let btc = btc.iter().map(|s| (s.time, s.net.close));
+    assert_eq!(
+        btc.collect::<Vec<_>>(),
+        [(at(0), dec!(0)), (at(1), dec!(0)), (at(4), dec!(10))]
+    );
+    assert_eq!(of(&recording, ETH).last().unwrap().time, at(7));
+    let totals = recording.pnl.iter().map(|s| s.time);
+    assert_eq!(totals.collect::<Vec<_>>(), [at(0), at(1), at(4), at(8)]);
+
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let warned = |text| log.lines().filter(|line| line.contains(text)).count();
+    assert_eq!(warned("Recorder cannot represent an instrument's PnL"), 2);
+    assert_eq!(warned("Recorder cannot represent the total PnL"), 2);
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Daily data can reach back before the Unix epoch, where times are negative.
 #[test]
 fn a_run_before_1970_is_recorded() {
@@ -1067,6 +1258,17 @@ fn an_expiry_is_recorded_at_the_instruments_expiry() {
     assert_eq!(recording.capital(usdt()), None);
 }
 
+/// An expiry with nothing to settle leaves the engine's clock where it was, and so the recording.
+#[test]
+fn an_expiry_that_settles_nothing_moves_no_time() {
+    let (engine, ..) = venue(0, 0, &vec![], vec![]);
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(EngineEvent::ContractExpiry(InstrumentIndex::new(CALL)));
+    let (engine, recording) = engine.finish();
+    assert_eq!((engine.clock.time(), recording.time_end), (at(1), at(1)));
+}
+
 /// Nothing is converted, so each quote asset has its own total, and its own peak to fall from: what
 /// its own positions were worth when the recording began, here one second into the run.
 #[test]
@@ -1084,7 +1286,15 @@ fn each_quote_asset_is_totalled_apart() {
 
     let btc = instruments().instruments()[ETH_BTC].value.underlying.quote;
     let totals = recording.pnl.iter();
-    let totals = totals.map(|s| (s.time, s.asset, s.net.close, s.net.drawdown, s.net.peak));
+    let totals = totals.map(|s| {
+        (
+            s.time,
+            s.asset,
+            s.net.close,
+            s.net.drawdown,
+            s.net.drawdown_peak,
+        )
+    });
     assert_eq!(
         totals.collect::<Vec<_>>(),
         [
@@ -1097,6 +1307,120 @@ fn each_quote_asset_is_totalled_apart() {
     );
     let worst = |asset| recording.max_drawdown(asset).unwrap().amount;
     assert_eq!((worst(usdt()), worst(btc)), (dec!(6), dec!(3)));
+    let opening = recording.opening_pnl.iter().map(|pnl| (pnl.asset, pnl.net));
+    assert_eq!(
+        opening.collect::<Vec<_>>(),
+        [(usdt(), dec!(10)), (btc, dec!(-3))]
+    );
+}
+
+/// What a position gained or lost before the recording is not known until its first price in it, and
+/// is no part of the run: a fall is measured from there, at the first instant and at a later one,
+/// for the instrument and for the total.
+#[test]
+fn a_held_positions_first_price_is_no_drawdown() {
+    for first in [0, 1] {
+        let seeds = vec![seed(BTC, dec!(1)).with_carry(dec!(-5)), seed(ETH, dec!(1))];
+        let (engine, ..) = venue(0, 0, &vec![], seeds);
+        let options = RecordingOptions::default().with_capital(usdt(), dec!(1000));
+        let mut engine = RecordingEngine::new(engine, options);
+        for bar in [
+            (first, BTC, dec!(80)),
+            // A fall of the total before the other position has a price.
+            (2, BTC, dec!(75)),
+            (3, ETH, dec!(70)),
+            (4, ETH, dec!(60)),
+        ] {
+            engine.process(EngineEvent::Market(market(bar)));
+        }
+        let (_, recording) = engine.finish();
+        let falls = |samples: &[PositionSample]| {
+            let last = samples.last().unwrap();
+            (last.net.drawdown, last.net.drawdown_peak)
+        };
+        assert_eq!(falls(&of(&recording, BTC)), (dec!(5), dec!(-25)));
+        assert_eq!(falls(&of(&recording, ETH)), (dec!(10), dec!(-30)));
+        assert_eq!(recording.opening_pnl[0].net, dec!(-55));
+        let worst = recording.max_drawdown(usdt()).unwrap();
+        assert_eq!(
+            (worst.amount, worst.fraction),
+            (dec!(15), Some(dec!(0.015)))
+        );
+    }
+}
+
+/// The balance an account opened with already holds what it had made by then.
+#[test]
+fn pnl_made_before_the_recording_is_not_counted_beside_the_capital() {
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(fill("sold", 2, Side::Sell, dec!(1), dec!(200)));
+    engine.process(account_snapshot(vec![balance(2, usdt(), dec!(1_100))]));
+    let (engine, _) = engine.finish();
+
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(fill("bought", 3, Side::Buy, dec!(1), dec!(100)));
+    engine.process(EngineEvent::Market(market((4, BTC, dec!(50)))));
+    let (_, recording) = engine.finish();
+    assert_eq!(recording.opening_pnl[0].net, dec!(100));
+    let worst = recording.max_drawdown(usdt()).unwrap();
+    assert_eq!(
+        (worst.amount, worst.fraction),
+        (dec!(50), Some(dec!(50) / dec!(1_100)))
+    );
+}
+
+/// Nothing fell, so the range is measured from the last and highest value.
+#[test]
+fn an_interval_that_only_rose_has_its_high_as_the_peak() {
+    let (mut engine, ..) = venue(0, 0, &vec![], vec![seed(BTC, dec!(1))]);
+    engine.process(EngineEvent::Market(market((0, BTC, dec!(100)))));
+    let options = RecordingOptions::default().with_interval(Duration::from_secs(10));
+    let mut engine = RecordingEngine::new(engine, options);
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(110)))));
+    engine.process(EngineEvent::Market(market((2, BTC, dec!(120)))));
+    let (_, recording) = engine.finish();
+    assert_eq!(
+        figures(recording.pnl.last().unwrap().net),
+        [dec!(20), dec!(20), dec!(10), dec!(0), dec!(20)]
+    );
+}
+
+/// The total is marked when any instant of its interval left a position out, not only the last.
+#[test]
+fn an_interval_with_an_unvalued_instant_is_marked() {
+    let seeds = vec![seed(BTC, dec!(1)), seed(ETH, dec!(1))];
+    let (engine, ..) = venue(0, 0, &vec![], seeds);
+    let options = RecordingOptions::default().with_interval(Duration::from_secs(10));
+    let mut engine = RecordingEngine::new(engine, options);
+    for bar in [
+        (1, ETH, dec!(100)),
+        (2, BTC, dec!(100)),
+        (11, ETH, dec!(101)),
+    ] {
+        engine.process(EngineEvent::Market(market(bar)));
+    }
+    let (_, recording) = engine.finish();
+    let changed = recording
+        .positions
+        .iter()
+        .map(|s| (s.time, s.instrument.index()));
+    assert_eq!(
+        changed.collect::<Vec<_>>(),
+        [
+            (at(0), BTC),
+            (at(0), ETH),
+            // In time order, not the instruments'.
+            (at(1), ETH),
+            (at(2), BTC),
+            (at(11), ETH),
+        ]
+    );
+    let marked = recording.pnl.iter().map(|s| (s.time, s.unvalued));
+    assert_eq!(
+        marked.collect::<Vec<_>>(),
+        [(at(0), true), (at(2), true), (at(11), false)]
+    );
 }
 
 #[test]
@@ -1112,6 +1436,8 @@ fn a_cash_flow_is_recorded_and_an_instruments_is_carry() {
         (last.time, last.carry, last.net.close),
         (at(2), dec!(-7), dec!(-7))
     );
+    let applied = recording.cash_flows.iter().map(|recorded| recorded.time);
+    assert_eq!(applied.collect::<Vec<_>>(), [at(2), at(3)]);
     let flows = recording.cash_flows.iter();
     let flows = flows.map(|recorded| (recorded.flow.amount, recorded.routed));
     let flows = flows.collect::<Vec<_>>();
@@ -1130,24 +1456,98 @@ fn carry_is_kept_once_the_position_closes() {
     let mut engine = seeded(BTC, dec!(1));
     engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
     engine.process(cash_flow(2, Some(BTC), dec!(-7)));
-    engine.process(account(AccountEventKind::Trade(Trade::new(
-        TradeId::new("fill"),
-        OrderId::new("order"),
-        InstrumentIndex::new(BTC),
-        StrategyId::new("plan"),
-        at(3),
-        Side::Sell,
-        dec!(110),
-        dec!(1),
-        None,
-        AssetFees::new(usdt(), dec!(0), Some(dec!(0))),
-    ))));
+    engine.process(fill("sold", 3, Side::Sell, dec!(1), dec!(110)));
     let (_, recording) = engine.finish();
     let last = of(&recording, BTC).last().copied().unwrap();
     assert_eq!((last.time, last.quantity), (at(3), dec!(0)));
     assert_eq!(
         (last.realised, last.carry, last.net.close),
         (dec!(10), dec!(-7), dec!(3))
+    );
+}
+
+/// Carry in the base asset is worth what the asset is, and stays at the price the position closed at.
+#[test]
+fn carry_in_the_base_asset_moves_with_the_price() {
+    let btc = instruments().instruments()[BTC].value.underlying.base;
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(cash_flow_in(btc, 2, Some(BTC), dec!(-0.01)));
+    engine.process(EngineEvent::Market(market((3, BTC, dec!(200)))));
+    engine.process(fill("sold", 4, Side::Sell, dec!(1), dec!(300)));
+    engine.process(EngineEvent::Market(market((5, BTC, dec!(400)))));
+    let (engine, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    let samples = samples.iter().skip(1);
+    assert_eq!(
+        samples
+            .map(|s| (s.time, s.carry, s.net.close))
+            .collect::<Vec<_>>(),
+        [
+            (at(1), dec!(0), dec!(0)),
+            (at(2), dec!(-1), dec!(-1)),
+            (at(3), dec!(-2), dec!(98)),
+            (at(4), dec!(-3), dec!(197)),
+        ]
+    );
+    let state = engine
+        .state
+        .instruments
+        .instrument_index(&InstrumentIndex::new(BTC));
+    assert_eq!(state.tear_sheet.pnl_returns.pnl_raw, dec!(197));
+}
+
+/// One sale that closes a long and opens a short is one sample, of what both leave.
+#[test]
+fn a_flip_realises_the_old_position_and_values_the_new_one() {
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(fill("flip", 2, Side::Sell, dec!(3), dec!(110)));
+    engine.process(EngineEvent::Market(market((3, BTC, dec!(105)))));
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    let samples = samples.iter().skip(2);
+    assert_eq!(
+        samples
+            .map(|s| (s.time, s.quantity, s.realised, s.unrealised))
+            .collect::<Vec<_>>(),
+        [
+            // Still marked at the last bar's 100 when the short opens at 110.
+            (at(2), dec!(-2), dec!(10), Some(dec!(20))),
+            (at(3), dec!(-2), dec!(10), Some(dec!(10))),
+        ]
+    );
+}
+
+/// Positions held at once are summed. A price that moves one as far up as the other down changes no
+/// figure, so it adds no sample.
+#[test]
+fn a_hedge_is_the_sum_of_its_positions() {
+    let long = seed(BTC, dec!(1)).with_position_id(PositionId::new("long"));
+    let mut short = seed(BTC, dec!(1)).with_position_id(PositionId::new("short"));
+    short.side = Side::Sell;
+    let (mut engine, ..) = venue(0, 0, &vec![], vec![]);
+    engine.state = EngineStateBuilder::new(&instruments(), DefaultGlobalData, |_| {
+        DefaultInstrumentMarketData::default()
+    })
+    .time_engine_start(at(0))
+    .oms_mode(OmsMode::Hedging)
+    .positions(vec![long, short])
+    .build();
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(103)))));
+    engine.process(EngineEvent::Market(market((2, BTC, dec!(107)))));
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    let samples = samples
+        .iter()
+        .map(|s| (s.time, s.quantity, s.price, s.unrealised));
+    assert_eq!(
+        samples.collect::<Vec<_>>(),
+        [
+            (at(0), dec!(0), None, None),
+            (at(1), dec!(0), Some(dec!(103)), Some(dec!(0))),
+        ]
     );
 }
 

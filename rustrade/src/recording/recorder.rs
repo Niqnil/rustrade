@@ -8,8 +8,8 @@
 //! 3. [`Recorder::advance`] moves to a later instant, writing what the last one changed.
 
 use super::{
-    BalanceSample, CashFlowRecorded, PnlRange, PnlSample, PositionSample, RECORDING_FORMAT,
-    Recording, RecordingOptions,
+    BalanceSample, OpeningPnl, PnlRange, PnlSample, PositionSample, RECORDING_FORMAT,
+    RecordedCashFlow, Recording, RecordingOptions,
 };
 use crate::{
     EngineEvent,
@@ -72,6 +72,8 @@ pub struct Recorder {
     /// The instruments read at `instant`, to compare with what was written.
     fresh: DirtySet,
     quotes: Vec<QuoteTrack>,
+    /// The instruments with a held sample.
+    holding: Vec<usize>,
     /// The interval the held samples are in.
     interval: Option<i128>,
 }
@@ -85,6 +87,14 @@ struct InstrumentTrack {
     value: PositionValue,
     /// As of the last instant advanced past.
     written: PositionValue,
+    /// `written`'s [`PositionValue::net`], and before anything is written what it opened with.
+    written_net: Decimal,
+    /// Whether it opened with a position that has had no price yet.
+    unvalued_opening: bool,
+    /// Whether it is in its quote's [`QuoteTrack::instruments`].
+    listed: bool,
+    /// Whether its last reading could not be represented, which is warned of once.
+    unreadable: bool,
     range: RangeTrack,
     held: Option<PositionSample>,
 }
@@ -97,6 +107,10 @@ struct QuoteTrack {
     instruments: Vec<usize>,
     /// Whether one of them changed at the instant being written.
     changed: bool,
+    /// What they opened with: see [`OpeningPnl::net`].
+    opening: Decimal,
+    /// Whether its last total could not be represented, which is warned of once.
+    unreadable: bool,
     range: RangeTrack,
     held: Option<PnlSample>,
 }
@@ -192,6 +206,11 @@ struct RangeTrack {
 }
 
 impl RangeTrack {
+    /// Take a change in value of `by` as no gain or fall.
+    fn shift(&mut self, by: Decimal) {
+        self.peak = self.peak.map(|peak| peak.saturating_add(by));
+    }
+
     /// Take the next `value`, giving the range of the interval so far: `held`'s, when there is one,
     /// with it added.
     fn take(&mut self, value: Decimal, held: Option<PnlRange>) -> PnlRange {
@@ -204,17 +223,22 @@ impl RangeTrack {
             high: value,
             low: value,
             drawdown,
-            peak,
+            drawdown_peak: peak,
         };
         let Some(held) = held else { return now };
         // Of two equal falls the first is from the lower peak, and so the larger as a fraction.
-        let worst = if held.drawdown >= drawdown { held } else { now };
+        let fell = !held.drawdown.is_zero();
+        let worst = if fell && held.drawdown >= drawdown {
+            held
+        } else {
+            now
+        };
         PnlRange {
             close: value,
             high: held.high.max(value),
             low: held.low.min(value),
             drawdown: worst.drawdown,
-            peak: worst.peak,
+            drawdown_peak: worst.drawdown_peak,
         }
     }
 }
@@ -297,6 +321,8 @@ impl Recorder {
                             asset,
                             instruments: Vec::new(),
                             changed: false,
+                            opening: Decimal::ZERO,
+                            unreadable: false,
                             range: RangeTrack::default(),
                             held: None,
                         });
@@ -306,6 +332,10 @@ impl Recorder {
                     quote,
                     value: PositionValue::FLAT,
                     written: PositionValue::FLAT,
+                    written_net: Decimal::ZERO,
+                    unvalued_opening: false,
+                    listed: false,
+                    unreadable: false,
                     range: RangeTrack::default(),
                     held: None,
                 }
@@ -339,6 +369,7 @@ impl Recorder {
             fresh: DirtySet::none(instruments.len()),
             instruments: tracks,
             quotes,
+            holding: Vec::new(),
             interval: None,
             recording: Recording {
                 format: RECORDING_FORMAT,
@@ -350,6 +381,7 @@ impl Recorder {
                 instruments,
                 opening_balances,
                 opened_with_positions,
+                opening_pnl: Vec::new(),
                 fills: Vec::new(),
                 exits: Vec::new(),
                 cash_flows: Vec::new(),
@@ -361,16 +393,16 @@ impl Recorder {
         // What a drawdown is first measured from.
         recorder.read(state);
         for track in &mut recorder.instruments {
-            track.range.peak = track.value.net();
+            // Checked when it was read.
+            let net = track.value.net().unwrap_or_default();
+            track.range.peak = Some(net);
+            track.written_net = net;
+            track.unvalued_opening = track.value.unrealised.is_none();
+            let quote = &mut recorder.quotes[track.quote];
+            quote.opening = quote.opening.saturating_add(net);
         }
-        for (index, quote) in recorder.quotes.iter_mut().enumerate() {
-            let opening = recorder
-                .instruments
-                .iter()
-                .filter(|track| track.quote == index)
-                .filter_map(|track| track.value.net())
-                .try_fold(Decimal::ZERO, Decimal::checked_add);
-            quote.range.peak = opening;
+        for quote in &mut recorder.quotes {
+            quote.range.peak = Some(quote.opening);
         }
         recorder
     }
@@ -382,8 +414,22 @@ impl Recorder {
     /// engine as it stands now, and written at the engine clock's instant. Several calls at one
     /// instant, such as a step and the settles after it, give one sample, of the last.
     ///
-    /// With a venue latency, one step can deliver account events of several instants. Each fill
-    /// keeps its own time, and the PnL and balances are sampled once, at the step's.
+    /// A call can deliver account events of instants before its own: with a venue latency, for an
+    /// order sent after the last call and not booked with
+    /// [`settle`](crate::execution::sim::SimStepper::settle), for an order that expired, or for a
+    /// fill against a venue event between two steps. Each fill keeps its own time, but the engine
+    /// is read once, after them all, so the PnL, balances and cash flows are dated at the call's
+    /// instant. Settle after acting, and record that call, to have an action's fills sampled when
+    /// they happened.
+    ///
+    /// Nothing checks the order of calls. The fills, exits and cash flows of audits not passed are
+    /// missing, those passed twice are there twice, and the PnL and balances they changed are read
+    /// only when a later event concerns the same instrument or asset.
+    ///
+    /// # Panics
+    ///
+    /// May panic if `engine` has fewer instruments or assets than the one given to
+    /// [`new`](Self::new). With any other engine but that one the recording is meaningless.
     pub fn record<GlobalData, InstrumentData, Strategy, Risk, OnTradingDisabled, OnDisconnect>(
         &mut self,
         engine: &SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
@@ -406,12 +452,14 @@ impl Recorder {
         self.write_instant();
         self.write_interval();
         self.recording.time_end = self.instant;
+        let quotes = self.quotes.iter();
+        self.recording.opening_pnl = quotes
+            .map(|quote| OpeningPnl {
+                asset: quote.asset,
+                net: quote.opening,
+            })
+            .collect();
         self.recording
-    }
-
-    /// The instant being recorded.
-    pub(super) fn instant(&self) -> Timestamp {
-        self.instant
     }
 
     /// Keep what `audit` reports, and note what its event may have changed.
@@ -455,7 +503,8 @@ impl Recorder {
                         kind: AccountEventKind::CashFlow(flow),
                     })) = &audit.event
                     {
-                        self.recording.cash_flows.push(CashFlowRecorded {
+                        self.recording.cash_flows.push(RecordedCashFlow {
+                            time: self.instant,
                             exchange: *exchange,
                             flow: flow.clone(),
                             routed: *routed,
@@ -509,12 +558,16 @@ impl Recorder {
         while let Some(index) = self.dirty_instruments.pop() {
             let key = InstrumentIndex(index);
             let value = PositionValue::read(state.instruments.instrument_index(&key));
+            let track = &mut self.instruments[index];
             match value.filter(|value| value.net().is_some()) {
                 Some(value) => {
-                    self.instruments[index].value = value;
+                    track.value = value;
+                    track.unreadable = false;
                     self.fresh.add(index);
                 }
+                None if track.unreadable => {}
                 None => {
+                    track.unreadable = true;
                     warn!(instrument = ?key, "Recorder cannot represent an instrument's PnL as a Decimal - keeping the last one");
                 }
             }
@@ -587,7 +640,20 @@ impl Recorder {
         let value = track.value;
         // Checked when it was read.
         let net = value.net().unwrap_or_default();
+        let quote = &mut self.quotes[track.quote];
+        if track.unvalued_opening && value.unrealised.is_some() {
+            // What a position gained before the recording is not known until its first price here.
+            track.unvalued_opening = false;
+            let gained_before = net.saturating_sub(track.written_net);
+            track.range.shift(gained_before);
+            quote.range.shift(gained_before);
+            quote.opening = quote.opening.saturating_add(gained_before);
+        }
         track.written = value;
+        track.written_net = net;
+        if track.held.is_none() {
+            self.holding.push(index);
+        }
         let held = track.held.map(|held| held.net);
         track.held = Some(PositionSample {
             time: self.instant,
@@ -599,9 +665,9 @@ impl Recorder {
             unrealised: value.unrealised,
             net: track.range.take(net, held),
         });
-        let quote = &mut self.quotes[track.quote];
         quote.changed = true;
-        if !quote.instruments.contains(&index) {
+        if !track.listed {
+            track.listed = true;
             quote.instruments.push(index);
         }
     }
@@ -611,19 +677,19 @@ impl Recorder {
         let quote = &mut self.quotes[index];
         let tracks = &self.instruments;
         // Summed afresh rather than moved by each change, so that rounding does not accumulate.
-        let net = quote
-            .instruments
-            .iter()
-            .filter_map(|index| tracks[*index].written.net())
-            .try_fold(Decimal::ZERO, Decimal::checked_add);
+        let mut net = Some(Decimal::ZERO);
+        let mut unvalued = quote.held.is_some_and(|held| held.unvalued);
+        for track in quote.instruments.iter().map(|index| &tracks[*index]) {
+            net = net.and_then(|net| net.checked_add(track.written_net));
+            unvalued |= track.written.unrealised.is_none();
+        }
         let Some(net) = net else {
-            warn!(asset = ?quote.asset, "Recorder cannot represent the total PnL in an asset as a Decimal - keeping the last one");
+            if !std::mem::replace(&mut quote.unreadable, true) {
+                warn!(asset = ?quote.asset, "Recorder cannot represent the total PnL in an asset as a Decimal - keeping the last one");
+            }
             return;
         };
-        let unvalued = quote
-            .instruments
-            .iter()
-            .any(|index| tracks[*index].written.unrealised.is_none());
+        quote.unreadable = false;
         let held = quote.held.map(|held| held.net);
         quote.held = Some(PnlSample {
             time: self.instant,
@@ -649,12 +715,13 @@ impl Recorder {
     /// Write every held sample, in time order.
     fn write_interval(&mut self) {
         let recording = &mut self.recording;
-        let from = recording.positions.len();
-        let held = self.instruments.iter_mut();
+        let tracks = &mut self.instruments;
+        self.holding
+            .sort_unstable_by_key(|index| (tracks[*index].held.map(|held| held.time), *index));
+        let held = self.holding.drain(..);
         recording
             .positions
-            .extend(held.filter_map(|track| track.held.take()));
-        recording.positions[from..].sort_by_key(|sample| sample.time);
+            .extend(held.filter_map(|index| tracks[index].held.take()));
 
         let from = recording.pnl.len();
         let held = self.quotes.iter_mut();
@@ -668,8 +735,7 @@ impl Recorder {
 /// The interval of `length` that `time` is in, counted from the Unix epoch, each including its end
 /// and not its start.
 fn interval_of(time: Timestamp, length: Duration) -> i128 {
-    let length = i128::try_from(length.as_nanos())
-        .unwrap_or(i128::MAX)
-        .max(1);
+    // The longest `Duration` is under 2^94 nanoseconds.
+    let length = length.as_nanos().max(1) as i128;
     (time.as_nanosecond() - 1).div_euclid(length)
 }

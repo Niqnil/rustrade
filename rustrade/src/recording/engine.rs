@@ -6,7 +6,7 @@ use crate::{
     engine::{
         EngineOutput, Processor,
         audit::{AuditTick, Auditor, EngineAudit, context::EngineContext},
-        clock::{EngineClock, TimeExchange},
+        clock::EngineClock,
         state::{EngineState, instrument::data::InstrumentDataState},
     },
     execution::sim::SimEngine,
@@ -67,7 +67,6 @@ impl<GlobalData, InstrumentData, Strategy, Risk, OnTradingDisabled, OnDisconnect
     for RecordingEngine<GlobalData, InstrumentData, Strategy, Risk>
 where
     InstrumentData: InstrumentDataState,
-    EngineEvent<InstrumentData::MarketEventKind>: TimeExchange,
     SimEngine<GlobalData, InstrumentData, Strategy, Risk>: Processor<
             EngineEvent<InstrumentData::MarketEventKind>,
             Audit = EngineAudit<
@@ -82,39 +81,14 @@ where
     >;
 
     fn process(&mut self, event: EngineEvent<InstrumentData::MarketEventKind>) -> Self::Audit {
-        // The event may be the first of a later instant. What the state holds until it is
-        // processed is then the last instant's final word.
-        let time = time_after(&self.engine, &event);
-        if time > self.recorder.instant() {
-            self.recorder.read(&self.engine.state);
-            self.recorder.advance(time);
-        }
+        // Read what the last event left before this one changes it: only once the engine has
+        // processed this one does its clock say whether it began a later instant.
+        self.recorder.read(&self.engine.state);
         let audit = self.engine.process(event);
+        self.recorder.advance(self.engine.clock.time());
         self.recorder.observe(&audit);
         audit
     }
-}
-
-/// The time `engine`'s clock will read once it has processed `event`, which only moves it forward.
-fn time_after<GlobalData, InstrumentData, Strategy, Risk>(
-    engine: &SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
-    event: &EngineEvent<InstrumentData::MarketEventKind>,
-) -> jiff::Timestamp
-where
-    InstrumentData: InstrumentDataState,
-    EngineEvent<InstrumentData::MarketEventKind>: TimeExchange,
-{
-    let stamp = match event {
-        // Carries no time: the engine advances its clock to the instrument's expiry.
-        EngineEvent::ContractExpiry(key) => engine
-            .state
-            .instruments
-            .get_index(key)
-            .and_then(|state| state.instrument.kind.expiry()),
-        event => event.time_exchange(),
-    };
-    let now = engine.clock.time();
-    stamp.map_or(now, |stamp| stamp.max(now))
 }
 
 impl<GlobalData, InstrumentData, Strategy, Risk, Audit> Auditor<Audit>
