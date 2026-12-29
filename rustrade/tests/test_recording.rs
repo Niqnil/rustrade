@@ -39,8 +39,8 @@ use rustrade::{
         sim::{SimEngine, SimExecutionBuild, SimExecutionBuilder, SimRunner, SimStepper},
     },
     recording::{
-        PnlRange, PositionSample, RECORDING_FORMAT, Recorder, Recording, RecordingEngine,
-        RecordingOptions,
+        BalanceSample, PnlRange, PositionSample, RECORDING_FORMAT, Recorder, Recording,
+        RecordingEngine, RecordingOptions,
     },
     risk::DefaultRiskManager,
     statistic::time::Daily,
@@ -64,9 +64,10 @@ use rustrade_execution::{
     fee::{FeeModelConfig, PercentageFeeModel},
     order::{
         OrderKey, OrderKind, TimeInForce,
-        id::{ClientOrderId, StrategyId},
+        id::{ClientOrderId, OrderId, StrategyId},
         request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
     },
+    trade::{AssetFees, Trade, TradeId},
 };
 use rustrade_instrument::{
     Side,
@@ -84,6 +85,7 @@ use rustrade_instrument::{
     },
     test_utils::instrument,
 };
+use rustrade_integration::collection::snapshot::Snapshot;
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -812,21 +814,127 @@ fn seeded(
     RecordingEngine::new(engine, RecordingOptions::default())
 }
 
-fn cash_flow(secs: i64, instrument: Option<usize>, amount: Decimal) -> EngineEvent<DataKind> {
+fn account(
+    kind: AccountEventKind<ExchangeIndex, AssetIndex, InstrumentIndex>,
+) -> EngineEvent<DataKind> {
     EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex::new(0),
-        kind: AccountEventKind::CashFlow(CashFlow::new(
-            CashFlowKind::Funding {
-                rate: None,
-                position_quantity: None,
-            },
-            usdt(),
-            amount,
-            instrument.map(InstrumentIndex::new),
-            at(secs),
-            None,
-        )),
+        kind,
     }))
+}
+
+fn cash_flow(secs: i64, instrument: Option<usize>, amount: Decimal) -> EngineEvent<DataKind> {
+    account(AccountEventKind::CashFlow(CashFlow::new(
+        CashFlowKind::Funding {
+            rate: None,
+            position_quantity: None,
+        },
+        usdt(),
+        amount,
+        instrument.map(InstrumentIndex::new),
+        at(secs),
+        None,
+    )))
+}
+
+fn balance(secs: i64, asset: AssetIndex, total: Decimal) -> AssetBalance<AssetIndex> {
+    AssetBalance {
+        asset,
+        balance: Balance::new(total, total),
+        time_exchange: at(secs),
+    }
+}
+
+fn account_snapshot(balances: Vec<AssetBalance<AssetIndex>>) -> EngineEvent<DataKind> {
+    account(AccountEventKind::Snapshot(AccountSnapshot {
+        exchange: ExchangeIndex::new(0),
+        balances,
+        instruments: vec![],
+    }))
+}
+
+/// What the account opened with is the first statement of each asset's balance, if a snapshot or the
+/// engine's state made it. A balance that came later, such as a purchase's, is not.
+#[test]
+fn only_the_first_balance_known_of_an_asset_is_its_opening_one() {
+    let btc = instruments().instruments()[BTC].value.underlying.base;
+    let eth = instruments().instruments()[ETH].value.underlying.base;
+    let (mut engine, ..) = venue(0, 0, &vec![], vec![]);
+    engine.process(account_snapshot(vec![balance(0, usdt(), dec!(500))]));
+
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    // Another at the same instant, which adds an asset.
+    engine.process(account_snapshot(vec![
+        balance(0, usdt(), dec!(600)),
+        balance(0, eth, dec!(7)),
+    ]));
+    let bought = balance(1, btc, dec!(3));
+    engine.process(account(AccountEventKind::BalanceSnapshot(Snapshot(bought))));
+    engine.process(account_snapshot(vec![
+        balance(2, usdt(), dec!(600)),
+        balance(2, btc, dec!(4)),
+    ]));
+    let (_, recording) = engine.finish();
+
+    let figures = |samples: &[BalanceSample]| {
+        let samples = samples.iter();
+        samples
+            .map(|s| (s.time, s.asset, s.balance.total))
+            .collect::<HashSet<_>>()
+    };
+    assert_eq!(
+        figures(&recording.opening_balances),
+        HashSet::from([(at(0), usdt(), dec!(500)), (at(0), eth, dec!(7))])
+    );
+    assert_eq!(
+        figures(&recording.balances),
+        HashSet::from([
+            (at(0), usdt(), dec!(600)),
+            (at(0), eth, dec!(7)),
+            (at(1), btc, dec!(3)),
+            (at(2), btc, dec!(4)),
+        ])
+    );
+}
+
+/// A balance the engine held before the recording began is its first sample, though no event
+/// restates it.
+#[test]
+fn a_balance_known_beforehand_is_recorded_from_the_start() {
+    let (mut engine, ..) = venue(0, 0, &vec![], vec![]);
+    engine.process(account_snapshot(vec![balance(0, usdt(), dec!(500))]));
+    let engine = RecordingEngine::new(engine, RecordingOptions::default());
+    let (_, recording) = engine.finish();
+    let samples = recording.balances.iter();
+    let samples = samples.map(|s| (s.time, s.asset, s.balance.total));
+    assert_eq!(samples.collect::<Vec<_>>(), [(at(0), usdt(), dec!(500))]);
+    assert_eq!(recording.capital(usdt()), Some(dec!(500)));
+}
+
+/// A buy whose fee, in the asset bought, takes all of it opens no position, and still costs the fee.
+#[test]
+fn a_fee_that_takes_the_whole_fill_is_a_loss() {
+    let btc = instruments().instruments()[BTC].value.underlying.base;
+    let (engine, ..) = venue(0, 0, &vec![], vec![]);
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(100)))));
+    engine.process(account(AccountEventKind::Trade(Trade::new(
+        TradeId::new("fill"),
+        OrderId::new("order"),
+        InstrumentIndex::new(BTC),
+        StrategyId::new("plan"),
+        at(2),
+        Side::Buy,
+        dec!(100),
+        dec!(2),
+        None,
+        AssetFees::new(btc, dec!(2), Some(dec!(200))),
+    ))));
+    let (_, recording) = engine.finish();
+    let samples = of(&recording, BTC);
+    let samples = samples.iter().map(|s| (s.time, s.quantity, s.net.close));
+    assert_eq!(samples.collect::<Vec<_>>(), [(at(2), dec!(0), dec!(-200))]);
+    assert_eq!(recording.fills.len(), 1);
 }
 
 /// An expiry carries no time of its own. It closes the position at the instrument's expiry, so the

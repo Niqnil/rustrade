@@ -493,8 +493,7 @@ impl Recorder {
                 self.dirty_assets.add(update.0.asset.index());
             }
             AccountEventKind::MarginDebt(update) => self.dirty_assets.add(update.asset.index()),
-            // A fee too large for the fill to open a position is charged without booking one.
-            AccountEventKind::Trade(trade) => self.dirty_instruments.add(trade.instrument.index()),
+            // A trade that changes a position or its PnL is reported as an `EngineOutput::FillBooked`.
             _ => {}
         }
     }
