@@ -2078,14 +2078,14 @@ pub enum EngineOutput<
     /// which says what happens to a request in flight under the old client order id.
     ///
     /// Emitted for the account event carrying the report, an order snapshot or an account
-    /// snapshot, before any other output of that event. Not emitted for the engine's own amends.
+    /// snapshot, before any other output of that event. Not emitted for the answer to the engine's own amend.
     ///
     /// **Boxed**, as [`OrderTermsChanged`](Self::OrderTermsChanged).
     OrderReplaced(Box<OrderReplaced<ExchangeKey, InstrumentKey>>),
 
     /// A venue reported terms for an order the engine tracks that differ from those it tracked,
     /// and the engine adopted them: the order changed at the venue, other than by an amend the
-    /// engine sent. See [`OrderTermsChanged`] and
+    /// engine sent and has the answer to. See [`OrderTermsChanged`] and
     /// [`OrderManager::update_from_order_snapshot`] for what is adopted.
     ///
     /// Only terms the report says the venue stated
