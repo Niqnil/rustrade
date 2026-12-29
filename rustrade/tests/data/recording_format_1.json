@@ -50,8 +50,24 @@
       },
       "quote": "UnderlyingQuote",
       "kind": "spot",
-      "spec": null,
-      "data_venue": null
+      "spec": {
+        "price": {
+          "min": "0.01",
+          "tick_size": "0.01"
+        },
+        "quantity": {
+          "unit": "Contract",
+          "min": "1",
+          "increment": "1"
+        },
+        "notional": {
+          "min": "5"
+        }
+      },
+      "data_venue": {
+        "exchange": 0,
+        "name_exchange": "BTC-FEED"
+      }
     },
     {
       "exchange": 0,
@@ -89,6 +105,43 @@
           "settlement": "physical",
           "expiry": 5000,
           "strike": "90"
+        }
+      },
+      "spec": null,
+      "data_venue": null
+    },
+    {
+      "exchange": 0,
+      "name_internal": "perp",
+      "name_exchange": "perp",
+      "underlying": {
+        "base": 0,
+        "quote": 3
+      },
+      "quote": "UnderlyingQuote",
+      "kind": {
+        "perpetual": {
+          "contract_size": "1",
+          "settlement_asset": 3
+        }
+      },
+      "spec": null,
+      "data_venue": null
+    },
+    {
+      "exchange": 0,
+      "name_internal": "future",
+      "name_exchange": "future",
+      "underlying": {
+        "base": 0,
+        "quote": 3
+      },
+      "quote": "UnderlyingQuote",
+      "kind": {
+        "future": {
+          "contract_size": "1",
+          "settlement_asset": 3,
+          "expiry": 5000
         }
       },
       "spec": null,
@@ -181,17 +234,24 @@
       "flow": {
         "kind": {
           "Funding": {
-            "rate": null,
-            "position_quantity": null
+            "rate": "0.0001",
+            "position_quantity": "1"
           }
         },
         "asset": 3,
         "amount": "-7",
         "instrument": 0,
         "time_exchange": "1970-01-01T00:00:02Z",
-        "id": null,
-        "period": null,
-        "loan": null
+        "id": "flow-1",
+        "period": {
+          "start": "1970-01-01T00:00:01Z",
+          "end": "1970-01-01T00:00:02Z"
+        },
+        "loan": {
+          "time": "1970-01-01T00:00:01Z",
+          "order_id": "lent",
+          "cid": "by-hand"
+        }
       },
       "routed": {
         "Instrument": {

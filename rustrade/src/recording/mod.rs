@@ -92,7 +92,7 @@ pub use recorder::Recorder;
 //
 // So that an older recording still loads, a field added to any type a `Recording` holds needs
 // `#[serde(default)]`: those in other modules and crates too, such as `Trade` and `Instrument`.
-// `tests/data/recording_format_1.json` has one of each.
+// `tests/data/recording_format_1.json` has one of each struct.
 pub const RECORDING_FORMAT: u32 = 1;
 
 /// How a run is recorded. [`Default`] samples the PnL at every instant it changes.
@@ -171,7 +171,8 @@ pub struct Recording {
     /// Whether the engine held a position when the recording began.
     pub opened_with_positions: bool,
     /// The PnL there already was when the recording began, one entry a quote asset. The samples
-    /// include it, what a position had gained by then from its first price on.
+    /// include it. What a position held with no price had gained is in them only from its
+    /// instrument's first price on.
     pub opening_pnl: Vec<OpeningPnl>,
     /// Every fill the engine booked, in the order it booked them.
     pub fills: Vec<FillBooked>,
@@ -193,8 +194,9 @@ pub struct Recording {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RecordedCashFlow {
-    /// When the engine learned of it, on its clock, which is when it shows in the PnL if it was
-    /// applied to a position. The [`flow`](Self::flow) has the venue's own time.
+    /// When the engine learned of it, on its clock, which is when it shows in the PnL, if it
+    /// does: see [What the PnL is](self#what-the-pnl-is). The [`flow`](Self::flow) has the venue's
+    /// own time.
     pub time: Timestamp,
     /// The exchange that sent it.
     pub exchange: ExchangeIndex,
@@ -214,10 +216,14 @@ pub struct OpeningPnl {
     pub asset: AssetIndex,
     /// What those instruments had made: see [What the PnL is](self#what-the-pnl-is).
     ///
-    /// What a position held with no price had gained is not known until the first price it has
-    /// afterwards, or at which it closes, so is taken as its gain at that price. If a fill adds to
-    /// it or closes part of it before then, what that made is not told apart: the added part's
-    /// gain until the first price counts as made before, and the closed part's as made since.
+    /// What a position held with no price had gained is not known until its instrument has a price,
+    /// or until it closes and leaves none open. The change in the instrument's PnL when that
+    /// happens counts as made before the recording. Besides the position's own gain, that is:
+    /// - the gain by then of what fills added or opened while there was no price;
+    /// - a fee or cash flow that comes with it: that of the closing fill, or any in the same call
+    ///   to [`Recorder::record`].
+    ///
+    /// What was realised or paid while there was no price counts as made since.
     pub net: Decimal,
 }
 
@@ -298,8 +304,8 @@ pub struct PnlRange {
     /// The lowest value in the interval.
     pub low: Decimal,
     /// The furthest the value was below its highest since the recording began, at any instant in
-    /// the interval. Never negative. That a position turns out to have gained or lost before the
-    /// recording, when it gets its first price, is no rise or fall: see [`OpeningPnl::net`].
+    /// the interval. Never negative. What a position turns out, at its first price, to have
+    /// gained or lost before the recording is no rise or fall: see [`OpeningPnl::net`].
     pub drawdown: Decimal,
     /// What had been made since the recording began at the highest value before that fall, the one
     /// [`drawdown`](Self::drawdown) is below. Never negative. It is that value itself unless there

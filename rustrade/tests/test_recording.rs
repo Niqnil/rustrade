@@ -921,6 +921,18 @@ fn fill(
     quantity: Decimal,
     price: Decimal,
 ) -> EngineEvent<DataKind> {
+    let fees = AssetFees::new(usdt(), dec!(0), Some(dec!(0)));
+    fill_with(id, secs, side, quantity, price, fees)
+}
+
+fn fill_with(
+    id: &str,
+    secs: i64,
+    side: Side,
+    quantity: Decimal,
+    price: Decimal,
+    fees: AssetFees<AssetIndex>,
+) -> EngineEvent<DataKind> {
     account(AccountEventKind::Trade(Trade::new(
         TradeId::new(id),
         OrderId::new(id),
@@ -931,7 +943,7 @@ fn fill(
         price,
         quantity,
         None,
-        AssetFees::new(usdt(), dec!(0), Some(dec!(0))),
+        fees,
     )))
 }
 
@@ -1359,6 +1371,28 @@ fn a_fill_at_a_first_price_is_part_of_the_run() {
     let (_, recording) = engine.finish();
     assert_eq!(recording.opening_pnl[0].net, dec!(-20));
     assert_eq!(recording.max_drawdown(usdt()).unwrap().amount, dec!(10));
+}
+
+/// The documented limit: a fee or cash flow read together with a held position's first price is not
+/// told apart from what the position had gained, so counts as made before.
+#[test]
+fn a_cost_read_with_a_first_price_counts_as_made_before() {
+    // The first price is that of the fill which closes it.
+    let mut engine = seeded(BTC, dec!(1));
+    let fees = AssetFees::new(usdt(), dec!(2), Some(dec!(2)));
+    engine.process(fill_with("sold", 1, Side::Sell, dec!(1), dec!(100), fees));
+    let (_, closed) = engine.finish();
+    assert_eq!(closed.opening_pnl[0].net, dec!(-2));
+
+    // One call has both the first price and a cash flow.
+    let (mut engine, ..) = venue(0, 0, &vec![], vec![seed(BTC, dec!(1))]);
+    let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
+    let audits = [
+        engine.process(EngineEvent::Market(market((1, BTC, dec!(80))))),
+        engine.process(cash_flow(1, Some(BTC), dec!(-7))),
+    ];
+    recorder.record(&engine, &audits);
+    assert_eq!(recorder.finish().opening_pnl[0].net, dec!(-27));
 }
 
 /// A position marked at a gain when the recording began, and closed at its entry price at that same
