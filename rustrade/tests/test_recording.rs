@@ -581,12 +581,15 @@ fn a_drawdown_is_a_fraction_of_the_capital_and_pnl_it_fell_from() {
         "nothing quoted in btc was traded"
     );
 
-    // Given, the capital stands in for the balance, and the last given stands.
+    // Given, the capital stands in for the balance, and the last given for an asset stands.
     let options = RecordingOptions::default()
         .with_capital(usdt(), dec!(1))
+        .with_capital(btc, dec!(3))
         .with_capital(usdt(), dec!(80.2));
+    assert_eq!(options.capital, [(btc, dec!(3)), (usdt(), dec!(80.2))]);
     let given = record(0, &bars, &orders, options);
     assert_eq!(given.capital(usdt()), Some(dec!(80.2)));
+    assert_eq!(given.capital(btc), Some(dec!(3)));
     assert_eq!(
         given.max_drawdown(usdt()).unwrap().fraction,
         Some(dec!(0.4))
