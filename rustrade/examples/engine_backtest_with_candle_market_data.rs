@@ -199,6 +199,9 @@ impl InstrumentDataState for CandleInstrumentData {
             && candle.close_time <= effective_time
         {
             self.last_candle = candle.after_split(ratio);
+            if self.last_candle.is_none() {
+                tracing::warn!(%ratio, "dropping a candle the split would overflow");
+            }
         }
     }
 }

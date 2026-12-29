@@ -1090,8 +1090,12 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// Before marking anything, the handler has the instrument's data state restate the prices it
     /// holds from before `effective_time`, with [`InstrumentDataState::apply_split`], and does the
     /// same for each option it adjusts. So a position held through the split keeps its unrealised
-    /// PnL (less the share of any fraction `Floor` disposes) until a newer price arrives. That
+    /// PnL (less the share of any fraction `Floor` disposes) until another price arrives. That
     /// price is the one the split implies, not one the market has traded at yet.
+    ///
+    /// The next price is taken as it comes. One from before the split that arrives after it, such
+    /// as a bar closing at `effective_time` itself, marks the position on the old scale: see
+    /// [`InstrumentDataState::apply_split`].
     pub fn process_corporate_action<OnTradingDisabled, OnDisconnect>(
         &mut self,
         id: &SmolStr,

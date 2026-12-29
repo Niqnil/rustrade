@@ -273,8 +273,11 @@ pub enum EngineEvent<
     ///   the post-split scale.
     /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
     ///   reversal (`ratio = 1 / old`) followed by the corrected split — so neither is suppressed
-    ///   by the idempotency guard. Give both the original split's `effective_time`: a later one
-    ///   would restate prices that arrived since, which are already on the new scale.
+    ///   by the idempotency guard. Give the reversal the original split's `effective_time` and the
+    ///   corrected split the true one: a later instant would restate prices that arrived since,
+    ///   which are already on the new scale. This does **not** correct options the first split
+    ///   adjusted: a reversal is not a whole-number forward split, so it leaves them as they are,
+    ///   and the corrected split then adjusts them a second time.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it
     ///   still classifies as non-standard and emits `OptionPositionsRequireIdentityChange` for any
     ///   option positions on the underlying, and — under [`SplitRoundingPolicy::Floor`] — it floors

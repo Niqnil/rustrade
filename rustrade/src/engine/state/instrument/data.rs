@@ -93,7 +93,11 @@ pub trait InstrumentDataState<
     /// The `Engine` calls this once for each split it applies: on the split equity, and on every
     /// option it adjusts in place, held or not. It then marks the instrument's open positions at
     /// [`price`](Self::price). A state left on the old scale marks a position held through a
-    /// 10-for-1 split at ten times its value until a newer price arrives.
+    /// 10-for-1 split at ten times its value until a newer price arrives. It does not call this for
+    /// an action it rejects, nor on the options of a split that is not a whole-number forward one,
+    /// which it leaves as they are. An audit
+    /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) makes the
+    /// same calls on its own copy, so the result must depend only on the state and the arguments.
     ///
     /// # What to restate
     ///
@@ -101,15 +105,25 @@ pub trait InstrumentDataState<
     /// held size by it. Leave alone anything observed at `effective_time` or later: a split can
     /// reach the `Engine` after the first prices on the new scale, and dividing those would break
     /// a price that is right. Decide by the time each value was observed, not by when it was
-    /// processed. A [`Candle`] is observed over the period ending at its
-    /// [`close_time`](Candle::close_time), which the period does not include, so one closing at
-    /// `effective_time` is from before the split.
+    /// processed. A [`Candle`] counts by its [`close_time`](Candle::close_time), when its close was
+    /// the price. That is the end of its period, which the period does not include, so one closing
+    /// at `effective_time` is from before the split.
     ///
-    /// The same applies to anything else the state keeps in the instrument's prices or sizes,
-    /// such as indicators or a strategy's own levels. [`Candle::after_split`],
-    /// [`OrderBookL1::after_split`] and [`OptionGreeks::after_split`] restate the library's own
-    /// types, and [`DefaultInstrumentMarketData`] does all of this for the three inputs it holds.
-    /// A state that wraps another delegates to it.
+    /// The same applies to anything else the state derives from prices or sizes. Scale it as its
+    /// own units do: an average price divides by `ratio`, a price variance by its square, and a
+    /// return or a traded value does not change. Reset one that cannot be restated, such as an
+    /// average already holding prices from both sides of the split.
+    ///
+    /// [`Candle::after_split`], [`OrderBookL1::after_split`] and [`OptionGreeks::after_split`]
+    /// restate those three types. They give `None` where a value overflows: drop the value then,
+    /// and log it, as keeping it would leave it on the old scale. A state that wraps
+    /// [`DefaultInstrumentMarketData`] or [`OptionInstrumentMarketData`] delegates to it.
+    ///
+    /// # What it does not cover
+    ///
+    /// An observation from before the split that arrives after this call. The library's states hold
+    /// one as it came, on the old scale, until a newer one replaces it. A state that must not do so
+    /// remembers the split and restates such an observation when it processes it.
     ///
     /// # Why there is no default body
     ///
