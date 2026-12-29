@@ -103,6 +103,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
   first, but now warns, and the venue is given both. Of an instrument's bars at one instant, only
   the first now releases a market order held under `MarketOrderTiming::NextBar`.
+- **A candle that repeats trading already matched no longer makes a stale market fresh on a
+  simulated venue** (`rustrade-execution`, `rustrade`, #1384). Under `StaleMarketPolicy::Wait`, an
+  hourly candle beside finer data reset the market's age at its close, so an order sent there filled
+  at once however long before the last trade was. It also released orders already waiting, ended a
+  feed reported down, and after a halt counted as the first market seen since the resume. The market
+  is now as old as the trading the candle repeats, so more orders wait where a feed holds candles
+  beside trades or finer candles. A candle with nothing finer over it is fresh, as before.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

@@ -2705,6 +2705,59 @@ async fn stepping_books_what_a_backtest_with_the_same_venue_feed_books() {
     }
 }
 
+/// Trading stops ten minutes into the hour, and the venue feed's bars after that report no volume.
+/// The strategy's bar for the hour holds the trading before the stop, so an order sent on its close
+/// waits for the market to trade again, under `Wait`.
+#[test]
+fn the_strategys_bar_does_not_freshen_a_market_the_venue_feed_shows_idle() {
+    let wait = StaleMarketPolicy::Wait {
+        max_age: std::time::Duration::from_secs(30),
+    };
+    let mut s = session_configured(
+        config(0).with_stale_market(wait),
+        usdt(dec!(10_000)),
+        None,
+        DefaultStrategy::default(),
+    );
+    let fine = |secs: i64, volume| {
+        let mut event = lasting(BTC, secs, dec!(100), dec!(100), 30);
+        if let DataKind::Candle(candle) = &mut event.kind {
+            *candle = candle.with_volume(Some(volume));
+        }
+        event
+    };
+    let hour = |secs| shown(lasting(BTC, secs, dec!(100), dec!(100), 3_600));
+    let fed = (30..=3_600).step_by(30).map(|secs| match secs <= 600 {
+        true => fine(secs, dec!(1)),
+        false => fine(secs, dec!(0)),
+    });
+    s.stepper
+        .step_with_venue_events(&mut s.engine, at(3_600), [hour(3_600)], fed)
+        .unwrap();
+
+    s.engine.action(&order_working(
+        BTC,
+        Side::Buy,
+        dec!(1),
+        "at-close",
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    ));
+    let settled = s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(fills(events(&settled)), []);
+
+    // Trading resumes a minute into the next hour.
+    let resumed = [fine(3_630, dec!(0)), fine(3_660, dec!(1))];
+    let audits = s
+        .stepper
+        .step_with_venue_events(&mut s.engine, at(7_200), [hour(7_200)], resumed)
+        .unwrap();
+    let filled_at = fills(events(&audits))
+        .iter()
+        .map(|fill| fill.4)
+        .collect::<Vec<_>>();
+    assert_eq!(filled_at, [at(3_660)]);
+}
+
 /// Steps that show the strategy bars before any venue events are reported once those begin, since
 /// orders were matched against the bars. The first step is not counted.
 #[test]

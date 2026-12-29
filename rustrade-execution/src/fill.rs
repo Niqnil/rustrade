@@ -373,6 +373,12 @@ pub enum StaleMarketPolicy {
     /// observation exactly `max_age` old is still fresh, so a `max_age` of zero accepts an order
     /// only at the instant of a fresh observation.
     ///
+    /// A bar that repeats trading the venue already matched against, as an hourly bar beside
+    /// one-second bars does, is as old as the trading it repeats (see [`RestingFill`]'s
+    /// `# A feed of more than one timeframe`). It neither makes the market fresh nor releases an
+    /// order waiting for that, however much traded in it. Under [`MarketOrderTiming::NextBar`] it
+    /// still releases the orders held for a bar.
+    ///
     /// An instrument whose venue has no price at all is not stale but unpriced: its market orders
     /// are rejected and its limit orders rest, as they do without this policy.
     ///
@@ -566,7 +572,8 @@ pub enum BandPolicy {
 /// order as [`Hold`](Self::Hold) does, under either policy, so that nothing fills at a price from
 /// the halt. That observation crosses the resting
 /// orders it reaches, each at its limit, then releases the held orders, as a fresh observation
-/// releases them under [`StaleMarketPolicy::Wait`].
+/// releases them under [`StaleMarketPolicy::Wait`]. A bar that repeats trading already matched is
+/// not one, since that trading may be from before the halt.
 ///
 /// What counts as after the report is the order the venue is fed in, not the observation's own
 /// stamp: the venue's clock never runs back, so an observation fed after the report is the
@@ -817,6 +824,8 @@ pub enum PostOnlyCrossing {
 /// for nothing. In a stretch with no finer data at all, the coarser bar is matched as the only one
 /// is.
 ///
+/// - **A bar left out does not show the market trading either:** it is as old as what it repeats.
+///   See [`StaleMarketPolicy::Wait`] and [`HaltPolicy`]'s `# The resume`.
 /// - **Only whole bars are left out.** Where the finer data covers part of a bar, a low or high
 ///   reached in the rest of it fills nothing.
 /// - **The venue still takes its price from a bar left out.** On a feed with no book, its close is
