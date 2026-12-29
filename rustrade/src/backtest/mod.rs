@@ -23,6 +23,7 @@ use crate::{
         },
     },
     error::RustradeError,
+    recording::{RecordingEngine, RecordingOptions},
     risk::RiskManager,
     statistic::time::TimeInterval,
     strategy::{
@@ -122,6 +123,9 @@ pub struct BacktestArgsConstant<
     /// Market data for the simulated venues alone, never shown to the strategy: see
     /// [`with_venue_feed`](Self::with_venue_feed). Defaults to [`NoVenueFeed`].
     pub venue_feed: VenueFeed,
+    /// How to record each run, or `None`, the default, to record nothing: see
+    /// [`with_recording`](Self::with_recording).
+    pub recording: Option<RecordingOptions>,
 }
 
 impl<MarketData, SummaryInterval, State> BacktestArgsConstant<MarketData, SummaryInterval, State> {
@@ -143,6 +147,7 @@ impl<MarketData, SummaryInterval, State> BacktestArgsConstant<MarketData, Summar
             engine_state,
             aux_events: NoAuxEvents,
             venue_feed: NoVenueFeed,
+            recording: None,
         }
     }
 }
@@ -180,6 +185,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events: _,
             venue_feed,
+            recording,
         } = self;
         BacktestArgsConstant {
             instruments,
@@ -190,6 +196,22 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed,
+            recording,
+        }
+    }
+
+    /// These arguments, recording each run as `options` say: its fills, closed positions, cash
+    /// flows and balances, and its PnL over time. The recording is in
+    /// [`BacktestSummary::recording`]. See [`recording`](crate::recording) for what it holds.
+    ///
+    /// A recorded run trades exactly as an unrecorded one. Every run of [`run_backtests`] keeps its
+    /// own recording, in memory until the caller drops it: over a long run on fine data, thin the
+    /// samples with [`RecordingOptions::with_interval`].
+    #[must_use]
+    pub fn with_recording(self, options: RecordingOptions) -> Self {
+        Self {
+            recording: Some(options),
+            ..self
         }
     }
 
@@ -224,6 +246,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed: _,
+            recording,
         } = self;
         BacktestArgsConstant {
             instruments,
@@ -234,6 +257,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed,
+            recording,
         }
     }
 }
@@ -641,7 +665,19 @@ where
     // run cannot stop while a fill it provoked is still owed. That is the whole of this path's
     // shutdown: no `Shutdown` to enqueue behind the account events it would truncate, no task tree
     // to abort, and nothing to await beyond the engine loop itself.
-    let _shutdown_audit = async_run(&mut feed, &mut engine).await;
+    let recording = match args_constant.recording.clone() {
+        None => {
+            let _shutdown_audit = async_run(&mut feed, &mut engine).await;
+            None
+        }
+        Some(options) => {
+            let mut recorded = RecordingEngine::new(engine, options);
+            let _shutdown_audit = async_run(&mut feed, &mut recorded).await;
+            let recording;
+            (engine, recording) = recorded.finish();
+            Some(recording)
+        }
+    };
 
     log_venue_summary(feed.venues());
 
@@ -688,6 +724,7 @@ where
             id: args_dynamic.id,
             risk_free_return: args_dynamic.risk_free_return,
             trading_summary,
+            recording,
         },
         engine_state: engine.state,
     })

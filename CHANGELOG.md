@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old price. Daily bars that close 24 hours after their day's first trade, as London Strategic
   Edge's do, need a later instant: its rustdoc says which. `split_effective_instant` is unchanged,
   for bars keyed by their open, as `SplitHistory` compares.
+- **A simulated run can be recorded** (`rustrade`, #1389): its fills, closed positions, cash flows
+  and balances, and its PnL over time with open positions included, which the summary's closed
+  positions leave out. `BacktestArgsConstant::with_recording` asks a backtest for one, returned in
+  `BacktestSummary::recording`, for each run of a sweep too. A `SimStepper` loop hands each call's
+  audits to a `Recorder`, and a `SimRunner` driven directly takes a `RecordingEngine` in the
+  `Engine`'s place. The PnL is per instrument and per quote asset, sampled at every instant it
+  changes or thinned to an interval that keeps its high, low and worst drawdown.
+  `Recording::max_drawdown` gives the drawdown as an amount and as a fraction of the capital. A
+  `Recording` is plain data that serialises, and a run that does not ask for one is unchanged. It
+  holds prices, so check a data provider's terms before sharing one. Live and paper runs are not
+  recorded yet.
+  - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
+    it can no longer be built outside the crate, nor matched without `..`.
 
 ### Changed
 
