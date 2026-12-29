@@ -489,6 +489,45 @@ fn of_orders_held_for_one_bar_the_first_to_arrive_is_decided_first() {
     assert!(unaffordable(&events));
 }
 
+/// A bar that repeats a print releases the sell that print came after, and not the one sent since.
+/// The first is still ahead of the other, so it only closes the long, and is let through by an
+/// account below its requirement.
+#[test]
+fn a_sell_released_ahead_of_one_left_held_only_closes_the_long() {
+    let max_age = Duration::from_secs(3_600);
+    let mut config = config_with("10000", finra())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_stale_market(StaleMarketPolicy::Wait { max_age });
+    config.initial_state.balances = vec![
+        funded(usd(), d("10000")),
+        funded(spy(), d("100")),
+        AssetBalance::new(
+            qqq(),
+            Balance::new_margin(d("0"), d("0"), d("100"), d("0")),
+            time(0),
+        ),
+    ];
+    let mut venue = venue_of(&config);
+    quote_at(&mut venue, qqq_name(), "50", "50", 2);
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    fills(&mut venue, spy_name(), Side::Sell, "100");
+    let print = MarketObservation::new(traded("100")).with_trade(Some(MarketTrade::new(d("100"))));
+    assert!(venue.apply_market(&spy_name(), print, time(5)).is_empty());
+    fills(&mut venue, spy_name(), Side::Sell, "101");
+    quote_at(&mut venue, qqq_name(), "160", "160", 6);
+
+    let minute =
+        MarketBar::new(d("100"), d("100"), d("100"), d("100")).with_period(Duration::from_secs(60));
+    let repeat = MarketObservation::new(traded("100")).with_bar(Some(minute));
+    let events = venue.apply_market(&spy_name(), repeat, time(60));
+
+    let sold = trades_in(&events)
+        .iter()
+        .map(|trade| trade.quantity)
+        .collect::<Vec<_>>();
+    assert_eq!(sold, [d("100")]);
+}
+
 #[test]
 fn a_limit_order_held_on_a_stale_market_is_checked_again_when_it_is_released() {
     let max_age = std::time::Duration::from_millis(5);

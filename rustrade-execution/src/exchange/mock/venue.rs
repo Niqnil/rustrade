@@ -224,8 +224,9 @@ pub struct VenueInstrumentMarket {
     /// never was.
     ///
     /// Moved only by a fresh observation, so a bar carrying a price forward with zero volume leaves
-    /// it standing while it replaces [`snapshot`](Self::snapshot). What
-    /// [`StaleMarketPolicy::Wait`] measures a market's age from.
+    /// it standing while it replaces [`snapshot`](Self::snapshot). So does a bar that repeats
+    /// trading already matched, which a venue does not take as fresh (see
+    /// [`MarketObservation::fresh`]). What [`StaleMarketPolicy::Wait`] measures a market's age from.
     pub fresh_at: Option<Timestamp>,
 
     /// When this instrument's feed was reported down, or `None` while it is not.
@@ -374,12 +375,69 @@ impl VenueInstrumentMarket {
         matches_in(self.trading, self.resumed_at)
     }
 
-    /// Records the trading state `observation` reports, if any, then whether it is the first fresh
-    /// observation since a resume, at `time_exchange`.
-    fn observe_trading(&mut self, observation: &MarketObservation, time_exchange: Timestamp) {
-        (self.trading, self.resumed_at) =
-            trading_after(self.trading, self.resumed_at, observation, time_exchange);
+    /// Records the trading state `observation` reports, if any, then whether it is the first to
+    /// renew the market since a resume, at `time_exchange`. `renews` is what [`renews_market`]
+    /// says of it.
+    fn observe_trading(
+        &mut self,
+        observation: &MarketObservation,
+        renews: bool,
+        time_exchange: Timestamp,
+    ) {
+        (self.trading, self.resumed_at) = trading_after(
+            self.trading,
+            self.resumed_at,
+            observation.trading,
+            renews,
+            time_exchange,
+        );
     }
+}
+
+/// When a bar began, and what it repeats of the trading already matched.
+#[derive(Debug, Clone, Copy)]
+struct BarSpan {
+    /// See [`RestingBar::began`].
+    began: Option<Timestamp>,
+    /// See [`RestingBar::repeats`].
+    repeats: Option<Timestamp>,
+}
+
+/// The span of `bar`, observed at `at` on an instrument whose market was `last`. `observed_at` is
+/// that instant as the caller gave it. Asked before the observation replaces `last`.
+fn span_of(
+    last: Option<&VenueInstrumentMarket>,
+    bar: MarketBar,
+    at: Timestamp,
+    observed_at: Timestamp,
+) -> BarSpan {
+    let matched = last.and_then(|last| last.matched);
+    let began = match bar.period {
+        // Bars of one timeframe follow one another, however they are labelled: one whose label
+        // begins inside the bar before it begins where that one ended.
+        Some(period) => session::bar_start(at, period).map(|began| {
+            matched
+                .filter(|matched| matched.source.is_of_timeframe(period))
+                .map_or(began, |matched| began.max(matched.through))
+        }),
+        None => last.map(|last| last.time_exchange),
+    };
+    let repeats = matched
+        .filter(|matched| matched.is_repeated_by(bar, began, observed_at))
+        .map(|matched| matched.through);
+    BarSpan { began, repeats }
+}
+
+/// Whether an observation the driver says is `fresh` is evidence of the market at its own instant.
+/// One carrying a bar that `repeats` trading already matched is not: it is as old as that trading.
+///
+/// What a market's age is measured from, what ends a feed reported down, what ends the wait after a
+/// resume, and what releases an order waiting for a fresh market under
+/// [`MarketOrderTiming::OnArrival`]. Under [`MarketOrderTiming::NextBar`] that is for
+/// [`SimulatedVenue::bar_releases`]. Matching a resting order asks only `fresh`: the bar's close is
+/// still a price the market traded at.
+fn renews_market(fresh: bool, repeats: Option<Timestamp>) -> bool {
+    fresh && repeats.is_none()
 }
 
 /// Whether orders on an instrument in `trading`, resumed at `resumed_at`, match: see
@@ -389,16 +447,18 @@ fn matches_in(trading: VenueTradingState, resumed_at: Option<Timestamp>) -> bool
 }
 
 /// The trading state and resume instant an instrument in `trading`, resumed at `resumed_at`, is
-/// left in by `observation` at `time_exchange`: the state it reports, if any, then whether it is
-/// the first fresh observation since a resume. One transition for applying an observation and for
-/// asking beforehand what it will release.
+/// left in by an observation at `time_exchange`: the state it `reported`, if any, then whether it
+/// `renews` the market, which the first to do so since a resume ends the wait for (see
+/// [`renews_market`]). One transition for applying an observation and for asking beforehand what it
+/// will release.
 fn trading_after(
     trading: VenueTradingState,
     resumed_at: Option<Timestamp>,
-    observation: &MarketObservation,
+    reported: Option<VenueTradingState>,
+    renews: bool,
     time_exchange: Timestamp,
 ) -> (VenueTradingState, Option<Timestamp>) {
-    let (trading, resumed_at) = match observation.trading {
+    let (trading, resumed_at) = match reported {
         Some(state) => {
             let resumed_at = match (trading, state) {
                 // Only a change to trading is a resume: a repeated report of it is not.
@@ -410,7 +470,7 @@ fn trading_after(
         }
         None => (trading, resumed_at),
     };
-    match observation.fresh && trading == VenueTradingState::Trading {
+    match renews && trading == VenueTradingState::Trading {
         true => (trading, None),
         false => (trading, resumed_at),
     }
@@ -3900,7 +3960,9 @@ impl SimulatedVenue {
     ///
     /// Under [`StaleMarketPolicy::Wait`], a bar that is not [`fresh`](MarketObservation::fresh)
     /// releases nothing, and ends the immediate-or-cancel and fill-or-kill orders held for it as
-    /// [`ImmediateRemainder`] says (cancelled by default).
+    /// [`ImmediateRemainder`] says (cancelled by default). A bar that repeats trading already
+    /// matched does the same to the orders that arrived since that trading, and releases the
+    /// earlier ones.
     ///
     /// # A fresh observation releases the orders waiting for one
     /// Under [`StaleMarketPolicy::Wait`] with [`MarketOrderTiming::OnArrival`], a
@@ -4000,9 +4062,11 @@ impl SimulatedVenue {
         // unknown length began and whether this one is the first of its session.
         let resting_bar =
             bar.map(|bar| self.resting_bar(instrument, bar, time_exchange, observed_at));
+        let repeats = resting_bar.and_then(|bar| bar.repeats);
+        let renews = renews_market(fresh, repeats);
         let takes_print = self.takes_print(&snapshot);
         let entry = self.market.entry(instrument.clone()).or_default();
-        entry.observe_trading(&observation, time_exchange);
+        entry.observe_trading(&observation, renews, time_exchange);
         // Before anything matches, so an observation that moves the band crosses against it.
         if let Some(band) = band {
             entry.band = band;
@@ -4012,12 +4076,13 @@ impl SimulatedVenue {
         // its session is closed, the observation moves the price the venue holds but neither
         // crosses nor releases an order.
         let matches = entry.matches() && !closed;
-        // Under `Wait`, an observation that shows nothing trading moves the price but fills no one.
+        // Under `Wait`, an observation that is not fresh moves the price but fills no one. A bar that
+        // repeats is asked for `fresh` alone: its close still fills an order it reaches.
         let crosses_resting =
             matches && (fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }));
         // A bar of trading the resting orders were already matched against, print by print or bar
         // by finer bar, would fill them from the same volume twice.
-        let resting_bar = resting_bar.filter(|bar| !bar.repeats);
+        let resting_bar = resting_bar.filter(|bar| bar.repeats.is_none());
         if crosses_resting {
             let source = match (&resting_bar, trade) {
                 (Some(resting), _) => Some(MatchedSource::Bar {
@@ -4046,7 +4111,7 @@ impl SimulatedVenue {
         if carried_bar {
             entry.bar_at = Some(observed_at);
         }
-        if fresh {
+        if renews {
             entry.fresh_at = Some(time_exchange);
             entry.stale_since = None;
         }
@@ -4063,13 +4128,16 @@ impl SimulatedVenue {
         match self.market_order_timing {
             MarketOrderTiming::NextBar(price) => {
                 if let Some(bar) = next_bar {
-                    if self.bar_releases(&observation, matches) {
+                    let releases = self.bar_releases(&observation, repeats, matches);
+                    if releases != BarReleases::Nothing {
                         events.append(&mut self.release(
                             instrument,
                             Release::Bar(&bar, price),
+                            releases.arrived_before(),
                             time_exchange,
                         ));
-                    } else {
+                    }
+                    if releases != BarReleases::Every {
                         events.append(&mut self.end_held_immediate(instrument, time_exchange));
                     }
                 }
@@ -4096,12 +4164,13 @@ impl SimulatedVenue {
                     ));
                 }
                 // Under `OnArrival`, an order is held only for a fresh market under `Wait`, or for
-                // the instrument's resume under `HaltPolicy::Hold`: either way the first fresh
-                // observation it can match against releases it.
-                if fresh && matches && self.account.orders().holds(instrument) {
+                // the instrument's resume under `HaltPolicy::Hold`: either way the first
+                // observation to renew a market it can match against releases it.
+                if renews && matches && self.account.orders().holds(instrument) {
                     events.append(&mut self.release(
                         instrument,
                         Release::Market(&snapshot),
+                        None,
                         time_exchange,
                     ));
                 }
@@ -4125,25 +4194,13 @@ impl SimulatedVenue {
     ) -> RestingBar {
         let last = self.market.get(instrument);
         let previous = last.map(|last| (last.time_exchange, last.bar));
-        let matched = last.and_then(|last| last.matched);
-        let began = match bar.period {
-            // Bars of one timeframe follow one another, however they are labelled: one whose label
-            // begins inside the bar before it begins where that one ended.
-            Some(period) => session::bar_start(at, period).map(|began| {
-                matched
-                    .filter(|matched| matched.source.is_of_timeframe(period))
-                    .map_or(began, |matched| began.max(matched.through))
-            }),
-            None => previous.map(|(time, _)| time),
-        };
-        let repeats =
-            matched.is_some_and(|matched| matched.is_repeated_by(bar, began, observed_at));
+        let BarSpan { began, repeats } = span_of(last, bar, at, observed_at);
         RestingBar {
             bar,
             began,
             repeats,
             // Not looked up for a bar that is left out, which nothing asks it of.
-            opens_session: !repeats && self.opens_session(instrument, at, &bar, previous),
+            opens_session: repeats.is_none() && self.opens_session(instrument, at, &bar, previous),
         }
     }
 
@@ -4240,6 +4297,7 @@ impl SimulatedVenue {
         {
             return false;
         }
+        let observed_at = time_exchange;
         // The instant `apply_market` will take the observation at.
         let time_exchange = self.not_before_reached(time_exchange);
         // Judged on the orders still held when `apply_market` releases: it first retires those
@@ -4254,14 +4312,31 @@ impl SimulatedVenue {
         // change: it only ever drops a bar.
         let observation = &self.as_applied(instrument, *observation);
         // The state the observation leaves, which is the one its bar is matched in.
-        let (trading, resumed_at) = self
-            .market(instrument)
-            .map_or((VenueTradingState::Trading, None), |market| {
-                (market.trading, market.resumed_at)
-            });
-        let (trading, resumed_at) = trading_after(trading, resumed_at, observation, time_exchange);
+        let last = self.market(instrument);
+        let (trading, resumed_at) = last.map_or((VenueTradingState::Trading, None), |market| {
+            (market.trading, market.resumed_at)
+        });
+        let repeats = observation
+            .bar
+            .and_then(|bar| span_of(last, bar, time_exchange, observed_at).repeats);
+        let (trading, resumed_at) = trading_after(
+            trading,
+            resumed_at,
+            observation.trading,
+            renews_market(observation.fresh, repeats),
+            time_exchange,
+        );
         let closed = self.session_would_gate(instrument, time_exchange, observation.bar.as_ref());
-        self.bar_releases(observation, matches_in(trading, resumed_at) && !closed)
+        let matches = matches_in(trading, resumed_at) && !closed;
+        match self.bar_releases(observation, repeats, matches) {
+            BarReleases::Nothing => false,
+            BarReleases::Every => true,
+            BarReleases::ArrivedBefore(traded) => {
+                self.account
+                    .orders()
+                    .holds_past_from_before(instrument, time_exchange, traded)
+            }
+        }
     }
 
     /// Records `trade_price` and `reference` toward `instrument`'s reference price, when its
@@ -4373,14 +4448,28 @@ impl SimulatedVenue {
         }
     }
 
-    /// Whether `observation` carries a bar that releases the orders held for one, given whether it
-    /// leaves the instrument matching (see [`VenueInstrumentMarket::matches`]): any bar, unless
-    /// [`StaleMarketPolicy::Wait`] asks for one something traded in, and none while the
-    /// instrument is halted.
-    fn bar_releases(&self, observation: &MarketObservation, matches: bool) -> bool {
-        matches
-            && observation.bar.is_some()
-            && (observation.fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }))
+    /// Which of the orders held for a bar the one `observation` carries releases, given what it
+    /// [`repeats`](RestingBar::repeats) and whether it leaves the instrument matching (see
+    /// [`VenueInstrumentMarket::matches`]): none while the instrument is halted, and otherwise all,
+    /// unless [`StaleMarketPolicy::Wait`] asks for a bar something traded in since the order
+    /// arrived.
+    fn bar_releases(
+        &self,
+        observation: &MarketObservation,
+        repeats: Option<Timestamp>,
+        matches: bool,
+    ) -> BarReleases {
+        if !matches || observation.bar.is_none() {
+            return BarReleases::Nothing;
+        }
+        match self.stale_market {
+            StaleMarketPolicy::Off => BarReleases::Every,
+            StaleMarketPolicy::Wait { .. } => match (observation.fresh, repeats) {
+                (false, _) => BarReleases::Nothing,
+                (true, Some(traded)) => BarReleases::ArrivedBefore(traded),
+                (true, None) => BarReleases::Every,
+            },
+        }
     }
 
     /// Retires every order still held as expired, filled nothing, stamped `time_exchange`:
@@ -5001,14 +5090,34 @@ impl SimulatedVenue {
     /// observation left under [`StaleMarketPolicy::Wait`]. A market order fills, and a limit order
     /// is decided as if it arrived to that market — see
     /// [`release_held_limit`](Self::release_held_limit).
+    ///
+    /// `arrived_before` limits it to the orders that arrived before that instant, and leaves the rest
+    /// held.
     fn release(
         &mut self,
         instrument: &InstrumentNameExchange,
         release: Release<'_>,
+        arrived_before: Option<Timestamp>,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
-        let held = self.account.take_held(instrument);
-        if held.is_empty() {
+        let (held, released) = match arrived_before {
+            None => {
+                let held = self.account.take_held(instrument);
+                let released = held.len();
+                (held, released)
+            }
+            // Those left stay in the hold, and are behind each one released.
+            Some(before) => {
+                let orders = self.account.orders();
+                let held = orders.held_on(instrument).to_vec();
+                let released = held
+                    .iter()
+                    .take_while(|cid| orders.arrived_before(cid, before))
+                    .count();
+                (held, released)
+            }
+        };
+        if released == 0 {
             return Vec::new();
         }
 
@@ -5021,8 +5130,8 @@ impl SimulatedVenue {
             }
         };
 
-        let mut events = Vec::with_capacity(held.len() * 4);
-        for (at, cid) in held.iter().enumerate() {
+        let mut events = Vec::with_capacity(released * 4);
+        for (at, cid) in held.iter().take(released).enumerate() {
             let behind = &held[at + 1..];
             // Handed out by the held index with nothing in between, so this always finds it.
             let Some(resting) = self.account.remove_order(cid) else {
@@ -6601,7 +6710,8 @@ impl SimulatedVenue {
     ///   feed going down says nothing new about the price, only that nothing more is arriving.
     /// - **What clears it:** the next fresh observation of `instrument`, and nothing else. An
     ///   observation that is not fresh, such as a bar reported with zero volume, moves the price
-    ///   but leaves the mark. So does an observation of another instrument.
+    ///   but leaves the mark. So does a bar that repeats trading already matched, which a venue
+    ///   does not take as fresh, and so does an observation of another instrument.
     /// - **An instrument the venue holds no market for** is left alone: it is unpriced, not stale,
     ///   and its first observation prices it.
     /// - **Marking an instrument already marked** keeps the earlier instant.
@@ -11449,12 +11559,33 @@ struct RestingBar {
     /// no earlier than the end of a bar of the same timeframe matched just before it. For a bar of
     /// unknown length, the venue's previous observation of the instrument. `None` if neither says.
     began: Option<Timestamp>,
-    /// Whether the bar repeats trading the resting orders were already matched against, so that
-    /// it is no evidence for them: see [`Matched::is_repeated_by`].
-    repeats: bool,
+    /// Up to when the trading that the bar repeats went on, where it repeats trading the resting
+    /// orders were already matched against, so that it is no evidence for them: see
+    /// [`Matched::is_repeated_by`]. `None` for a bar that repeats nothing.
+    repeats: Option<Timestamp>,
     /// Whether the bar is the first observation of a session of the instrument's calendar: see
     /// [`SimulatedVenue::opens_session`]. `false` for a bar that [`repeats`](Self::repeats).
     opens_session: bool,
+}
+
+/// Which of the orders held for a bar a bar releases. See [`SimulatedVenue::bar_releases`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarReleases {
+    Nothing,
+    Every,
+    /// Those that arrived before the last trading the bar repeats, which it shows the market
+    /// trading after. The venue has seen nothing trade since the others arrived.
+    ArrivedBefore(Timestamp),
+}
+
+impl BarReleases {
+    /// The instant an order must have arrived before to be released, or `None` for no limit.
+    fn arrived_before(self) -> Option<Timestamp> {
+        match self {
+            Self::ArrivedBefore(traded) => Some(traded),
+            Self::Nothing | Self::Every => None,
+        }
+    }
 }
 
 /// How an observation meets one resting order. See [`resting_reach`].
@@ -25735,6 +25866,7 @@ mod tests {
     mod order_rules;
     mod post_only_crossing;
     mod reference_band;
+    mod repeated_bar_freshness;
     mod resting_fill;
     mod resting_queue;
     mod resting_volume;

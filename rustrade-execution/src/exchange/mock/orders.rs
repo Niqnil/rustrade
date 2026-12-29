@@ -735,10 +735,39 @@ impl OpenOrders {
     /// Whether any order held on `instrument` is still working after `at`: one that does not retire
     /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
     pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.any_held_past(instrument, at, |_| true)
+    }
+
+    /// [`holds_past`](Self::holds_past), asked only of the orders that arrived before `arrival`.
+    pub(crate) fn holds_past_from_before(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        arrival: Timestamp,
+    ) -> bool {
+        self.any_held_past(instrument, at, |cid| self.arrived_before(cid, arrival))
+    }
+
+    /// Whether any order held on `instrument` that is `counted` is still working after `at`.
+    fn any_held_past(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        counted: impl Fn(&ClientOrderId) -> bool,
+    ) -> bool {
         self.held_on(instrument)
             .iter()
+            .filter(|cid| counted(cid))
             .filter_map(|cid| self.by_id.get(cid))
             .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
+    }
+
+    /// Whether the order held under `cid` arrived before `instant`. A held order cannot be amended,
+    /// so its [`Open::time_exchange`] is when it arrived.
+    pub(crate) fn arrived_before(&self, cid: &ClientOrderId, instant: Timestamp) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| resting.order.state.time_exchange < instant)
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.

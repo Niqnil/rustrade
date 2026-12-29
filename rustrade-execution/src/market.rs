@@ -344,6 +344,14 @@ pub struct MarketObservation {
     /// observation still moves the price the venue holds, but it is not evidence that anyone could
     /// trade at it, which is what a venue's
     /// [`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) measures a market's age from.
+    ///
+    /// A driver says this of the observation alone. A bar that repeats trading the venue already
+    /// matched is as old as that trading, so **the venue does not take it as fresh, whatever this
+    /// says**: see [`RestingFill`](crate::fill::RestingFill)'s `# A feed of more than one
+    /// timeframe`. A repeated bar that is fresh here still does two things. Its close is still the
+    /// venue's price, which can fill a resting order it reaches. And of the orders held for a bar,
+    /// it releases those that arrived before the last of the trading it repeats (see
+    /// [`StaleMarketPolicy::Wait`](crate::fill::StaleMarketPolicy::Wait)).
     pub fresh: bool,
 
     /// Whether the instrument can trade now, when this observation is a report of that, and
