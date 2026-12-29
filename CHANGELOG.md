@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`quick-xml` 0.42 → 0.43** (`rustrade-data`, `ibkr` feature). Its errors now name only the kind of
+  failure and keep the detail in their cause, so the IBKR Flex parsers write the causes into
+  `IbkrFlexError::Parse`: "ill-formed XML: expected `</a>`, but `</b>` was found". The message is
+  still token-scrubbed and bounded to 1 KiB. 0.43 also refuses some invalid XML that 0.42 read, such
+  as a namespace prefix declared twice on one element.
+
 ## [0.27.0] - 2026-12-29
 
 ### Added
