@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-29
+
 ### Added
 
 - **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
@@ -23,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
   has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
   every bar beside a feed of quotes alone, or of quotes and trades unless the venue models the queue
-  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed` if the feed is out
-  of order or reaches no venue, or if the strategy's data has a bar with no period on an instrument
-  the feed covers.
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed`, which holds a
+  `VenueFeedError`, if the feed is out of order or reaches no venue, or if the strategy's data has a
+  bar with no period on an instrument the feed covers. `SimStepper` refuses a venue event stamped
+  outside its step with `SimStepError::VenueEventOffStep`. The feed is the new trait
+  `BacktestVenueFeed`, with `NoVenueFeed` for none, the default of `BacktestArgsConstant`'s new
+  type parameter.
   - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
     an arm for `VenueFeed`.
   - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
@@ -116,6 +121,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
   first, but now warns, and the venue is given both. Of an instrument's bars at one instant, only
   the first now releases a market order held under `MarketOrderTiming::NextBar`.
+- **A candle that repeats trading already matched no longer makes a stale market fresh on a
+  simulated venue** (`rustrade-execution`, `rustrade`, #1384). Beside trades or finer candles, an
+  hourly candle reset the market's age at its close, however long before the last trade was. The
+  market is now as old as the trading the candle repeats:
+  - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
+    than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
+    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or
+    fill-or-kill order does not wait: it is refused on that close, and one already held for the next
+    bar is ended by the candle if the venue has seen nothing trade since it arrived.
+  - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
+  - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
+    trades unless the queue is modelled (`QueueModel::Displayed`).
+- **A market order that arrives partway through a bar no longer fills at that bar's open**
+  (`rustrade-execution`, #1385). Under `MarketOrderTiming::NextBar(NextBarPrice::Open)` it filled at
+  a price from before it was sent, by up to a whole bar. It now fills at the bar's close, unless it
+  arrived within a grace period of the bar's beginning. The new
+  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to two round trips of the
+  venue's latency, so an order sent on a bar's close still fills at the next bar's open, one in a
+  cancel-then-open group included. The same goes for a limit order that `StaleMarketPolicy::Wait`
+  holds for the next bar.
+  - Give bars their `period`: without it, an order sent in a gap between bars of one session, or of
+    a venue with no session calendar, fills at the close.
+  - An order sent on daily bars between one trading day and the next, later than the grace period
+    after the close, fills at the open only if the venue has a session calendar.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the
@@ -124,7 +153,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell. One written by an earlier release does not: it still loads, and is refused only if it
   holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
   restored as a cross margin account.
-
 - **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
   `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
   names the order. When an account snapshot was that report, the position the fill closed and its

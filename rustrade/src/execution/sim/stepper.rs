@@ -130,11 +130,13 @@ pub type StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind> = <Si
 /// [`MockExecutionConfig::market_order_timing`] removes it. Under
 /// [`MarketOrderTiming::NextBar`] a market order sent after the instant `T` is held, and a
 /// [`settle`](Self::settle) returns with it open. The next step whose bar is for that instrument
-/// fills it at that bar's open, or at its worst price as a stress bound, and shows the `Engine` the
+/// fills it at that bar's open (or its close, for an order that arrived more than a grace period
+/// after the bar began: see [`NextBarPrice::Open`]), or at its worst price as a stress bound, and shows the `Engine` the
 /// fill before the bar. An order still held at [`finish`](Self::finish) is answered as expired.
 ///
 /// [`MockExecutionConfig::market_order_timing`]: rustrade_execution::client::mock::MockExecutionConfig::market_order_timing
 /// [`MarketOrderTiming::NextBar`]: rustrade_execution::fill::MarketOrderTiming::NextBar
+/// [`NextBarPrice::Open`]: rustrade_execution::fill::NextBarPrice::Open
 ///
 /// # Latency
 /// With a non-zero [`latency`](rustrade_execution::client::mock::MockExecutionConfig::latency), a

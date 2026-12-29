@@ -504,8 +504,9 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// The one exception to claim 3. Under
 /// [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar) a venue
 /// holds a market order for its instrument's next bar and fills it at that bar's price. A bar is
-/// stamped at its close, but the order traded at its start, so the fill happened **before** the
-/// event that reports it. This runner therefore holds back a bar that releases a held order until
+/// stamped at its close, but the order traded during it, at its open where it was there for that
+/// (see [`NextBarPrice::Open`](rustrade_execution::fill::NextBarPrice::Open)), so the fill
+/// happened **before** the event that reports it. This runner therefore holds back a bar that releases a held order until
 /// everything due no later than it has been shown, and only then shows the bar:
 ///
 /// - At `from_venue = 0` the fill is due at the bar's own instant, and as an account event it
@@ -544,6 +545,11 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   than the bar is not filled in: nothing is matched there, and a warning says so if the bar
 ///   reached prices the venue feed never showed. The warnings compare the bar with the trading
 ///   since the bar before it, for up to eight timeframes of an instrument.
+/// - **A source bar left out does not make a stale market fresh.** Under
+///   [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) the market is
+///   then as old as what the venue feed last showed of it, so an order sent on the close of an
+///   hourly bar waits if that was longer than `max_age` ago. A source bar that is matched itself,
+///   as beside a venue feed of quotes, is fresh at its close.
 /// - **Only bars are recognised as repeats.** A trade in both feeds is matched twice, so leave
 ///   trades out of the source on an instrument whose venue feed holds the same trading.
 /// - **A source bar on an instrument the feed covers must have a period.** Without one, a venue

@@ -311,8 +311,39 @@ pub enum MarketOrderTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum NextBarPrice {
-    /// The next bar's open: the first price the market traded at after the order was sent. The
-    /// realistic choice.
+    /// The next bar's open, or its close for an order that arrived more than a grace period after
+    /// the bar began. The realistic choice.
+    ///
+    /// The open is the first price the market traded at after an order that was there when the bar
+    /// began. One that arrives later was not there for it, so it trades at the bar's **close**: if
+    /// anything in the bar traded after the order arrived, the close did. An order sent on the
+    /// close of the bar before arrives late by its latency alone, and the open is still the best
+    /// estimate of what it traded at, so an order within [`MockExecutionConfig::next_bar_grace`] of
+    /// the bar's beginning is given the open too.
+    ///
+    /// # When a bar began
+    /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the end
+    /// of the bar before it, if that is of the same timeframe: a bar cut short by its session is
+    /// still labelled a whole period long. **Give bars their period.** One that states none is
+    /// taken to begin where the instrument's last bar ended, so after a gap in the feed it covers
+    /// the gap, and an order sent in the gap trades at the close. The first bar a venue sees, or
+    /// sees after a restore, gives every order the open if it states no period.
+    ///
+    /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
+    /// begins no earlier than the first session it holds anything from. So an order sent overnight
+    /// trades at the open of the next day's bar, though a daily bar begins a day before it ends:
+    /// from one trading day to the next, at the close before if bars are stamped at the close.
+    /// Without a calendar the venue cannot tell, and an order that arrives more than the grace
+    /// period after that instant trades at the close. A bar that holds trading from before the
+    /// session too, as on a feed of extended hours, still gives its own open, which can be from
+    /// before the order.
+    ///
+    /// A bar of any timeframe releases the order. Where a longer bar and a shorter one close at one
+    /// instant, feed the shorter first: an order sent on the short close before them arrived partway
+    /// through the longer bar, and would trade at its close.
+    ///
+    /// [`MockExecutionConfig::next_bar_grace`]: crate::client::mock::MockExecutionConfig::next_bar_grace
+    /// [`MockExecutionConfig::sessions`]: crate::client::mock::MockExecutionConfig::sessions
     Open,
 
     /// The next bar's worst price for the order: its high for a buy, its low for a sell.
@@ -322,6 +353,9 @@ pub enum NextBarPrice {
     /// the longer or more volatile the bar. Its use is as a stress test: a strategy that still
     /// makes money under it does not owe its edge to fill quality. It already charges more than
     /// any slippage would, so combining it with slippage counts the same cost twice.
+    ///
+    /// It is the whole bar's extreme for an order that arrived partway through the bar too, which
+    /// is never better than the extreme of what was left of it.
     AdverseExtreme,
 }
 
@@ -372,6 +406,12 @@ pub enum StaleMarketPolicy {
     /// its own and fresh, which is why a spread on a bar feed belongs on the bar. An
     /// observation exactly `max_age` old is still fresh, so a `max_age` of zero accepts an order
     /// only at the instant of a fresh observation.
+    ///
+    /// A bar that repeats trading the venue already matched against, as an hourly bar beside
+    /// one-second bars does, is as old as the trading it repeats (see [`RestingFill`]'s
+    /// `# A feed of more than one timeframe`). However much traded in it, the venue does not take
+    /// it as fresh. Beside quotes alone, or quotes and trades unless the queue is modelled
+    /// ([`QueueModel::Displayed`]), a bar repeats nothing, and is fresh if something traded in it.
     ///
     /// An instrument whose venue has no price at all is not stale but unpriced: its market orders
     /// are rejected and its limit orders rest, as they do without this policy.
@@ -429,7 +469,9 @@ pub enum StaleMarketPolicy {
     /// A limit order already resting is filled, as without this policy, when a fresh observation
     /// reaches it under [`RestingFill`]. An observation that is not fresh, such as a bar reported
     /// with zero volume, still moves the price the venue holds but fills no resting order, however
-    /// far it moves: it is not evidence that anything traded there.
+    /// far it moves: it is not evidence that anything traded there. The close of a bar that repeats
+    /// trading already matched is, so it can still fill an order it reaches, as [`RestingFill`]'s
+    /// `# A feed of more than one timeframe` says.
     ///
     /// # With [`MarketOrderTiming::NextBar`]
     /// Every market order already waits for its instrument's next bar and fills at that bar's
@@ -443,6 +485,10 @@ pub enum StaleMarketPolicy {
     /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
     /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
     /// on a stale market is rejected, as above.
+    ///
+    /// A bar that repeats trading already matched releases the orders that arrived before the last
+    /// of that trading. For those that arrived at it or later the venue has seen nothing trade
+    /// since, so to them it is as a bar with zero volume.
     ///
     /// # Needs a market feed
     /// A [`RequestPriced`](crate::exchange::mock::venue::VenueRegime::RequestPriced) venue, the
@@ -566,7 +612,8 @@ pub enum BandPolicy {
 /// order as [`Hold`](Self::Hold) does, under either policy, so that nothing fills at a price from
 /// the halt. That observation crosses the resting
 /// orders it reaches, each at its limit, then releases the held orders, as a fresh observation
-/// releases them under [`StaleMarketPolicy::Wait`].
+/// releases them under [`StaleMarketPolicy::Wait`]. A bar that repeats trading already matched is
+/// not one, since that trading may be from before the halt.
 ///
 /// What counts as after the report is the order the venue is fed in, not the observation's own
 /// stamp: the venue's clock never runs back, so an observation fed after the report is the
@@ -817,6 +864,9 @@ pub enum PostOnlyCrossing {
 /// for nothing. In a stretch with no finer data at all, the coarser bar is matched as the only one
 /// is.
 ///
+/// - **A bar left out is as old as what it repeats,** so the venue does not take it as
+///   [`fresh`](crate::market::MarketObservation::fresh). See [`StaleMarketPolicy::Wait`] and
+///   [`HaltPolicy`]'s `# The resume`.
 /// - **Only whole bars are left out.** Where the finer data covers part of a bar, a low or high
 ///   reached in the rest of it fills nothing.
 /// - **The venue still takes its price from a bar left out.** On a feed with no book, its close is
@@ -835,7 +885,8 @@ pub enum PostOnlyCrossing {
 /// - **A print beside a book** counts only where the queue is modelled
 ///   ([`QueueModel::Displayed`]). Otherwise it reaches no order, and a bar is still matched.
 /// - **A venue restored from a snapshot** does not know what was matched before it, so the first
-///   bar that covers trading from before the snapshot can fill a part-filled order from it again.
+///   bar that covers trading from before the snapshot can fill a part-filled order from it again,
+///   and is fresh.
 ///
 /// # What it does not cover
 /// How much fills. A reached order fills its whole remainder unless the venue is configured with
@@ -1133,12 +1184,21 @@ pub enum BarShareError {
 }
 
 impl NextBarPrice {
-    /// The reference price `bar` gives an order on `side`.
+    /// The reference price `bar` gives an order on `side` that was there when the bar began. One
+    /// that arrived too late for that may be given another: see [`Open`](Self::Open).
     pub fn reference(self, side: Side, bar: &MarketBar) -> Decimal {
         match (self, side) {
             (Self::Open, _) => bar.open,
             (Self::AdverseExtreme, Side::Buy) => bar.high,
             (Self::AdverseExtreme, Side::Sell) => bar.low,
+        }
+    }
+
+    /// The reference price `bar` gives an order on `side` that arrived too late for its open.
+    pub(crate) fn late_reference(self, side: Side, bar: &MarketBar) -> Decimal {
+        match self {
+            Self::Open => bar.close,
+            Self::AdverseExtreme => self.reference(side, bar),
         }
     }
 }
@@ -1147,6 +1207,20 @@ impl NextBarPrice {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_order_too_late_for_a_bars_open_is_given_its_close_but_the_same_extreme() {
+        let price = |units: i64| Decimal::from(units);
+        let bar = MarketBar::new(price(101), price(112), price(95), price(110));
+        for side in [Side::Buy, Side::Sell] {
+            assert_eq!(NextBarPrice::Open.late_reference(side, &bar), price(110));
+            let extreme = NextBarPrice::AdverseExtreme;
+            assert_eq!(
+                extreme.late_reference(side, &bar),
+                extreme.reference(side, &bar)
+            );
+        }
+    }
 
     #[test]
     fn the_next_bar_price_is_its_open_or_its_worst_for_the_side() {
