@@ -361,6 +361,10 @@ pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
 /// day before `date` traded, its bar closes on `date` itself, at the time of that first trade:
 /// 08:00 UTC at the earliest. With such bars alone, midnight UTC at the end of `date` serves: it is
 /// after that bar, and before the one for `date`, which closes a day later.
+///
+/// Weekly and monthly bars that close a week or a month after their first trade can close on `date`
+/// or later still. Stamp the split after the last one that opened before `date` has closed, and
+/// before the next one closes.
 pub fn split_event_instant(date: Date) -> Option<Timestamp> {
     Offset::UTC
         .to_timestamp(date.to_datetime(Time::constant(8, 0, 0, 0)))

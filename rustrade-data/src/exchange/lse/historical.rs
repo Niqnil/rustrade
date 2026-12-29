@@ -625,9 +625,10 @@ impl LseClient {
     /// after that first trade. Sessions are shorter than a day, so this is never before the session
     /// ends: a backtest sees a daily bar no earlier than its session's close, and sometimes later.
     ///
-    /// The daily bar of the day before a stock split therefore closes on the split's own date, at
-    /// [`split_event_instant`] or later. In a backtest of unadjusted daily bars, stamp the split as
-    /// that function's "When to override" says for such bars.
+    /// If the day before a stock split traded, its daily bar therefore closes on the split's own
+    /// date, at [`split_event_instant`] or later, and a weekly or monthly bar can too, or later
+    /// still. In a backtest of such bars with unadjusted prices, stamp the split as that function's
+    /// "When to override" says for them.
     ///
     /// [`split_event_instant`]: rustrade_instrument::corporate_action::split_event_instant
     ///

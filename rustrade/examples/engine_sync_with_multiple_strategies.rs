@@ -324,7 +324,7 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
 
     /// Restates the market data, then each strategy's own position at the restated price, as the
     /// engine does with the account's. Under `SplitRoundingPolicy::Floor` each position is rounded
-    /// by itself, so the strategies' shares can then add up to fewer than the account's.
+    /// by itself, so the strategies' shares can then add up to something other than the account's.
     fn apply_split(
         &mut self,
         ratio: SplitRatio,
