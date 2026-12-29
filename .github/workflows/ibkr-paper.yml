@@ -184,7 +184,7 @@ jobs:
 
       # Reads CI's test cache, never saves to it: this job builds two packages with one feature,
       # and saving that under CI's key would leave CI a smaller cache.
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-test"
           save-if: false

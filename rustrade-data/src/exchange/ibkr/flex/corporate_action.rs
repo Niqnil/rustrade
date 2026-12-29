@@ -25,6 +25,7 @@
 
 use jiff::civil::Date;
 use rust_decimal::Decimal;
+use rustrade_integration::error::message_with_causes;
 use serde::Deserialize;
 use smol_str::SmolStr;
 use tracing::warn;
@@ -232,11 +233,17 @@ pub(super) fn parse_corporate_actions_scrubbed(
         }
     }
 
-    // Bounded for the same reason: a `DeError` embeds the deserialiser's rendering of the offending
-    // input (quick-xml's `UnexpectedStart` carries the raw tag bytes it choked on), so the message
-    // length tracks the document, not the failure.
+    // Bounded for the same reason: a `DeError` and its causes embed the deserialiser's rendering of
+    // the offending input (quick-xml's mismatched end tag names both tags), so the message length
+    // tracks the document, not the failure.
     let response: RawFlexQueryResponse = quick_xml::de::from_str(xml).map_err(|e| {
-        finish_parse_error(format!("failed to parse Flex statement XML: {e}"), token)
+        finish_parse_error(
+            format!(
+                "failed to parse Flex statement XML: {}",
+                message_with_causes(&e)
+            ),
+            token,
+        )
     })?;
 
     Ok(response
@@ -424,7 +431,8 @@ mod tests {
         }
 
         // A correct root that then fails to deserialize, driving the `DeError` branch. The inner
-        // tag is left unclosed so quick-xml reports a mismatched end tag, embedding the long name.
+        // tag is left unclosed so quick-xml reports a mismatched end tag, whose cause embeds the long
+        // name.
         // (A malformed *attribute* would not do: `quantity` is `Option<String>` and an unparseable
         // value is coerced to `0` with a warn, so it returns `Ok` and would test nothing.)
         let huge_body = format!(
@@ -436,6 +444,10 @@ mod tests {
                 assert!(
                     message.starts_with("failed to parse Flex statement XML"),
                     "must reach the deserialiser branch, got: {message}"
+                );
+                assert!(
+                    message.contains(&"a".repeat(512)),
+                    "must embed the input, or the bound below proves nothing, got: {message}"
                 );
                 assert!(
                     message.len() <= MAX_ERROR_BODY_BYTES,
