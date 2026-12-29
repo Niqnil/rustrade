@@ -67,9 +67,13 @@ pub enum CorporateActionRefusal {
     InstrumentKindNotSupported,
     /// The venue does not model this kind of action.
     KindNotSupported,
-    /// The venue lists another split-eligible instrument on the same pair. Both would adjust the
-    /// options on that pair, and nothing says which of the two those are written on. The engine
+    /// The venue lists another split-eligible instrument on the same pair. A split of either would
+    /// adjust the options on that pair, and nothing says which of the two those are written on.
+    /// Refused whatever the ratio, and whether or not the venue lists such an option. The engine
     /// refuses the split for the same reason.
+    ///
+    /// Applying the action again does not help, as a venue's instruments are fixed when it is
+    /// built. Build it with one split-eligible instrument for each pair.
     AmbiguousSplitTarget,
     /// An order on another instrument holds the equity, as a sell of it against another quote
     /// asset does. The venue would have to restate that order's hold with the split, which it
