@@ -332,10 +332,11 @@ pub enum NextBarPrice {
     /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
     /// begins no earlier than the first session it holds anything from. So an order sent overnight
     /// trades at the open of the next day's bar, though a daily bar begins a day before it ends:
-    /// from one trading day to the next, at the close before. Without a calendar the venue cannot
-    /// tell, and an order sent after that instant trades at the close. A bar that holds trading
-    /// from before the session too, as on a feed of extended hours, still gives its own open, which
-    /// can be from before the order.
+    /// from one trading day to the next, at the close before if bars are stamped at the close.
+    /// Without a calendar the venue cannot tell, and an order that arrives more than the grace
+    /// period after that instant trades at the close. A bar that holds trading from before the
+    /// session too, as on a feed of extended hours, still gives its own open, which can be from
+    /// before the order.
     ///
     /// A bar of any timeframe releases the order. Where a longer bar and a shorter one close at one
     /// instant, feed the shorter first: an order sent on the short close before them arrived partway

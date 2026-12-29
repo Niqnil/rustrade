@@ -125,8 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds for the next bar.
   - Give bars their `period`: without it, an order sent in a gap between bars of one session, or of
     a venue with no session calendar, fills at the close.
-  - An order sent on daily bars between one trading day and the next fills at the open only if the
-    venue has a session calendar.
+  - An order sent on daily bars between one trading day and the next, later than the grace period
+    after the close, fills at the open only if the venue has a session calendar.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

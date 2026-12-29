@@ -2770,17 +2770,25 @@ fn minute_opening_at(secs: i64, open: Decimal) -> EngineEvent<DataKind> {
 }
 
 /// The open of a cancel-then-open group sent on a bar's close waits for the cancel's answer, so it
-/// arrives three legs after the close. The venue allows two round trips by default, so it still
-/// fills at the open of the bar that began on that close, as it would not after one.
+/// arrives three legs after the close. Sent once a fill at that close is reported, a leg after it,
+/// it arrives two round trips after the close, which is what the venue allows by default: both
+/// still fill at the open of the bar that began on that close.
 #[test]
 fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_cancel() {
     // Three seconds each way.
     let next_bar =
         config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
-    let one_round_trip = next_bar
-        .clone()
-        .with_next_bar_grace(std::time::Duration::from_secs(6));
-    for (config, price) in [(next_bar, dec!(101)), (one_round_trip, dec!(110))] {
+    let within = |secs| {
+        next_bar
+            .clone()
+            .with_next_bar_grace(std::time::Duration::from_secs(secs))
+    };
+    for (config, sent_at, price) in [
+        (next_bar.clone(), 120, dec!(101)),
+        (next_bar.clone(), 123, dec!(101)),
+        (within(8), 120, dec!(110)),
+        (within(11), 123, dec!(110)),
+    ] {
         let start = usdt(dec!(10_000));
         let mut s = session_configured(config, start, None, DefaultStrategy::default());
         let first = minute_opening_at(60, dec!(100));
@@ -2790,6 +2798,9 @@ fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_c
             .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(50), "resting"));
         let second = minute_opening_at(120, dec!(110));
         s.stepper.step(&mut s.engine, at(120), [second]).unwrap();
+        if sent_at > 120 {
+            s.stepper.step(&mut s.engine, at(sent_at), []).unwrap();
+        }
 
         let Command::SendOpenRequests(OneOrMany::One(open)) =
             order(BTC, Side::Buy, dec!(1), "swapped")
@@ -2818,7 +2829,8 @@ fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_c
                 .iter()
                 .map(|fill| (fill.2, fill.4))
                 .collect::<Vec<_>>(),
-            [(price, at(180))]
+            [(price, at(180))],
+            "sent at {sent_at}"
         );
     }
 }
