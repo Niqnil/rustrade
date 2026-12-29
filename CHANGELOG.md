@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-29
+
 ### Added
 
 - **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
@@ -23,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
   has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
   every bar beside a feed of quotes alone, or of quotes and trades unless the venue models the queue
-  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed` if the feed is out
-  of order or reaches no venue, or if the strategy's data has a bar with no period on an instrument
-  the feed covers.
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed`, which holds a
+  `VenueFeedError`, if the feed is out of order or reaches no venue, or if the strategy's data has a
+  bar with no period on an instrument the feed covers. `SimStepper` refuses a venue event stamped
+  outside its step with `SimStepError::VenueEventOffStep`. The feed is the new trait
+  `BacktestVenueFeed`, with `NoVenueFeed` for none, the default of `BacktestArgsConstant`'s new
+  type parameter.
   - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
     an arm for `VenueFeed`.
   - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
@@ -135,7 +140,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell. One written by an earlier release does not: it still loads, and is refused only if it
   holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
   restored as a cross margin account.
-
 - **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
   `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
   names the order. When an account snapshot was that report, the position the fill closed and its
