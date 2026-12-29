@@ -109,10 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   market is now as old as the trading the candle repeats:
   - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
     than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
-    the last trade, or ends a feed reported down.
+    the last trade, or ends a feed reported down. An immediate-or-cancel or fill-or-kill order does
+    not wait: it is refused on that close, and one already held for the next bar is ended by the
+    candle if nothing has traded since it arrived.
   - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
-  - A candle is still fresh with nothing finer over it, and beside quotes or, unless the queue is
-    modelled (`QueueModel::Displayed`), beside trades on an instrument with a book.
+  - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
+    trades unless the queue is modelled (`QueueModel::Displayed`).
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

@@ -376,8 +376,8 @@ pub enum StaleMarketPolicy {
     /// A bar that repeats trading the venue already matched against, as an hourly bar beside
     /// one-second bars does, is as old as the trading it repeats (see [`RestingFill`]'s
     /// `# A feed of more than one timeframe`). However much traded in it, the venue does not take
-    /// it as fresh. Beside quotes, or beside trades on an instrument with a book whose queue is not
-    /// modelled, a bar repeats nothing, and is fresh if something traded in it.
+    /// it as fresh. Beside quotes alone, or quotes and trades unless the queue is modelled
+    /// ([`QueueModel::Displayed`]), a bar repeats nothing, and is fresh if something traded in it.
     ///
     /// An instrument whose venue has no price at all is not stale but unpriced: its market orders
     /// are rejected and its limit orders rest, as they do without this policy.
@@ -452,8 +452,8 @@ pub enum StaleMarketPolicy {
     /// on a stale market is rejected, as above.
     ///
     /// A bar that repeats trading already matched releases the orders that arrived before the last
-    /// of that trading. For those that arrived at it or later nothing has traded since, so it is a
-    /// bar with zero volume.
+    /// of that trading. For those that arrived at it or later the venue has seen nothing trade
+    /// since, so to them it is as a bar with zero volume.
     ///
     /// # Needs a market feed
     /// A [`RequestPriced`](crate::exchange::mock::venue::VenueRegime::RequestPriced) venue, the
