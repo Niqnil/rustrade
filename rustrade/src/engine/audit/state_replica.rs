@@ -16,7 +16,7 @@ use rustrade_integration::collection::none_one_or_many::NoneOneOrMany;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{AccountEvent, order::request::ReduceOnly, trade::TradeId};
 use rustrade_instrument::{
-    corporate_action::CorporateActionKind,
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     instrument::{InstrumentIndex, kind::InstrumentKind},
 };
 use rustrade_integration::Terminal;
@@ -380,7 +380,7 @@ where
                 instrument,
                 kind,
                 policy,
-                effective_time: _,
+                effective_time,
             } => {
                 // Hybrid replay (mirrors the live `process_corporate_action`):
                 //  - the split rescale is deterministic ⇒ event-replay it for every position
@@ -456,21 +456,21 @@ where
                 // replica tracks the same orders from the same reports, so the shared prepare pass
                 // rescaled exactly the orders it holds. The before/after terms feed only the live
                 // observable.
-                let _ = self
+                let instrument_state = self
                     .replica_engine_state_mut()
                     .instruments
-                    .instrument_index_mut(&instrument)
+                    .instrument_index_mut(&instrument);
+                let _ = instrument_state
                     .orders
                     .commit_split(split_plan.equity_orders);
 
-                // Last price for the eager `pnl_unrealised` recompute — same source the live
-                // handler reads. Identical here because the replica replayed the same market data.
-                let last_price = self
-                    .replica_engine_state()
-                    .instruments
-                    .instrument_index(&instrument)
+                // Restate the held market, then read the last price for the eager `pnl_unrealised`
+                // recompute, as the live handler does. Identical here because the replica replayed
+                // the same market data.
+                instrument_state
                     .data
-                    .price();
+                    .apply_split(ratio, policy, effective_time);
+                let last_price = instrument_state.data.price();
 
                 // Commit the split to ALL positions (N in Hedging), driving from the plan's
                 // pre-computed rescales (mirrors the live handler). The plan already carries owned
@@ -572,6 +572,14 @@ where
                         // Rescale the option's tracked orders, held or unheld (mirrors the live
                         // handler, which does so before its unheld early-out).
                         let _ = option_state.orders.commit_split(opt_plan.orders);
+
+                        // Restate the option's held market, held or unheld (mirrors the live
+                        // handler).
+                        option_state.data.apply_split(
+                            ratio,
+                            SplitRoundingPolicy::Fractional,
+                            effective_time,
+                        );
 
                         // Unheld option: strike correction and order rescale are the whole job,
                         // mirroring the live handler.

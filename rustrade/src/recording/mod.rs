@@ -51,9 +51,10 @@
 //! - Between two of the strategy's own market events an open position's price does not move. With a
 //!   [venue feed](crate::backtest::BacktestArgsConstant::with_venue_feed), which the engine never
 //!   sees, the PnL between the strategy's bars is known only at fills.
-//! - A split that takes effect between market events marks the position at the last price before
-//!   the split until the instrument's next one, so the PnL is wrong in that gap, by up to the
-//!   position's whole value.
+//! - A price from before a split that reaches the engine after it can mark the position on the old
+//!   scale until the instrument's next price, so the PnL can be wrong in that gap, by up to several
+//!   times the position's value. See
+//!   [`InstrumentDataState::apply_split`](crate::engine::state::instrument::data::InstrumentDataState::apply_split).
 //! - A [`SimStepper`](crate::execution::sim::SimStepper) is sampled once a call, at the instant it
 //!   moved to, though a call can book fills from before it. See [`Recorder::record`].
 //! - When fills held back for their order's acknowledgement are booked together and close several

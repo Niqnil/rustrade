@@ -52,7 +52,10 @@ use rustrade_execution::{
     order::request::{OrderRequestAmend, OrderRequestCancel, OrderRequestOpen},
 };
 use rustrade_instrument::{
-    exchange::ExchangeId, index::IndexedInstruments, instrument::InstrumentIndex,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
+    exchange::ExchangeId,
+    index::IndexedInstruments,
+    instrument::InstrumentIndex,
 };
 use serde::Deserialize;
 use std::{fs::File, io::BufReader, sync::Arc};
@@ -189,6 +192,24 @@ impl InstrumentDataState for CandleInstrumentData {
 
     fn price(&self) -> Option<Decimal> {
         self.last_candle.as_ref().map(|candle| candle.close)
+    }
+
+    /// A stock split changes the scale of every price: restate the candle if it is from before the
+    /// split, so `price` does not mark a position held through it at the old one.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        _: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        if let Some(candle) = self.last_candle
+            && candle.close_time <= effective_time
+        {
+            self.last_candle = candle.after_split(ratio);
+            if self.last_candle.is_none() {
+                tracing::warn!(%ratio, "dropping a candle the split would overflow");
+            }
+        }
     }
 }
 

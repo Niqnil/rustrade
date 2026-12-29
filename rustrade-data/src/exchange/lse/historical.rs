@@ -625,6 +625,13 @@ impl LseClient {
     /// after that first trade. Sessions are shorter than a day, so this is never before the session
     /// ends: a backtest sees a daily bar no earlier than its session's close, and sometimes later.
     ///
+    /// If the day before a stock split traded, its daily bar therefore closes on the split's own
+    /// date, at [`split_event_instant`] or later, and a weekly or monthly bar can too, or later
+    /// still. In a backtest of such bars with unadjusted prices, stamp the split as that function's
+    /// "When to override" says for them.
+    ///
+    /// [`split_event_instant`]: rustrade_instrument::corporate_action::split_event_instant
+    ///
     /// # Windows are aligned to whole periods
     /// The provider aggregates whatever window it is asked for, so a window cut mid-period would
     /// return a fragment that looks like a whole bar. Each chunk's window is aligned to whole

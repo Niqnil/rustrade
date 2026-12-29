@@ -1614,8 +1614,7 @@ fn a_hedge_is_the_sum_of_its_positions() {
     );
 }
 
-/// The documented limit: until the next bar, the split position is valued at the price before the
-/// split.
+/// The split changes the quantity and leaves the PnL as it was, and the next bar is on the new scale.
 #[test]
 fn a_split_changes_the_quantity_at_its_own_instant() {
     let mut engine = seeded(BTC, dec!(10));
@@ -1629,7 +1628,7 @@ fn a_split_changes_the_quantity_at_its_own_instant() {
         policy: SplitRoundingPolicy::Fractional,
         effective_time: at(2),
     });
-    engine.process(EngineEvent::Market(market((3, BTC, dec!(51)))));
+    engine.process(EngineEvent::Market(market((3, BTC, dec!(52)))));
     let (_, recording) = engine.finish();
     let samples = of(&recording, BTC);
     assert_eq!(
@@ -1640,8 +1639,8 @@ fn a_split_changes_the_quantity_at_its_own_instant() {
             .collect::<Vec<_>>(),
         [
             (at(1), dec!(10), dec!(20)),
-            (at(2), dec!(20), dec!(1040)),
-            (at(3), dec!(20), dec!(20)),
+            (at(2), dec!(20), dec!(20)),
+            (at(3), dec!(20), dec!(40)),
         ]
     );
 }
