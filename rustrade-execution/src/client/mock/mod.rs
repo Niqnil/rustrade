@@ -2506,10 +2506,12 @@ mod tests {
         assert_eq!(config.spot_fee_asset, SpotFeeAsset::Received);
         assert_eq!(config.slippage, slippage);
         assert_eq!(
-            config.market_order_timing,
-            MarketOrderTiming::NextBar(NextBarPrice::Open)
+            (config.market_order_timing, config.next_bar_grace),
+            (
+                MarketOrderTiming::NextBar(NextBarPrice::Open),
+                Some(Duration::from_millis(250))
+            )
         );
-        assert_eq!(config.next_bar_grace, Some(Duration::from_millis(250)));
         assert_eq!(config.stale_market, stale_market);
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);

@@ -345,13 +345,10 @@ impl SimulatedVenue {
             session_cache,
             ..
         } = self;
-        let Some(calendar) = session_rules
+        let calendar = session_rules
             .get(instrument)
             .or(session_rule.as_ref())
-            .and_then(SessionRule::calendar)
-        else {
-            return None;
-        };
+            .and_then(SessionRule::calendar)?;
         // A bar of no length begins at `at`, and so holds no session but the one open there.
         let start = bar.period.and_then(|period| bar_start(at, period));
         let open = match session_cache.window(instrument, calendar.as_ref(), at) {
@@ -371,14 +368,9 @@ impl SimulatedVenue {
             // than one session, and its open is from the first. One stamped at the open, which
             // ends there, holds none.
             Some(_) => {
-                let Some(start) = start else {
-                    return None;
-                };
+                let start = start?;
                 match calendar.sessions_between(start, at) {
-                    Ok(sessions) => match sessions.first() {
-                        Some(session) => session.open(),
-                        None => return None,
-                    },
+                    Ok(sessions) => sessions.first()?.open(),
                     Err(error) => {
                         session_cache.warn_once(instrument, at, &error);
                         return None;
