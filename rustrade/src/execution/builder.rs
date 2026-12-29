@@ -968,7 +968,11 @@ pub(super) fn paper_market(
                     Ok(PaperMarketUpdate::Observation {
                         instrument,
                         observation,
+                        restated,
                     }) => {
+                        for (split, id) in &restated {
+                            booked.restated(*split, id);
+                        }
                         // Absent for another exchange's instrument, which this venue does not trade.
                         let Some(name) = map.find_own_instrument_name_exchange(instrument) else {
                             continue;
@@ -986,10 +990,6 @@ pub(super) fn paper_market(
                             instrument: name.clone(),
                             observation,
                         }
-                    }
-                    Ok(PaperMarketUpdate::SplitRestated { id, instrument }) => {
-                        booked.restated(&id, instrument);
-                        continue;
                     }
                     Ok(PaperMarketUpdate::Reconnecting(data_exchange)) => {
                         let instruments = map
