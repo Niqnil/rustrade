@@ -733,12 +733,27 @@ impl OpenOrders {
     }
 
     /// Whether any order held on `instrument` is still working after `at`: one that does not retire
-    /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
-    pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+    /// of its own accord at or before it (see [`RestingOrder::expires_at`]). Asked only of those
+    /// that arrived before `sent_before`, if it is given.
+    pub fn holds_past(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        sent_before: Option<Timestamp>,
+    ) -> bool {
         self.held_on(instrument)
             .iter()
+            .filter(|cid| sent_before.is_none_or(|before| self.is_sent_before(cid, before)))
             .filter_map(|cid| self.by_id.get(cid))
             .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
+    }
+
+    /// Whether the order held under `cid` arrived before `instant`. A held order cannot be amended,
+    /// so its [`Open::time_exchange`] is when it arrived.
+    pub fn is_sent_before(&self, cid: &ClientOrderId, instant: Timestamp) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| resting.order.state.time_exchange < instant)
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.

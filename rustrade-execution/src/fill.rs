@@ -375,9 +375,9 @@ pub enum StaleMarketPolicy {
     ///
     /// A bar that repeats trading the venue already matched against, as an hourly bar beside
     /// one-second bars does, is as old as the trading it repeats (see [`RestingFill`]'s
-    /// `# A feed of more than one timeframe`). It neither makes the market fresh nor releases an
-    /// order waiting for that, however much traded in it. Under [`MarketOrderTiming::NextBar`] it
-    /// still releases the orders held for a bar.
+    /// `# A feed of more than one timeframe`). However much traded in it, the venue does not take
+    /// it as fresh. Beside quotes, or beside trades on an instrument with a book whose queue is not
+    /// modelled, a bar repeats nothing, and is fresh if something traded in it.
     ///
     /// An instrument whose venue has no price at all is not stale but unpriced: its market orders
     /// are rejected and its limit orders rest, as they do without this policy.
@@ -435,7 +435,8 @@ pub enum StaleMarketPolicy {
     /// A limit order already resting is filled, as without this policy, when a fresh observation
     /// reaches it under [`RestingFill`]. An observation that is not fresh, such as a bar reported
     /// with zero volume, still moves the price the venue holds but fills no resting order, however
-    /// far it moves: it is not evidence that anything traded there.
+    /// far it moves: it is not evidence that anything traded there. The close of a bar that repeats
+    /// trading already matched is, so it still fills an order it reaches.
     ///
     /// # With [`MarketOrderTiming::NextBar`]
     /// Every market order already waits for its instrument's next bar and fills at that bar's
@@ -449,6 +450,10 @@ pub enum StaleMarketPolicy {
     /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
     /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
     /// on a stale market is rejected, as above.
+    ///
+    /// A bar that repeats trading already matched releases the orders that arrived before the last
+    /// of that trading. For those that arrived at it or later nothing has traded since, so it is a
+    /// bar with zero volume.
     ///
     /// # Needs a market feed
     /// A [`RequestPriced`](crate::exchange::mock::venue::VenueRegime::RequestPriced) venue, the
@@ -824,8 +829,9 @@ pub enum PostOnlyCrossing {
 /// for nothing. In a stretch with no finer data at all, the coarser bar is matched as the only one
 /// is.
 ///
-/// - **A bar left out does not show the market trading either:** it is as old as what it repeats.
-///   See [`StaleMarketPolicy::Wait`] and [`HaltPolicy`]'s `# The resume`.
+/// - **A bar left out is as old as what it repeats,** so the venue does not take it as
+///   [`fresh`](crate::market::MarketObservation::fresh). See [`StaleMarketPolicy::Wait`] and
+///   [`HaltPolicy`]'s `# The resume`.
 /// - **Only whole bars are left out.** Where the finer data covers part of a bar, a low or high
 ///   reached in the rest of it fills nothing.
 /// - **The venue still takes its price from a bar left out.** On a feed with no book, its close is
@@ -844,7 +850,8 @@ pub enum PostOnlyCrossing {
 /// - **A print beside a book** counts only where the queue is modelled
 ///   ([`QueueModel::Displayed`]). Otherwise it reaches no order, and a bar is still matched.
 /// - **A venue restored from a snapshot** does not know what was matched before it, so the first
-///   bar that covers trading from before the snapshot can fill a part-filled order from it again.
+///   bar that covers trading from before the snapshot can fill a part-filled order from it again,
+///   and is fresh.
 ///
 /// # What it does not cover
 /// How much fills. A reached order fills its whole remainder unless the venue is configured with

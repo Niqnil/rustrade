@@ -546,8 +546,9 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   since the bar before it, for up to eight timeframes of an instrument.
 /// - **A source bar left out does not make a stale market fresh.** Under
 ///   [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) the market is
-///   as old as the last trading in the venue feed, so an order sent on the close of an hourly bar
-///   waits if nothing traded in the feed for longer than `max_age`.
+///   then as old as what the venue feed last showed of it, so an order sent on the close of an
+///   hourly bar waits if that was longer than `max_age` ago. A source bar that is matched itself,
+///   as beside a venue feed of quotes, is fresh at its close.
 /// - **Only bars are recognised as repeats.** A trade in both feeds is matched twice, so leave
 ///   trades out of the source on an instrument whose venue feed holds the same trading.
 /// - **A source bar on an instrument the feed covers must have a period.** Without one, a venue

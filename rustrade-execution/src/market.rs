@@ -344,6 +344,11 @@ pub struct MarketObservation {
     /// observation still moves the price the venue holds, but it is not evidence that anyone could
     /// trade at it, which is what a venue's
     /// [`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) measures a market's age from.
+    ///
+    /// A driver says this of the observation alone. A bar that repeats trading the venue already
+    /// matched is as old as that trading, so **the venue does not take it as fresh, whatever this
+    /// says**, except that its close still fills a resting order it reaches: see
+    /// [`RestingFill`](crate::fill::RestingFill)'s `# A feed of more than one timeframe`.
     pub fresh: bool,
 
     /// Whether the instrument can trade now, when this observation is a report of that, and
