@@ -359,6 +359,91 @@ fn a_split_of_an_instrument_that_is_not_the_deliverable_equity_is_refused() {
     assert!(outcome.events.is_empty());
 }
 
+/// A market-driven venue as [`quoted_venue`], unfed, that also lists `BTCUSDT_2`: the same terms as
+/// `BTCUSDT`, changed by `change`.
+fn venue_with_second_listing(
+    change: impl FnOnce(&mut Instrument<ExchangeId, AssetNameExchange>),
+) -> SimulatedVenue {
+    let name = InstrumentNameExchange::new("BTCUSDT_2");
+    let mut instruments = spot_instruments();
+    let mut second = instruments[&instrument_name()].clone();
+    second.name_exchange = name.clone();
+    second.name_internal = InstrumentNameInternal::new("btcusdt_2");
+    change(&mut second);
+    instruments.insert(name, second);
+    let config = config_from_balances(
+        vec![
+            funded(base(), d("10")),
+            funded(quote(), d("1000000")),
+            funded(AssetNameExchange::new("EUR"), d("1000000")),
+        ],
+        maker_taker_fee(),
+    );
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments);
+    advance(&mut venue, time(1));
+    venue
+}
+
+#[test]
+fn a_split_of_one_of_two_equities_on_a_pair_is_refused_as_ambiguous() {
+    let mut venue = venue_with_second_listing(|_| {});
+    rest(&mut venue, "bid", Side::Buy, "1", "48000");
+    let before = venue.snapshot();
+
+    // Either listing, by a standard split or by one that leaves the options alone.
+    for (instrument, ratio) in [
+        ("BTCUSDT", "2"),
+        ("BTCUSDT_2", "2"),
+        ("BTCUSDT", "0.5"),
+        ("BTCUSDT_2", "1.5"),
+    ] {
+        let refused = venue.apply_corporate_action(
+            "split-1",
+            &InstrumentNameExchange::new(instrument),
+            &split(ratio),
+            SplitRoundingPolicy::Fractional,
+            time(1),
+        );
+
+        assert_eq!(
+            refused.response,
+            CorporateActionResponse::Refused(CorporateActionRefusal::AmbiguousSplitTarget),
+            "{instrument} by {ratio}"
+        );
+        assert!(refused.events.is_empty());
+    }
+    assert_eq!(venue.snapshot(), before, "nothing changed, no id recorded");
+
+    // An order on the second listing holds the equity too: the ambiguity, which cancelling it would
+    // not end, is the reason given.
+    let mut ask = limit_request("ask", Side::Sell, "1", "60000", gtc());
+    ask.key.instrument = InstrumentNameExchange::new("BTCUSDT_2");
+    assert!(matches!(
+        venue.open_order(ask).response.state,
+        OrderState::Active(ActiveOrderState::Open(_))
+    ));
+    assert_eq!(
+        apply_split(&mut venue, "split-1", 1).response,
+        CorporateActionResponse::Refused(CorporateActionRefusal::AmbiguousSplitTarget)
+    );
+}
+
+#[test]
+fn a_split_is_not_ambiguous_beside_another_pair_or_kind() {
+    let mut other_quote = venue_with_second_listing(|second| {
+        second.underlying.quote = AssetNameExchange::new("EUR");
+    });
+    let mut other_kind = venue_with_second_listing(|second| {
+        second.kind = cfd_instrument().kind;
+    });
+
+    for venue in [&mut other_quote, &mut other_kind] {
+        let applied = apply_split(venue, "split-1", 5);
+        assert_eq!(applied.response, CorporateActionResponse::Applied);
+        assert_eq!(venue.account.free(&base()), d("20"));
+    }
+}
+
 #[test]
 fn an_order_whose_deadline_falls_at_the_split_expires_rather_than_being_cancelled() {
     let mut venue = quoted_venue();
