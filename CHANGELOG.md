@@ -109,9 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   market is now as old as the trading the candle repeats:
   - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
     than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
-    the last trade, or ends a feed reported down. An immediate-or-cancel or fill-or-kill order does
+    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or fill-or-kill order does
     not wait: it is refused on that close, and one already held for the next bar is ended by the
-    candle if nothing has traded since it arrived.
+    candle if the venue has seen nothing trade since it arrived.
   - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
   - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
     trades unless the queue is modelled (`QueueModel::Displayed`).

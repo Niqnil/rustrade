@@ -436,7 +436,8 @@ pub enum StaleMarketPolicy {
     /// reaches it under [`RestingFill`]. An observation that is not fresh, such as a bar reported
     /// with zero volume, still moves the price the venue holds but fills no resting order, however
     /// far it moves: it is not evidence that anything traded there. The close of a bar that repeats
-    /// trading already matched is, so it still fills an order it reaches.
+    /// trading already matched is, so it can still fill an order it reaches, as [`RestingFill`]'s
+    /// `# A feed of more than one timeframe` says.
     ///
     /// # With [`MarketOrderTiming::NextBar`]
     /// Every market order already waits for its instrument's next bar and fills at that bar's

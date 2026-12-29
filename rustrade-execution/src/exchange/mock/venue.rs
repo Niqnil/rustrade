@@ -11574,7 +11574,7 @@ enum BarReleases {
     Nothing,
     Every,
     /// Those that arrived before the last trading the bar repeats, which it shows the market
-    /// trading after. Nothing has traded since the others arrived.
+    /// trading after. The venue has seen nothing trade since the others arrived.
     ArrivedBefore(Timestamp),
 }
 
