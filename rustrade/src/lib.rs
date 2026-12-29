@@ -271,16 +271,19 @@ pub enum EngineEvent<
     /// - Supply the `policy` (matching the broker's rounding behaviour) and a resolved
     ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at the
     ///   old scale: a backtest applies the action before a market event at the same instant, so a
-    ///   bar closing exactly then would put its old price on the split position.
+    ///   bar closing then or later would put its old price on the split position. Some providers'
+    ///   daily bars close well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
     /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
     ///   reversal (`ratio = 1 / old`) followed by the corrected split — so neither is suppressed
     ///   by the idempotency guard. Give the reversal the original split's `effective_time` and the
     ///   corrected split the true one: a later instant would restate prices that arrived since,
-    ///   which are already on the new scale. This does **not** correct options the first split
-    ///   adjusted: a reversal is not a whole-number forward split, so it leaves them as they are,
-    ///   and the corrected split then adjusts them a second time.
+    ///   which are already on the new scale. This does **not** correct options, which are adjusted
+    ///   for a whole-number forward split alone. Where the wrong split was one, its reversal is
+    ///   not: the options stay adjusted, and a corrected split of that kind adjusts them a second
+    ///   time. Where the wrong split was a reverse one, it left the options alone, but its reversal
+    ///   can be a whole-number forward split (10 for a 1-for-10), which adjusts them.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it
     ///   still classifies as non-standard and emits `OptionPositionsRequireIdentityChange` for any
     ///   option positions on the underlying, and — under [`SplitRoundingPolicy::Floor`] — it floors

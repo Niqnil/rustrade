@@ -115,9 +115,10 @@ pub trait InstrumentDataState<
     /// average already holding prices from both sides of the split.
     ///
     /// [`Candle::after_split`], [`OrderBookL1::after_split`] and [`OptionGreeks::after_split`]
-    /// restate those three types. They give `None` where a value overflows: drop the value then,
-    /// and log it, as keeping it would leave it on the old scale. A state that wraps
-    /// [`DefaultInstrumentMarketData`] or [`OptionInstrumentMarketData`] delegates to it.
+    /// restate those three types. The first two give `None` where a value overflows: drop the
+    /// candle or book then, and log it, as keeping it would leave it on the old scale. The third
+    /// always gives a value. A state that wraps [`DefaultInstrumentMarketData`] or
+    /// [`OptionInstrumentMarketData`] delegates to it.
     ///
     /// `policy` is how the `Engine` rounds this instrument's own positions for the split, and
     /// matters only to a state that keeps positions itself, such as one for each of several

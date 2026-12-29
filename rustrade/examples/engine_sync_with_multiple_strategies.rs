@@ -122,7 +122,7 @@ impl StrategyCustomInstrumentData {
             && let Some(position) = positions.swap_remove(&PositionId::NETTING)
         {
             let mut exited = position.into_exited(None);
-            exited.time_exit = effective_time;
+            exited.time_exit = exited.time_exit.max(effective_time);
             self.tear.update_from_position(&exited);
         }
     }
@@ -323,7 +323,8 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
     }
 
     /// Restates the market data, then each strategy's own position at the restated price, as the
-    /// engine does with the account's.
+    /// engine does with the account's. Under `SplitRoundingPolicy::Floor` each position is rounded
+    /// by itself, so the strategies' shares can then add up to fewer than the account's.
     fn apply_split(
         &mut self,
         ratio: SplitRatio,

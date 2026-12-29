@@ -305,16 +305,21 @@ pub enum SplitAdjustmentKind {
 ///
 /// # Why midnight UTC
 ///
-/// This is a convenience default tuned for **US equities**, where corporate actions take effect
-/// at the start of the effective session. Midnight UTC falls in the overnight gap after the prior
-/// session's close and before the effective session's open, so it divides the two sessions' data:
-/// a bar opening before it is on the old scale, and one opening at it or later on the new.
+/// This is a convenience default tuned for **US equities**, where corporate actions take effect at
+/// the start of the effective session. Midnight UTC falls in the overnight gap after the prior
+/// session's close and before the effective session's open, so it divides the two sessions' data by
+/// when a bar opens: a daily bar, or an intraday one of the regular session, that opens before it
+/// is on the old scale, and one that opens at it or later is on the new.
 ///
 /// # When to override
 ///
 /// Exchanges whose sessions are not naturally bracketed by midnight UTC (non-UTC venues) may need
 /// a different resolution. Callers owning that context should construct the [`Timestamp`]
 /// themselves rather than relying on this default.
+///
+/// The same goes for intraday data that carries US extended hours. After-hours trading ends at
+/// 20:00 New York time, which is 01:00 UTC in winter, so the last hour of it is at the old scale
+/// but opens at this instant or later. Take 20:00 New York time on the day before instead.
 ///
 /// # Not for an engine event
 ///
@@ -338,7 +343,8 @@ pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
 ///
 /// It lies between the last trade at the old scale and the first at the new one, all year:
 /// - after-hours trading ends at 20:00 New York time, which is 00:00 UTC in summer and 01:00 in
-///   winter, and a daily bar stamped by its end closes at 00:00 UTC;
+///   winter, and a daily bar that ends with its calendar day closes at 00:00 UTC, or at 04:00 or
+///   05:00 where the day is New York's;
 /// - pre-market trading opens at 04:00 New York time, 08:00 UTC in summer and 09:00 in winter.
 ///
 /// So a backtest that merges the event with market data by time shows the engine the previous day's
@@ -350,6 +356,11 @@ pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
 /// trading (20:00 to 04:00 New York), which is already at the new scale, or for another market.
 /// Choose an instant after every observation at the old scale, including the end of its last bar,
 /// and no later than the first at the new one.
+///
+/// It does not hold either for daily bars that close 24 hours after their day's first trade. If the
+/// day before `date` traded, its bar closes on `date` itself, at the time of that first trade:
+/// 08:00 UTC at the earliest. With such bars alone, midnight UTC at the end of `date` serves: it is
+/// after that bar, and before the one for `date`, which closes a day later.
 pub fn split_event_instant(date: Date) -> Option<Timestamp> {
     Offset::UTC
         .to_timestamp(date.to_datetime(Time::constant(8, 0, 0, 0)))

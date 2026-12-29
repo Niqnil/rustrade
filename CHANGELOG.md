@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
+  stamp an `EngineEvent::CorporateAction` with, 08:00 UTC on a US split's effective date. Use it in
+  place of `split_effective_instant` (midnight UTC), at which a daily bar commonly closes. A backtest
+  applied the split before the previous day's bar, whose old price then marked the split position,
+  so after a 10-for-1 split a strategy selling on that bar sold ten times what it had held, at the
+  old price. Daily bars that close 24 hours after their day's first trade, as London Strategic
+  Edge's do, need a later instant: its rustdoc says which. `split_effective_instant` is unchanged,
+  for bars keyed by their open, as `SplitHistory` compares.
+
 ### Changed
 
 - **`quick-xml` 0.42 → 0.43** (`rustrade-data`, `ibkr` feature). Its errors now name only the kind of
@@ -32,12 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
   method empty. `Engine::process_corporate_action` takes the `effective_time`, and
   `Position::apply_split` expects its `last_price` on the post-split scale.
-- **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
-  stamp an `EngineEvent::CorporateAction` with, 08:00 UTC on a US split's effective date. Use it in
-  place of `split_effective_instant` (midnight UTC), at which a daily bar commonly closes. A backtest
-  applied the split before the previous day's bar, whose old price then marked the split position,
-  so a strategy selling on that bar sold ten times what it held at the old price.
-  `split_effective_instant` is unchanged, for bars keyed by their open, as `SplitHistory` compares.
 
 ## [0.27.0] - 2026-12-29
 

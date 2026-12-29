@@ -344,13 +344,12 @@ fn bar(close: Timestamp, price: Decimal) -> EngineEvent<DataKind> {
 }
 
 /// The bar of the day before the split closes at the split date's midnight UTC. Were the split
-/// stamped then too, it would be applied first, and the strategy would sell the 100 shares it held
-/// after the split at the 100 each traded at before it.
+/// stamped then too, it would go ahead of the bar, as it does in a backtest, and the strategy would
+/// sell the 100 shares it held after the split at the 100 each traded at before it.
 #[test]
 fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
     let [bought, last, after] = [14, 15, 16].map(|day| time(&format!("2026-01-{day}T00:00:00Z")));
     let split_time = split_event_instant(date(2026, 1, 15)).unwrap();
-    assert!(last < split_time && split_time < after);
 
     let instruments = instruments();
     let config = MockExecutionConfig::new(
@@ -399,12 +398,17 @@ fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
         dec!(10),
         "buy",
     ))));
-    for (at, event) in [
-        (last, bar(last, dec!(100))),
+    // The split is first, so the stable sort puts it ahead of a bar at its own instant, as a
+    // backtest's merge does.
+    let mut events = [
         (split_time, split(dec!(10), split_time)),
+        (last, bar(last, dec!(100))),
         (after, bar(after, dec!(10))),
-    ] {
-        audits.extend(stepper.step(&mut engine, at, [event]).unwrap());
+    ];
+    events.sort_by_key(|(at, _)| *at);
+    for instant in events.chunk_by(|a, b| a.0 == b.0) {
+        let shown = instant.iter().map(|(_, event)| event.clone());
+        audits.extend(stepper.step(&mut engine, instant[0].0, shown).unwrap());
     }
 
     let fills = audits
