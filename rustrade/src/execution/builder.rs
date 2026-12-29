@@ -28,7 +28,7 @@ use rustrade_execution::{
     },
     fill::MarketOrderTiming,
     indexer::AccountEventIndexer,
-    map::generate_execution_instrument_map,
+    map::{ExecutionInstrumentMap, generate_execution_instrument_map},
 };
 use rustrade_instrument::{
     Keyed, Underlying,
@@ -301,7 +301,17 @@ impl<'a> ExecutionBuilder<'a> {
             let clock = clock.clone();
             Arc::new(move || clock.time())
         };
-        let paper_venue = PaperVenue::new(exchange, &request_tx, Arc::clone(&venue_clock));
+        let listed = Arc::new(generate_execution_instrument_map(
+            self.instruments,
+            exchange,
+        )?);
+        let paper_venue = PaperVenue::new(
+            exchange,
+            &request_tx,
+            Arc::clone(&venue_clock),
+            Arc::clone(&listed),
+            feed,
+        );
         let mock_execution_client_config = MockExecutionClientConfig {
             mocked_exchange: exchange,
             clock: move || clock.time(),
@@ -334,7 +344,7 @@ impl<'a> ExecutionBuilder<'a> {
             }
         };
         let venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
-        let market = paper_market(this.instruments, exchange, feed)?;
+        let market = paper_market(listed, feed);
         let mock_exchange = MockExchange::new_market_driven(
             venue,
             config.latency,
@@ -946,12 +956,9 @@ fn join_kinds(kinds: impl Iterator<Item = InstrumentKindDiscriminant>) -> String
 /// # Errors
 /// If `instruments` does not index `exchange`.
 fn paper_market(
-    instruments: &IndexedInstruments,
-    exchange: ExchangeId,
+    map: Arc<ExecutionInstrumentMap>,
     feed: &PaperMarketFeed,
-) -> Result<BoxStream<'static, MarketFeedEvent>, RustradeError> {
-    let map = generate_execution_instrument_map(instruments, exchange)?;
-
+) -> BoxStream<'static, MarketFeedEvent> {
     let stream =
         futures::stream::unfold((feed.subscribe(), map), |(mut updates, map)| async move {
             loop {
@@ -992,7 +999,7 @@ fn paper_market(
             }
         });
 
-    Ok(stream.boxed())
+    stream.boxed()
 }
 
 /// The [`AccountStreamOptions`] of a mock venue's manager: the defaults, measured on `clock`, the
@@ -1583,7 +1590,8 @@ mod tests {
             ]),
             2,
         );
-        let market = paper_market(&instruments, EXCHANGE, &feed).unwrap();
+        let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
+        let market = paper_market(Arc::new(listed), &feed);
         assert_eq!(
             tap.count().await,
             4,
@@ -1652,7 +1660,8 @@ mod tests {
             reconnect::Event::Reconnecting(EXCHANGE),
         ];
         let (tap, feed) = PaperMarketFeed::tap(futures::stream::iter(events));
-        let market = paper_market(&instruments, EXCHANGE, &feed).unwrap();
+        let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
+        let market = paper_market(Arc::new(listed), &feed);
         assert_eq!(
             tap.count().await,
             3,

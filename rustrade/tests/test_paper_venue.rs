@@ -34,16 +34,17 @@ use rustrade::{
     shutdown::AsyncShutdown,
 };
 use rustrade_data::{
+    books::Level,
     event::{DataKind, MarketEvent},
     streams::reconnect,
-    subscription::trade::PublicTrade,
+    subscription::{book::OrderBookL1, trade::PublicTrade},
 };
 use rustrade_execution::{
     AccountEventKind, AccountSnapshot,
     balance::{AssetBalance, Balance},
     client::mock::MockExecutionConfig,
     error::{ApiError, ClientError, ConnectivityError, UnindexedClientError},
-    exchange::mock::SimulatedVenue,
+    exchange::mock::{CorporateActionResponse, SimulatedVenue},
     fee::{FeeModelConfig, PercentageFeeModel},
     margin::{MarginEffect, SpotMarginConfig},
     market::MarketObservation,
@@ -60,10 +61,16 @@ use rustrade_instrument::{
         AssetIndex,
         name::{AssetNameExchange, AssetNameInternal},
     },
+    corporate_action::{CorporateActionKind, SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::{
-        Instrument, InstrumentIndex, kind::InstrumentKind, name::InstrumentNameExchange,
+        Instrument, InstrumentIndex,
+        kind::{
+            InstrumentKind,
+            option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+        },
+        name::InstrumentNameExchange,
         quote::InstrumentQuoteAsset,
     },
     test_utils::instrument,
@@ -808,4 +815,116 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
             .contains("venue snapshot is format version 2"),
         "{error}"
     );
+}
+
+/// After a split a paper venue prices from the book it held, restated, as the `Engine` does: the
+/// equity's and an option's, whether the split reaches it before the first book at the new scale or
+/// after. The trade that follows is what neither prices from.
+#[tokio::test(start_paused = true)]
+async fn a_paper_venue_prices_as_the_engine_does_after_a_split() {
+    let call = InstrumentKind::Option(OptionContract {
+        contract_size: dec!(1),
+        settlement_asset: "usdt".into(),
+        kind: OptionKind::Call,
+        exercise: OptionExercise::American,
+        settlement: OptionSettlement::Physical,
+        expiry: at(100_000_000),
+        strike: dec!(100),
+    });
+    let instruments = IndexedInstruments::new([
+        instrument(EXCHANGE, "btc", "usdt"),
+        Instrument::new(
+            EXCHANGE,
+            "btc_call",
+            "btc_call",
+            Underlying::new("btc", "usdt"),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            call,
+            None,
+        ),
+    ]);
+    let book = |offset_ms, instrument, bid, ask| {
+        let kind = DataKind::OrderBookL1(OrderBookL1 {
+            last_update_time: at(offset_ms),
+            best_bid: Some(Level::new(bid, dec!(1))),
+            best_ask: Some(Level::new(ask, dec!(1))),
+        });
+        reconnect::Event::Item(MarketEvent {
+            instrument,
+            kind,
+            ..trade_event(offset_ms, dec!(1))
+        })
+    };
+    let equity = InstrumentNameExchange::new("btc_usdt");
+
+    for (listed, late) in instruments
+        .instruments()
+        .iter()
+        .flat_map(|listed| [(listed, false), (listed, true)])
+    {
+        let case = format!("{}, late: {late}", listed.value.name_exchange);
+        let traded = listed.key;
+        let anchor = tokio::time::Instant::now();
+        let until = |ms| tokio::time::sleep_until(anchor + Duration::from_millis(ms));
+        let (build, venue, market_tx) = paper_build(&instruments, config());
+        let mut execution = build.init().await.unwrap();
+
+        until(1_000).await;
+        market_tx
+            .unbounded_send(book(1_000, traded, dec!(99), dec!(101)))
+            .unwrap();
+        if late {
+            until(2_100).await;
+            market_tx
+                .unbounded_send(book(2_100, traded, dec!(9.9), dec!(10.1)))
+                .unwrap();
+        }
+        until(2_200).await;
+        let kind = CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(10)).unwrap(),
+        };
+        let answer = venue
+            .apply_corporate_action(
+                "split".into(),
+                equity.clone(),
+                kind,
+                SplitRoundingPolicy::Fractional,
+                at(2_000),
+            )
+            .await;
+        assert_eq!(answer.unwrap(), CorporateActionResponse::Applied, "{case}");
+
+        until(3_000).await;
+        market_tx
+            .unbounded_send(reconnect::Event::Item(MarketEvent {
+                instrument: traded,
+                ..trade_event(3_000, dec!(12))
+            }))
+            .unwrap();
+        until(3_100).await;
+        execution
+            .execution_txs
+            .find(&ExchangeIndex(0))
+            .unwrap()
+            .send(ExecutionRequest::Open(OrderEvent {
+                key: OrderKey {
+                    exchange: ExchangeIndex(0),
+                    instrument: traded,
+                    strategy: StrategyId::new("paper"),
+                    cid: ClientOrderId::new("after"),
+                },
+                state: market(Side::Buy, dec!(1)),
+            }))
+            .unwrap();
+        until(4_000).await;
+
+        let prices = delivered(&mut execution)
+            .into_iter()
+            .filter_map(|event| match booked(event.kind)? {
+                Booked::Fill { price, .. } => Some(price),
+                Booked::Expired { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(prices, [dec!(10)], "{case}");
+    }
 }

@@ -258,44 +258,64 @@ where
         .with_reference(reference)
 }
 
-/// Restates the fold of `instrument`, and of each option on it that the split in `kind` adjusts in
-/// place, after the venue `listed` belongs to applied that split: see
-/// [`VenueMarketUpdate::apply_split`]. An instrument with no fold yet gets none.
-///
-/// The options are those the venue and the `Engine` adjust: on the same pair, and only at a
-/// [standard](SplitAdjustmentKind::Standard) split. The pair is of one exchange's assets, each
-/// exchange having its own, so it names the exchange too.
-pub(crate) fn split_folds<Kind>(
-    market: &mut FnvHashMap<InstrumentIndex, Kind::State>,
-    listed: &ExecutionInstrumentMap,
-    instrument: InstrumentIndex,
-    kind: &CorporateActionKind,
+/// A stock split as the folds of a market feed take it: which it restates, and how.
+#[derive(Debug, Clone)]
+pub(crate) struct FoldSplit {
+    /// The split equity, and each option on it that the split adjusts in place.
+    adjusted: Vec<InstrumentIndex>,
+    ratio: SplitRatio,
     effective_time: Timestamp,
-) where
-    Kind: VenueMarketUpdate,
-{
-    let ratio = match kind {
-        CorporateActionKind::StockSplit { ratio } => *ratio,
-        // Only a split changes the scale of prices.
-        _ => return,
-    };
-    let Some(equity) = listed.instruments.get_index(instrument.index()) else {
-        return;
-    };
-    let options_adjusted = kind.split_kind() == Some(SplitAdjustmentKind::Standard);
+}
 
-    for (key, state) in market.iter_mut() {
-        let adjusted = *key == instrument
-            || options_adjusted
-                && listed
-                    .instruments
-                    .get_index(key.index())
-                    .is_some_and(|other| {
-                        matches!(other.kind, InstrumentKind::Option(_))
-                            && other.underlying == equity.underlying
-                    });
-        if adjusted {
-            Kind::apply_split(state, ratio, effective_time);
+impl FoldSplit {
+    /// The split in `kind` of `instrument`, one of the instruments of the venue `listed` belongs
+    /// to, or `None` where `kind` is no split.
+    ///
+    /// The options are those the venue and the `Engine` adjust: on the same pair, and only at a
+    /// [standard](SplitAdjustmentKind::Standard) split. The pair is of one exchange's assets, each
+    /// exchange having its own, so it names the exchange too.
+    pub(crate) fn new(
+        listed: &ExecutionInstrumentMap,
+        instrument: InstrumentIndex,
+        kind: &CorporateActionKind,
+        effective_time: Timestamp,
+    ) -> Option<Self> {
+        let CorporateActionKind::StockSplit { ratio } = kind else {
+            return None;
+        };
+        let equity = listed.instruments.get_index(instrument.index())?;
+        let options_adjusted = kind.split_kind() == Some(SplitAdjustmentKind::Standard);
+
+        let adjusted = listed
+            .instruments
+            .iter()
+            .enumerate()
+            .map(|(index, listed)| (InstrumentIndex::new(index), listed))
+            .filter(|(key, listed)| {
+                *key == instrument
+                    || options_adjusted
+                        && matches!(listed.kind, InstrumentKind::Option(_))
+                        && listed.underlying == equity.underlying
+            })
+            .map(|(key, _)| key)
+            .collect();
+        Some(Self {
+            adjusted,
+            ratio: *ratio,
+            effective_time,
+        })
+    }
+
+    /// Restates each fold in `market` that the split adjusts, with
+    /// [`VenueMarketUpdate::apply_split`]. An instrument with no fold yet gets none.
+    pub(crate) fn restate<Kind>(&self, market: &mut FnvHashMap<InstrumentIndex, Kind::State>)
+    where
+        Kind: VenueMarketUpdate,
+    {
+        for instrument in &self.adjusted {
+            if let Some(state) = market.get_mut(instrument) {
+                Kind::apply_split(state, self.ratio, self.effective_time);
+            }
         }
     }
 }
@@ -894,7 +914,9 @@ mod tests {
             let kind = CorporateActionKind::StockSplit {
                 ratio: SplitRatio::new(ratio).unwrap(),
             };
-            split_folds::<LastPrice>(&mut market, &listed, key("spy"), &kind, Timestamp::MIN);
+            FoldSplit::new(&listed, key("spy"), &kind, Timestamp::MIN)
+                .unwrap()
+                .restate::<LastPrice>(&mut market);
 
             assert_eq!(market, expected, "ratio {ratio}");
         }

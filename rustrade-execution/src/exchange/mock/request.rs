@@ -27,6 +27,32 @@ use rustrade_instrument::{
 use smol_str::SmolStr;
 use tokio::sync::oneshot;
 
+/// What to do as a venue applies a corporate action, on the driver's own task: before the driver
+/// books anything else, a latency leg ahead of the answer, and whether or not anyone still awaits
+/// that answer.
+///
+/// For a market feed that must restate what it holds together with the venue. It runs inline, so
+/// it must not block.
+pub struct OnApplied(Box<dyn FnOnce() + Send>);
+
+impl OnApplied {
+    /// Calls `hook` when the venue applies the action.
+    pub fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+        Self(Box::new(hook))
+    }
+
+    pub(super) fn call(self) {
+        (self.0)();
+    }
+}
+
+/// Manual because a closure has no `Debug`.
+impl std::fmt::Debug for OnApplied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnApplied").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct MockExchangeRequest {
     pub time_request: Timestamp,
@@ -206,7 +232,8 @@ impl MockExchangeRequest {
 
     /// A request to apply the corporate action `id` of `kind` to `instrument`, rounding as
     /// `policy` says: see [`MockExchangeRequestKind::CorporateAction`]. What it causes goes to the
-    /// account stream; `response_tx` hears what the venue did with it.
+    /// account stream; `response_tx` hears what the venue did with it, and `on_applied` is called
+    /// as the venue applies it: see [`OnApplied`].
     pub fn corporate_action(
         time_request: Timestamp,
         response_tx: oneshot::Sender<CorporateActionResponse>,
@@ -214,6 +241,7 @@ impl MockExchangeRequest {
         instrument: InstrumentNameExchange,
         kind: CorporateActionKind,
         policy: SplitRoundingPolicy,
+        on_applied: Option<OnApplied>,
     ) -> Self {
         Self::new(
             time_request,
@@ -223,6 +251,7 @@ impl MockExchangeRequest {
                 instrument,
                 kind,
                 policy,
+                on_applied,
             },
         )
     }
@@ -335,6 +364,8 @@ pub enum MockExchangeRequestKind {
         kind: CorporateActionKind,
         /// How the broker rounds a share count the action leaves fractional.
         policy: SplitRoundingPolicy,
+        /// Called as the venue applies the action, or never if it does not.
+        on_applied: Option<OnApplied>,
     },
     OpenOrder {
         response_tx:

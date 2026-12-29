@@ -51,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead, and the venue then priced from the first new event alone where the engine still held a
   restated book. To migrate: a custom kind divides the prices its state holds from before
   `effective_time` by the ratio and multiplies the sizes, as for `InstrumentDataState::apply_split`.
+- **Breaking: a paper venue's market is restated at a split too** (`rustrade`, `rustrade-execution`,
+  #1418). `PaperVenue::apply_corporate_action` takes the split's `effective_time`, and as the venue
+  applies the split, the `PaperMarketFeed::tap` feeding it restates the market it holds from before
+  then, for the equity and for each option the split adjusts. Before, the next market event gave the
+  venue its old market back: with a book of 99 / 101 held, a buy after a 10-for-1 split filled at
+  100. To migrate, pass the `effective_time` given to `EngineEvent::CorporateAction`, and give
+  venues sharing a feed the split under one `id`. `MockExchangeRequest::corporate_action` takes an
+  optional `OnApplied` hook, called as the venue applies the action.
 
 ## [0.27.0] - 2026-12-29
 

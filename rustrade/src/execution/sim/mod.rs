@@ -15,7 +15,7 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
-use market::split_folds;
+use market::FoldSplit;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
@@ -1648,7 +1648,7 @@ where
 /// already rescaled.
 ///
 /// When a venue applies it, the market folded so far for `instrument`, and for each option the split
-/// adjusts, is restated with [`split_folds`], as the venue restates the market it holds. The next
+/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds. The next
 /// event then adds to a fold on the new scale.
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
@@ -1679,8 +1679,10 @@ where
         let outcome = slot
             .venue
             .apply_corporate_action(id, name, kind, policy, effective_time);
-        if outcome.response == CorporateActionResponse::Applied {
-            split_folds::<MarketKind>(market, &slot.indexer.map, instrument, kind, effective_time);
+        if outcome.response == CorporateActionResponse::Applied
+            && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
+        {
+            split.restate::<MarketKind>(market);
         }
 
         // The action moves the venue's clock, and cancelling an order can end a loan, so either

@@ -2074,6 +2074,7 @@ pub async fn request_corporate_action(
             instrument,
             kind,
             policy,
+            None,
         ))
         .map_err(|_| offline())?;
     response_rx.await.map_err(|_| offline())
