@@ -7,7 +7,10 @@ use crate::{
         ClientError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
         UnindexedClientError, UnindexedOrderError,
     },
-    exchange::mock::{CorporateActionResponse, request::MockExchangeRequest},
+    exchange::mock::{
+        CorporateActionResponse,
+        request::{MockExchangeRequest, OnApplied},
+    },
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
@@ -2049,11 +2052,13 @@ pub async fn request_checkpoint(
 /// The exchange applies it when the request reaches it, as
 /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::venue::SimulatedVenue::apply_corporate_action)
 /// says, sends what it caused on its account stream, and answers with what it did. It applies it
-/// whether or not this call is still awaited.
+/// whether or not this call is still awaited. `on_applied` is called as it applies it: see
+/// [`OnApplied`].
 ///
 /// # Errors
 /// [`ConnectivityError::ExchangeOffline`] for `mocked_exchange` when the exchange is not running:
 /// it never started, or it has stopped.
+#[allow(clippy::too_many_arguments)] // The channel, its exchange, and the request's own fields.
 pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
@@ -2062,6 +2067,7 @@ pub async fn request_corporate_action(
     instrument: InstrumentNameExchange,
     kind: CorporateActionKind,
     policy: SplitRoundingPolicy,
+    on_applied: Option<OnApplied>,
 ) -> Result<CorporateActionResponse, UnindexedClientError> {
     let offline =
         || UnindexedClientError::Connectivity(ConnectivityError::ExchangeOffline(mocked_exchange));
@@ -2074,6 +2080,7 @@ pub async fn request_corporate_action(
             instrument,
             kind,
             policy,
+            on_applied,
         ))
         .map_err(|_| offline())?;
     response_rx.await.map_err(|_| offline())

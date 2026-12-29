@@ -4,16 +4,22 @@ use crate::engine::{
     Processor,
     state::instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
 };
+use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     subscription::trading_status::TradingState,
 };
+use rustrade_execution::map::ExecutionInstrumentMap;
 use rustrade_execution::market::{
     MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade, VenuePriceBand,
     VenueReferencePrice, VenueTradingState,
 };
-use rustrade_instrument::instrument::InstrumentIndex;
+use rustrade_instrument::{
+    corporate_action::{CorporateActionKind, SplitAdjustmentKind, SplitRatio, SplitRoundingPolicy},
+    instrument::{InstrumentIndex, kind::InstrumentKind},
+};
 use std::{fmt::Debug, sync::atomic::AtomicU64};
 use tracing::warn;
 
@@ -57,6 +63,22 @@ pub trait VenueMarketUpdate: Sized {
 
     /// The venue-visible market implied by everything folded into `state` so far.
     fn snapshot(state: &Self::State) -> MarketSnapshot;
+
+    /// Restates what `state` holds from before a stock split of `ratio`, so that
+    /// [`snapshot`](Self::snapshot) and [`depth`](Self::depth) answer on the scale the instrument
+    /// trades at from `effective_time`: prices divided by `ratio`, sizes multiplied by it.
+    ///
+    /// Called once for each split a venue applies, on the split equity and on each option the
+    /// split adjusts in place. The venue restates the market it was last given itself. This keeps
+    /// the fold in step, or the next event would hand the venue the old scale back.
+    ///
+    /// Which observations are from before the split, and what to do with one that overflows, is as
+    /// [`InstrumentDataState::apply_split`] says, so that the venue and the `Engine` go on pricing
+    /// a fill alike.
+    ///
+    /// There is no default body: it could only do nothing, and a kind that keeps a price would
+    /// then fill orders at the old one with no error.
+    fn apply_split(state: &mut Self::State, ratio: SplitRatio, effective_time: Timestamp);
 
     /// How much is on offer at each side of [`snapshot`](Self::snapshot), where the feed says.
     ///
@@ -236,6 +258,73 @@ where
         .with_reference(reference)
 }
 
+/// A stock split as the folds of a market feed take it: which it restates, and how.
+#[derive(Debug, Clone)]
+pub(crate) struct FoldSplit {
+    /// The split equity, and each option on it that the split adjusts in place.
+    adjusted: Vec<InstrumentIndex>,
+    ratio: SplitRatio,
+    effective_time: Timestamp,
+}
+
+impl FoldSplit {
+    /// The split in `kind` of `instrument`, one of the instruments of the venue `listed` belongs
+    /// to, or `None` where `kind` is no split.
+    ///
+    /// The options are those the venue and the `Engine` adjust: on the same pair, and only at a
+    /// [standard](SplitAdjustmentKind::Standard) split. The pair is of one exchange's assets, each
+    /// exchange having its own, so it names the exchange too.
+    pub(crate) fn new(
+        listed: &ExecutionInstrumentMap,
+        instrument: InstrumentIndex,
+        kind: &CorporateActionKind,
+        effective_time: Timestamp,
+    ) -> Option<Self> {
+        let CorporateActionKind::StockSplit { ratio } = kind else {
+            return None;
+        };
+        let equity = listed.instruments.get_index(instrument.index())?;
+        let options_adjusted = kind.split_kind() == Some(SplitAdjustmentKind::Standard);
+
+        let adjusted = listed
+            .instruments
+            .iter()
+            .enumerate()
+            .map(|(index, listed)| (InstrumentIndex::new(index), listed))
+            .filter(|(key, listed)| {
+                *key == instrument
+                    || options_adjusted
+                        && matches!(listed.kind, InstrumentKind::Option(_))
+                        && listed.underlying == equity.underlying
+            })
+            .map(|(key, _)| key)
+            .collect();
+        Some(Self {
+            adjusted,
+            ratio: *ratio,
+            effective_time,
+        })
+    }
+
+    /// Whether the split restates the market of `instrument`.
+    pub(crate) fn adjusts(&self, instrument: InstrumentIndex) -> bool {
+        self.adjusted.contains(&instrument)
+    }
+
+    /// Restates each fold in `market` that the split adjusts, with
+    /// [`VenueMarketUpdate::apply_split`]. An instrument with no event yet is told too, as the
+    /// `Engine` tells its state: a kind may remember the split, to restate an older event by.
+    pub(crate) fn restate<Kind>(&self, market: &mut FnvHashMap<InstrumentIndex, Kind::State>)
+    where
+        Kind: VenueMarketUpdate,
+    {
+        for instrument in &self.adjusted {
+            let state = market.entry(*instrument).or_default();
+            Kind::apply_split(state, self.ratio, self.effective_time);
+        }
+    }
+}
+
 impl VenueMarketUpdate for DataKind {
     type State = DefaultInstrumentMarketData;
 
@@ -248,6 +337,14 @@ impl VenueMarketUpdate for DataKind {
 
     fn snapshot(state: &Self::State) -> MarketSnapshot {
         InstrumentDataState::market_snapshot(state)
+    }
+
+    /// Delegates to the state the `Engine` restates at a split, as [`apply`](Self::apply) does to
+    /// the one it folds with.
+    fn apply_split(state: &mut Self::State, ratio: SplitRatio, effective_time: Timestamp) {
+        // The policy rounds positions, and this state keeps none.
+        let policy = SplitRoundingPolicy::Fractional;
+        InstrumentDataState::apply_split(state, ratio, policy, effective_time);
     }
 
     /// The best levels' own sizes, read off the same [`OrderBookL1`] whose prices
@@ -427,6 +524,20 @@ mod tests {
     use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_data::{books::Level, subscription::book::OrderBookL1};
+    use rustrade_execution::map::generate_execution_instrument_map;
+    use rustrade_instrument::{
+        Underlying,
+        exchange::ExchangeId,
+        index::IndexedInstruments,
+        instrument::{
+            Instrument,
+            kind::{
+                option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+                perpetual::PerpetualContract,
+            },
+            quote::InstrumentQuoteAsset,
+        },
+    };
 
     fn book(bid: Option<Level>, ask: Option<Level>) -> DefaultInstrumentMarketData {
         DefaultInstrumentMarketData {
@@ -738,6 +849,84 @@ mod tests {
 
         fn snapshot(state: &Self::State) -> MarketSnapshot {
             MarketSnapshot::from_last_price(*state)
+        }
+
+        fn apply_split(state: &mut Self::State, ratio: SplitRatio, _: Timestamp) {
+            *state = state.and_then(|price| price.checked_div(ratio.get()));
+        }
+    }
+
+    /// The folds a split restates: the equity's, and at a whole-number forward split those of the
+    /// options on its pair on its own exchange. One with no event yet gets a fold, which is told.
+    #[test]
+    fn a_split_restates_the_folds_of_the_equity_and_of_the_options_it_adjusts() {
+        let (here, there) = (ExchangeId::Simulated, ExchangeId::Mock);
+        let option = InstrumentKind::Option(OptionContract {
+            contract_size: dec!(100),
+            settlement_asset: "usd".into(),
+            kind: OptionKind::Call,
+            exercise: OptionExercise::American,
+            settlement: OptionSettlement::Physical,
+            expiry: Timestamp::MAX,
+            strike: dec!(100),
+        });
+        let perpetual = InstrumentKind::Perpetual(PerpetualContract {
+            contract_size: dec!(1),
+            settlement_asset: "usd".into(),
+        });
+        let on = |exchange, name: &str, base: &str, kind: &InstrumentKind<_>| {
+            Instrument::new(
+                exchange,
+                name,
+                name,
+                Underlying::new(base, "usd"),
+                InstrumentQuoteAsset::UnderlyingQuote,
+                kind.clone(),
+                None,
+            )
+        };
+        let instruments = IndexedInstruments::new([
+            on(here, "spy", "spy", &InstrumentKind::Spot),
+            on(here, "spy_call", "spy", &option),
+            on(here, "spy_unseen_call", "spy", &option),
+            on(here, "spy_perpetual", "spy", &perpetual),
+            on(here, "qqq", "qqq", &InstrumentKind::Spot),
+            on(here, "qqq_call", "qqq", &option),
+            on(there, "spy_there", "spy", &InstrumentKind::Spot),
+            on(there, "spy_call_there", "spy", &option),
+        ]);
+        let listed = generate_execution_instrument_map(&instruments, here).unwrap();
+        let key = |name: &str| {
+            let mut found = instruments.instruments().iter();
+            found
+                .find(|keyed| keyed.value.name_exchange.as_ref() == name)
+                .unwrap()
+                .key
+        };
+
+        for (ratio, restated) in [(dec!(2), vec!["spy", "spy_call"]), (dec!(0.5), vec!["spy"])] {
+            let mut market = instruments
+                .instruments()
+                .iter()
+                .filter(|keyed| keyed.key != key("spy_unseen_call"))
+                .map(|keyed| (keyed.key, Some(dec!(10))))
+                .collect::<FnvHashMap<_, _>>();
+            let mut expected = market.clone();
+            if ratio > Decimal::ONE {
+                expected.insert(key("spy_unseen_call"), None);
+            }
+            for name in restated {
+                expected.insert(key(name), Some(dec!(10) / ratio));
+            }
+
+            let kind = CorporateActionKind::StockSplit {
+                ratio: SplitRatio::new(ratio).unwrap(),
+            };
+            FoldSplit::new(&listed, key("spy"), &kind, Timestamp::MIN)
+                .unwrap()
+                .restate::<LastPrice>(&mut market);
+
+            assert_eq!(market, expected, "ratio {ratio}");
         }
     }
 
