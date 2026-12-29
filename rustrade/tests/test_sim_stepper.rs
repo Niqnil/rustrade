@@ -77,7 +77,9 @@ use rustrade_execution::{
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, StrategyId},
-        request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
+        request::{
+            CancelThenOpen, OrderRequestCancel, OrderRequestOpen, RequestCancel, RequestOpen,
+        },
         state::{InactiveOrderState, OrderState},
     },
 };
@@ -2756,6 +2758,115 @@ fn the_strategys_bar_does_not_freshen_a_market_the_venue_feed_shows_idle() {
         .map(|fill| fill.4)
         .collect::<Vec<_>>();
     assert_eq!(filled_at, [at(3_660)]);
+}
+
+/// A minute's candle on BTC closing at `secs`, that opened at `open` and closed at 110.
+fn minute_opening_at(secs: i64, open: Decimal) -> EngineEvent<DataKind> {
+    let mut event = lasting(BTC, secs, dec!(90), dec!(110), 60);
+    if let DataKind::Candle(candle) = &mut event.kind {
+        candle.open = open;
+    }
+    shown(event)
+}
+
+/// The open of a cancel-then-open group sent on a bar's close waits for the cancel's answer, so it
+/// arrives three legs after the close. Sent once a fill at that close is reported, a leg after it,
+/// it arrives two round trips after the close, which is what the venue allows by default: both
+/// still fill at the open of the bar that began on that close.
+#[test]
+fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_cancel() {
+    // Three seconds each way.
+    let next_bar =
+        config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let within = |secs| {
+        next_bar
+            .clone()
+            .with_next_bar_grace(std::time::Duration::from_secs(secs))
+    };
+    for (config, sent_at, price) in [
+        (next_bar.clone(), 120, dec!(101)),
+        (next_bar.clone(), 123, dec!(101)),
+        (within(8), 120, dec!(110)),
+        (within(11), 123, dec!(110)),
+    ] {
+        let start = usdt(dec!(10_000));
+        let mut s = session_configured(config, start, None, DefaultStrategy::default());
+        let first = minute_opening_at(60, dec!(100));
+        s.stepper.step(&mut s.engine, at(60), [first]).unwrap();
+        // Far enough below the market to rest until it is cancelled.
+        s.engine
+            .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(50), "resting"));
+        let second = minute_opening_at(120, dec!(110));
+        s.stepper.step(&mut s.engine, at(120), [second]).unwrap();
+        if sent_at > 120 {
+            s.stepper.step(&mut s.engine, at(sent_at), []).unwrap();
+        }
+
+        let Command::SendOpenRequests(OneOrMany::One(open)) =
+            order(BTC, Side::Buy, dec!(1), "swapped")
+        else {
+            unreachable!("`order` sends one open");
+        };
+        let cancel = OrderRequestCancel {
+            key: OrderKey {
+                cid: ClientOrderId::new("resting"),
+                ..open.key.clone()
+            },
+            state: RequestCancel { id: None },
+        };
+        let group = CancelThenOpen::new(vec![cancel], vec![open]);
+        s.engine
+            .action(&Command::SendCancelThenOpenRequests(OneOrMany::One(group)));
+        let third = minute_opening_at(180, dec!(101));
+        let mut audits = s.stepper.step(&mut s.engine, at(180), [third]).unwrap();
+        // The fill is reported three seconds after the bar that made it.
+        let after = minute_opening_at(240, dec!(110));
+        audits.extend(s.stepper.step(&mut s.engine, at(240), [after]).unwrap());
+
+        let traded = fills(events(&audits));
+        assert_eq!(
+            traded
+                .iter()
+                .map(|fill| (fill.2, fill.4))
+                .collect::<Vec<_>>(),
+            [(price, at(180))],
+            "sent at {sent_at}"
+        );
+    }
+}
+
+/// An order sent on a bar's close reaches the venue after the next bar began, late by its latency
+/// alone, so it still fills at that bar's open, unless the venue is told to allow no such delay.
+#[test]
+fn an_order_sent_on_a_close_fills_at_the_next_bars_open_despite_its_latency() {
+    let minute = minute_opening_at;
+    // Three seconds each way.
+    let next_bar =
+        config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let strict = next_bar
+        .clone()
+        .with_next_bar_grace(std::time::Duration::ZERO);
+    for (config, price) in [(next_bar, dec!(101)), (strict, dec!(110))] {
+        let mut s =
+            session_configured(config, usdt(dec!(10_000)), None, DefaultStrategy::default());
+        let first = minute(60, dec!(100));
+        s.stepper.step(&mut s.engine, at(60), [first]).unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(1), "on-close"));
+        let next = minute(120, dec!(101));
+        let mut audits = s.stepper.step(&mut s.engine, at(120), [next]).unwrap();
+        // The fill is reported three seconds after the bar that made it.
+        let after = minute(180, dec!(110));
+        audits.extend(s.stepper.step(&mut s.engine, at(180), [after]).unwrap());
+
+        let traded = fills(events(&audits));
+        assert_eq!(
+            traded
+                .iter()
+                .map(|fill| (fill.2, fill.4))
+                .collect::<Vec<_>>(),
+            [(price, at(120))]
+        );
+    }
 }
 
 /// Steps that show the strategy bars before any venue events are reported once those begin, since

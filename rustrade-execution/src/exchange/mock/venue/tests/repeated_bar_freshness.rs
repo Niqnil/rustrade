@@ -184,8 +184,9 @@ fn a_bar_that_repeats_prints_releases_an_order_held_since_before_them() {
     let _ = venue.open_order(gtc_buy("held", "1"));
     assert!(feed(&mut venue, 40, print("104")).is_empty());
 
+    // At its close, since the order was not there for its open.
     let events = feed_announced(&mut venue, 60, minute_from("102"));
-    assert_eq!(prices(&events), [d("102")]);
+    assert_eq!(prices(&events), [d("100")]);
 }
 
 /// Nothing has traded since the order arrived, so a bar of what traded before it fills nothing,
@@ -278,7 +279,7 @@ fn without_a_stale_market_policy_a_repeated_bar_releases_every_held_order() {
         let _ = venue.open_order(gtc_buy("held", "1"));
 
         let events = feed_announced(&mut venue, 60, minute_from("90"));
-        assert_eq!(prices(&events), [d("90")]);
+        assert_eq!(prices(&events), [d("100")]);
     }
 }
 

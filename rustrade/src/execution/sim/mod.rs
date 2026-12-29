@@ -504,8 +504,9 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// The one exception to claim 3. Under
 /// [`MarketOrderTiming::NextBar`](rustrade_execution::fill::MarketOrderTiming::NextBar) a venue
 /// holds a market order for its instrument's next bar and fills it at that bar's price. A bar is
-/// stamped at its close, but the order traded at its start, so the fill happened **before** the
-/// event that reports it. This runner therefore holds back a bar that releases a held order until
+/// stamped at its close, but the order traded during it, at its open where it was there for that
+/// (see [`NextBarPrice::Open`](rustrade_execution::fill::NextBarPrice::Open)), so the fill
+/// happened **before** the event that reports it. This runner therefore holds back a bar that releases a held order until
 /// everything due no later than it has been shown, and only then shows the bar:
 ///
 /// - At `from_venue = 0` the fill is due at the bar's own instant, and as an account event it
