@@ -383,3 +383,14 @@ pub enum MockExchangeRequestKind {
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that carries a hook still says so when printed, though the hook has no `Debug`.
+    #[test]
+    fn a_hook_debugs_by_its_name() {
+        assert_eq!(format!("{:?}", OnApplied::new(|| ())), "OnApplied { .. }");
+    }
+}

@@ -796,20 +796,22 @@ mod tests {
 
     /// The tap can be taking in an event at the old scale while the venue books a split, so the
     /// observation reaches the venue after it. The venue's feed holds it back, and goes on from
-    /// the first event the tap takes in once it has restated its market. Another instrument's
-    /// observations pass.
+    /// the first event the tap takes in once it has restated its market, even one of an instrument
+    /// the venue does not trade. Another instrument's observations pass.
     #[test]
     fn an_event_taken_in_as_the_venue_books_a_split_is_held_back_from_it() {
         let events = [
             trade(0, dec!(100)),
             trade(0, dec!(101)),
             trade(1, dec!(7)),
+            trade(2, dec!(3)),
             trade(0, dec!(51)),
         ];
         let (mut tap, feed) = PaperMarketFeed::tap(futures::stream::iter(events));
         let instruments = IndexedInstruments::new([
             instrument(ExchangeId::BinanceSpot, "btc", "usdt"),
             instrument(ExchangeId::BinanceSpot, "eth", "usdt"),
+            instrument(ExchangeId::Kraken, "btc", "usdt"),
         ]);
         let listed =
             generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
@@ -834,6 +836,8 @@ mod tests {
         assert_eq!(seen(), Some(("eth_usdt".into(), Some(dec!(7)))));
 
         feed.splits_tx.send(applied).unwrap();
+        take_in();
+        assert_eq!(seen(), None, "the venue does not trade it");
         take_in();
         // All the trades have one time, so the tap keeps the first, restated.
         assert_eq!(seen(), Some(("btc_usdt".into(), Some(dec!(50)))));
