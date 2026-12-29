@@ -817,11 +817,13 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
     );
 }
 
-/// After a split a paper venue prices from the book it held, restated, as the `Engine` does: the
-/// equity's and an option's, whether the split reaches it before the first book at the new scale or
-/// after. The trade that follows is what neither prices from.
+/// After a split a paper venue prices the equity, and an option on it, from the last book at the
+/// new scale: the one it held, restated, or one that came before the split was sent, left as it is.
+/// The first fails where the tap is not told of the split, the second where the tap restates a
+/// book by when the split arrives rather than by when it took effect. The trade that follows is
+/// what the venue does not price from.
 #[tokio::test(start_paused = true)]
-async fn a_paper_venue_prices_as_the_engine_does_after_a_split() {
+async fn a_paper_venue_prices_from_the_last_book_at_the_new_scale_after_a_split() {
     let call = InstrumentKind::Option(OptionContract {
         contract_size: dec!(1),
         settlement_asset: "usdt".into(),

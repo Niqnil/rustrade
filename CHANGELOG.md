@@ -57,8 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then, for the equity and for each option the split adjusts. Before, the next market event gave the
   venue its old market back: with a book of 99 / 101 held, a buy after a 10-for-1 split filled at
   100. To migrate, pass the `effective_time` given to `EngineEvent::CorporateAction`, and give
-  venues sharing a feed the split under one `id`. `MockExchangeRequest::corporate_action` takes an
-  optional `OnApplied` hook, called as the venue applies the action.
+  venues sharing a feed the split under one `id`. `request_corporate_action` and
+  `MockExchangeRequest::corporate_action` take an optional `OnApplied` hook, called as the venue
+  applies the action. A market event taken in at the very moment the venue books the split is
+  skipped, with a warning, as its price may be the old one.
 
 ## [0.27.0] - 2026-12-29
 

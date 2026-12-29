@@ -2416,6 +2416,7 @@ mod tests {
                 instrument_name(),
                 split,
                 SplitRoundingPolicy::Fractional,
+                None,
             )
             .await
         }

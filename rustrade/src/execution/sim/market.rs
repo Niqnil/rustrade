@@ -306,16 +306,21 @@ impl FoldSplit {
         })
     }
 
+    /// Whether the split restates the market of `instrument`.
+    pub(crate) fn adjusts(&self, instrument: InstrumentIndex) -> bool {
+        self.adjusted.contains(&instrument)
+    }
+
     /// Restates each fold in `market` that the split adjusts, with
-    /// [`VenueMarketUpdate::apply_split`]. An instrument with no fold yet gets none.
+    /// [`VenueMarketUpdate::apply_split`]. An instrument with no event yet is told too, as the
+    /// `Engine` tells its state: a kind may remember the split, to restate an older event by.
     pub(crate) fn restate<Kind>(&self, market: &mut FnvHashMap<InstrumentIndex, Kind::State>)
     where
         Kind: VenueMarketUpdate,
     {
         for instrument in &self.adjusted {
-            if let Some(state) = market.get_mut(instrument) {
-                Kind::apply_split(state, self.ratio, self.effective_time);
-            }
+            let state = market.entry(*instrument).or_default();
+            Kind::apply_split(state, self.ratio, self.effective_time);
         }
     }
 }
@@ -852,7 +857,7 @@ mod tests {
     }
 
     /// The folds a split restates: the equity's, and at a whole-number forward split those of the
-    /// options on its pair on its own exchange. An instrument with no fold gets none.
+    /// options on its pair on its own exchange. One with no event yet gets a fold, which is told.
     #[test]
     fn a_split_restates_the_folds_of_the_equity_and_of_the_options_it_adjusts() {
         let (here, there) = (ExchangeId::Simulated, ExchangeId::Mock);
@@ -907,6 +912,9 @@ mod tests {
                 .map(|keyed| (keyed.key, Some(dec!(10))))
                 .collect::<FnvHashMap<_, _>>();
             let mut expected = market.clone();
+            if ratio > Decimal::ONE {
+                expected.insert(key("spy_unseen_call"), None);
+            }
             for name in restated {
                 expected.insert(key(name), Some(dec!(10) / ratio));
             }

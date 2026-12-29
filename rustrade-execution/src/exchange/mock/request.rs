@@ -31,17 +31,20 @@ use tokio::sync::oneshot;
 /// books anything else, a latency leg ahead of the answer, and whether or not anyone still awaits
 /// that answer.
 ///
-/// For a market feed that must restate what it holds together with the venue. It runs inline, so
-/// it must not block.
-pub struct OnApplied(Box<dyn FnOnce() + Send>);
+/// For a market feed that must restate what it holds together with the venue.
+///
+/// It runs inline, so it must not block. It must not panic either: that stops the venue, and what
+/// the action caused is never reported.
+pub struct OnApplied(Box<dyn FnOnce() + Send + Sync>);
 
 impl OnApplied {
     /// Calls `hook` when the venue applies the action.
-    pub fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(hook: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Box::new(hook))
     }
 
-    pub(super) fn call(self) {
+    /// Calls the hook, as whatever drives a venue does once the venue has applied the action.
+    pub fn call(self) {
         (self.0)();
     }
 }
