@@ -1,4 +1,4 @@
-use crate::statistic::summary::TradingSummary;
+use crate::{recording::Recording, statistic::summary::TradingSummary};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use std::time::Duration;
@@ -52,7 +52,10 @@ pub struct BacktestResult<Interval, State> {
 }
 
 /// Single backtest `TradingSummary` and associated metadata.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
 #[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct BacktestSummary<Interval> {
     /// [`BacktestArgsDynamic`](super::BacktestArgsDynamic) unique identifier that was input for the backtest.
     pub id: SmolStr,
@@ -60,4 +63,8 @@ pub struct BacktestSummary<Interval> {
     pub risk_free_return: Decimal,
     /// Performance metrics and statistics from the backtest simulated trading.
     pub trading_summary: TradingSummary<Interval>,
+    /// What the run did over time, when
+    /// [`BacktestArgsConstant::with_recording`](super::BacktestArgsConstant::with_recording) asked
+    /// for it.
+    pub recording: Option<Recording>,
 }
