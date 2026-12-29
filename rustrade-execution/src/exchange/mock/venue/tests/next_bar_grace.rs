@@ -218,6 +218,37 @@ fn a_bar_of_another_timeframe_does_not_move_where_a_bar_began() {
     );
 }
 
+/// A weekly bar begins at the open of the week's first session, not of the one it ends in, so an
+/// order sent midweek was not there for its open.
+#[test]
+fn an_order_sent_midweek_trades_at_a_weekly_bars_close() {
+    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    let (last_friday, friday) = (at("2023-11-10T21:00:00Z"), at("2023-11-17T21:00:00Z"));
+    for period in [Some(WEEK), None] {
+        for (sent, price) in [
+            // At the weekend, and at midday on Wednesday.
+            ("2023-11-11T12:00:00Z", "101"),
+            ("2023-11-15T17:00:00Z", "110"),
+        ] {
+            let config = config().with_sessions(new_york_hours());
+            let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+            advance(&mut venue, last_friday);
+            let last = observation(ohlc("100", "100", "100", "100"), period);
+            let _ = venue.apply_market(&instrument_name(), last, last_friday);
+            advance(&mut venue, at(sent));
+            let _ = venue.open_order(gtc_buy("held", "1"));
+
+            let week = observation(ohlc("101", "112", "95", "110"), period);
+            let events = venue.apply_market(&instrument_name(), week, friday);
+            assert_eq!(
+                trades_in(&events)[0].price,
+                d(price),
+                "sent {sent}, period {period:?}"
+            );
+        }
+    }
+}
+
 /// An order queued while the session is closed is there for the open.
 #[test]
 fn an_order_queued_for_the_session_trades_at_its_first_bars_open() {
@@ -297,20 +328,34 @@ fn an_order_sent_overnight_trades_at_a_daily_bars_open_where_a_calendar_says_whe
         ("2023-11-15T14:30:00.1Z", "101", "110"),
         ("2023-11-15T16:00:00Z", "110", "110"),
     ] {
-        for (config, price) in [
-            (config().with_sessions(new_york_hours()), with_calendar),
-            (config(), without),
+        for (config, price, period) in [
+            (
+                config().with_sessions(new_york_hours()),
+                with_calendar,
+                Some(DAY),
+            ),
+            (
+                config().with_sessions(new_york_hours()),
+                with_calendar,
+                None,
+            ),
+            (config(), without, Some(DAY)),
+            (config(), without, None),
         ] {
             let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
             advance(&mut venue, tuesday);
-            let day = |open, close| observation(ohlc(open, "112", "95", close), Some(DAY));
+            let day = |open, close| observation(ohlc(open, "112", "95", close), period);
             let _ = venue.apply_market(&instrument_name(), day("100", "100"), tuesday);
             advance(&mut venue, at(sent));
             let held = venue.open_order(gtc_buy("held", "1"));
             assert!(held.response.state.is_accepted());
 
             let events = venue.apply_market(&instrument_name(), day("101", "110"), wednesday);
-            assert_eq!(trades_in(&events)[0].price, d(price), "sent {sent}");
+            assert_eq!(
+                trades_in(&events)[0].price,
+                d(price),
+                "sent {sent}, period {period:?}"
+            );
         }
     }
 }

@@ -294,6 +294,10 @@ pub struct VenueInstrumentMarket {
     /// The instant the last bar was observed at, as its caller gave it, or `None` before any was.
     /// A second bar at that instant is not a next bar: see [`MarketOrderTiming::NextBar`].
     bar_at: Option<Timestamp>,
+
+    /// The period that last bar stated. Not [`bar`](Self::bar)'s, which an option's bar dropped for
+    /// its prices leaves in place.
+    bar_period: Option<Duration>,
 }
 
 /// The last trading an instrument's resting orders were matched against: up to when, and what
@@ -386,8 +390,7 @@ impl VenueInstrumentMarket {
             return self.bar_at;
         };
         let follows = self
-            .bar
-            .and_then(|last| last.period)
+            .bar_period
             .is_some_and(|last| same_timeframe(last, period));
         session::bar_start(at, period).max(self.bar_at.filter(|_| follows))
     }
@@ -4060,7 +4063,7 @@ impl SimulatedVenue {
         // One clock: a request after this tick is stamped, and its deadlines judged, at the tick.
         self.time_exchange_latest = time_exchange;
 
-        let carried_bar = observation.bar.is_some();
+        let carried_bar = observation.bar;
         let observation = self.as_applied(instrument, observation);
         let MarketObservation {
             snapshot,
@@ -4133,8 +4136,9 @@ impl SimulatedVenue {
             entry.bar = bar;
         }
         // One dropped for its prices came first all the same.
-        if carried_bar {
+        if let Some(carried) = carried_bar {
             entry.bar_at = Some(observed_at);
+            entry.bar_period = carried.period;
         }
         if renews {
             entry.fresh_at = Some(time_exchange);
@@ -4158,7 +4162,7 @@ impl SimulatedVenue {
                     if releases != BarReleases::Nothing && self.account.orders().holds(instrument) {
                         let on_time_until = match price {
                             NextBarPrice::Open => {
-                                self.on_time_until(instrument, &bar, began, time_exchange)
+                                self.on_time_until(instrument, began, time_exchange)
                             }
                             // The same whenever the order arrived.
                             NextBarPrice::AdverseExtreme => Timestamp::MAX,
@@ -4510,25 +4514,26 @@ impl SimulatedVenue {
         }
     }
 
-    /// The last instant an order may have arrived at `instrument` and still trade at the open of
-    /// `bar`, which `began` then and is observed at `at`: [`next_bar_grace`](Self::next_bar_grace)
+    /// The last instant an order may have arrived at `instrument` and still trade at the open of a
+    /// bar that `began` then and is observed at `at`: [`next_bar_grace`](Self::next_bar_grace)
     /// after the bar's trading began.
     ///
-    /// Its trading begins no earlier than the first session it holds anything from: a daily bar is
-    /// labelled from the close before, and an order sent overnight is there for its open.
+    /// Its trading begins no earlier than the first session it holds anything from: a daily bar
+    /// begins at the close before, and an order sent overnight is there for its open.
     fn on_time_until(
         &mut self,
         instrument: &InstrumentNameExchange,
-        bar: &MarketBar,
         began: Option<Timestamp>,
         at: Timestamp,
     ) -> Timestamp {
-        let session = self.first_session_open(instrument, at, bar);
-        let Some(began) = [began, session].into_iter().flatten().max() else {
+        let Some(began) = began else {
             // The first bar this venue has seen of the instrument, with no period, as after a
             // restore that brought back a held order. Nothing says the order was late.
             return Timestamp::MAX;
         };
+        let began = self
+            .first_session_open(instrument, at, Some(began))
+            .map_or(began, |open| began.max(open));
         // A grace past the last instant there is makes no order late.
         SignedDuration::try_from(self.next_bar_grace)
             .ok()

@@ -324,20 +324,23 @@ impl SimulatedVenue {
         bar: &MarketBar,
         previous: Option<(Timestamp, Option<MarketBar>)>,
     ) -> bool {
-        self.first_session_open(instrument, at, bar)
+        // A bar of no length begins at `at`, and so holds no session but the one open there.
+        let start = bar.period.and_then(|period| bar_start(at, period));
+        self.first_session_open(instrument, at, start)
             .is_some_and(|open| {
                 !previous.is_some_and(|(time, bar)| observed_since(open, time, bar.as_ref()))
             })
     }
 
-    /// When the first session of `instrument`'s calendar that `bar`, observed at `at`, holds
-    /// anything from opened: see [`opens_session`](Self::opens_session). `None` where it holds
-    /// none, or there is no calendar to say.
+    /// When the first session of `instrument`'s calendar that a bar from `start` to `at` holds
+    /// anything from opened: see [`opens_session`](Self::opens_session). For a bar whose `start` is
+    /// not known, the session open at `at`. `None` where it holds none, or there is no calendar to
+    /// say.
     pub(super) fn first_session_open(
         &mut self,
         instrument: &InstrumentNameExchange,
         at: Timestamp,
-        bar: &MarketBar,
+        start: Option<Timestamp>,
     ) -> Option<Timestamp> {
         let Self {
             session_rule,
@@ -349,8 +352,6 @@ impl SimulatedVenue {
             .get(instrument)
             .or(session_rule.as_ref())
             .and_then(SessionRule::calendar)?;
-        // A bar of no length begins at `at`, and so holds no session but the one open there.
-        let start = bar.period.and_then(|period| bar_start(at, period));
         let open = match session_cache.window(instrument, calendar.as_ref(), at) {
             // Begun in this session, or of unknown length: the only session it holds. A shortcut:
             // the calendar would name the same one.

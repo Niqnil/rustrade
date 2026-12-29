@@ -1326,6 +1326,31 @@ fn a_held_option_limit_buy_fills_at_the_ask_where_the_bars_spread_leaves_no_posi
     assert_eq!(trades[0].price, d("0.25"));
 }
 
+/// An option's bar dropped for its prices was still the last bar. One of another timeframe does not
+/// move where the next bar began, so an order that arrived partway through that trades at its close.
+#[test]
+fn a_bar_dropped_for_its_prices_does_not_move_where_the_next_bar_of_another_timeframe_began() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let bar = |seconds, open, low, close| {
+        let bar = MarketBar::new(d(open), d("5"), d(low), d(close))
+            .with_period(Duration::from_secs(seconds));
+        MarketObservation::new(traded(close)).with_bar(Some(bar))
+    };
+    let _ = venue.apply_market(&option_name(), bar(10, "2", "2", "2"), time(10));
+    advance(&mut venue, time(14));
+    let mut held = option_request(Side::Buy, "1", None);
+    held.state.time_in_force = gtc();
+    assert!(venue.open_order(held).response.state.is_accepted());
+    // It trades at no price of zero, so this bar releases nothing.
+    let dropped = venue.apply_market(&option_name(), bar(1, "2", "0", "2"), time(15));
+    assert!(trades(&dropped).is_empty());
+
+    let events = venue.apply_market(&option_name(), bar(10, "3", "2", "4"), time(20));
+    assert_eq!(trades(&events)[0].price, d("4"));
+}
+
 /// A venue that holds market orders for the next bar and is long one option at `time(3)`, and the
 /// next bar to feed it: open 0.05, close 0.20, with `spread` at its close.
 fn venue_long_an_option(

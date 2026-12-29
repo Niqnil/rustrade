@@ -311,8 +311,8 @@ pub enum MarketOrderTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum NextBarPrice {
-    /// The next bar's open, or its close for an order that arrived after the bar began. The
-    /// realistic choice.
+    /// The next bar's open, or its close for an order that arrived more than a grace period after
+    /// the bar began. The realistic choice.
     ///
     /// The open is the first price the market traded at after an order that was there when the bar
     /// began. One that arrives later was not there for it, so it trades at the bar's **close**: if
@@ -329,11 +329,10 @@ pub enum NextBarPrice {
     /// the gap, and an order sent in the gap trades at the close. The first bar a venue sees, or
     /// sees after a restore, gives every order the open if it states no period.
     ///
-    /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar that
-    /// states its period begins no earlier than the first session it holds anything from. So an
-    /// order sent overnight trades at the open of the next day's bar, though a daily bar is
-    /// labelled from the close before. Without a calendar the venue cannot tell, and that order
-    /// trades at the close. A bar that holds trading from before the session too, as on a feed of
+    /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
+    /// begins no earlier than the first session it holds anything from. So an order sent overnight
+    /// trades at the open of the next day's bar, though a daily bar begins at the close before.
+    /// Without a calendar the venue cannot tell, and that order trades at the close. A bar that holds trading from before the session too, as on a feed of
     /// extended hours, still gives its own open, which can be from before the order.
     ///
     /// A bar of any timeframe releases the order. Where a longer bar and a shorter one close at one
