@@ -306,7 +306,7 @@ impl<'a> ExecutionBuilder<'a> {
             self.instruments,
             exchange,
         )?);
-        let (booked_tx, booked) = BookedSplits::new();
+        let (booked_tx, booked) = BookedSplits::new(feed);
         let paper_venue = PaperVenue::new(
             exchange,
             &request_tx,
@@ -952,9 +952,9 @@ fn join_kinds(kinds: impl Iterator<Item = InstrumentKindDiscriminant>) -> String
 }
 
 /// The market the paper venue that `map` belongs to trades on: what `feed` observes of its
-/// exchange's instruments, by their names on it, less what `booked` holds back at a split, a [`MarketFeedEvent::Stale`] naming the instruments a
-/// reconnection or the end of the stream stopped, and a [`MarketFeedEvent::Lagged`] wherever the
-/// venue fell behind.
+/// exchange's instruments, by their names on it, less what `booked` holds back at a split, a
+/// [`MarketFeedEvent::Stale`] naming the instruments a reconnection or the end of the stream
+/// stopped, and a [`MarketFeedEvent::Lagged`] wherever the venue fell behind.
 pub(super) fn paper_market(
     map: Arc<ExecutionInstrumentMap>,
     feed: &PaperMarketFeed,
@@ -973,7 +973,7 @@ pub(super) fn paper_market(
                         let Some(name) = map.find_own_instrument_name_exchange(instrument) else {
                             continue;
                         };
-                        if booked.hold_back(instrument) {
+                        let Some(observation) = booked.let_through(instrument, observation) else {
                             warn!(
                                 exchange = %map.exchange.value,
                                 %name,
@@ -981,7 +981,7 @@ pub(super) fn paper_market(
                                  split: its price may be from before the split"
                             );
                             continue;
-                        }
+                        };
                         MarketFeedEvent::Observation {
                             instrument: name.clone(),
                             observation,
@@ -1608,7 +1608,7 @@ mod tests {
             2,
         );
         let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
-        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new().1);
+        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new(&feed).1);
         assert_eq!(
             tap.count().await,
             4,
@@ -1678,7 +1678,7 @@ mod tests {
         ];
         let (tap, feed) = PaperMarketFeed::tap(futures::stream::iter(events));
         let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
-        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new().1);
+        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new(&feed).1);
         assert_eq!(
             tap.count().await,
             3,

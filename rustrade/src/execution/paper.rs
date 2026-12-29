@@ -30,7 +30,7 @@ use rustrade_execution::{
     },
     exercise::{ExerciseAck, ExerciseInstruction},
     map::ExecutionInstrumentMap,
-    market::MarketObservation,
+    market::{MarketObservation, VenueTradingState},
 };
 use rustrade_instrument::{
     Side,
@@ -93,14 +93,25 @@ pub(crate) struct AppliedSplit {
 pub(crate) struct BookedSplits {
     /// Each split as the venue books it, sent from the task that reads this.
     rx: mpsc::UnboundedReceiver<Arc<AppliedSplit>>,
+    /// Tells the tap of a split again, for it to say again that it has restated its market.
+    splits_tx: mpsc::UnboundedSender<Arc<AppliedSplit>>,
     awaited: Vec<Arc<AppliedSplit>>,
+    /// The trading state an observation held back reported last, for the next one let through: a
+    /// halt has no price scale, and the feed reports it once.
+    trading: FnvHashMap<InstrumentIndex, VenueTradingState>,
 }
 
 impl BookedSplits {
-    pub(crate) fn new() -> (mpsc::UnboundedSender<Arc<AppliedSplit>>, Self) {
+    /// The splits a venue on `feed` books, and the sender to tell this of each.
+    pub(crate) fn new(feed: &PaperMarketFeed) -> (mpsc::UnboundedSender<Arc<AppliedSplit>>, Self) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let awaited = Vec::new();
-        (tx, Self { rx, awaited })
+        let booked = Self {
+            rx,
+            splits_tx: feed.splits_tx.clone(),
+            awaited: Vec::new(),
+            trading: FnvHashMap::default(),
+        };
+        (tx, booked)
     }
 
     fn read_booked(&mut self) {
@@ -109,13 +120,26 @@ impl BookedSplits {
         }
     }
 
-    /// Whether an observation of `instrument` the tap sent before anything not yet read may still
-    /// be on the old scale.
-    pub(crate) fn hold_back(&mut self, instrument: InstrumentIndex) -> bool {
+    /// `observation` of `instrument` as the venue is to see it, or `None` where it is held back,
+    /// as it may still be on the old scale.
+    pub(crate) fn let_through(
+        &mut self,
+        instrument: InstrumentIndex,
+        mut observation: MarketObservation,
+    ) -> Option<MarketObservation> {
         self.read_booked();
-        self.awaited
-            .iter()
-            .any(|awaited| awaited.split.adjusts(instrument))
+        let mut awaited = self.awaited.iter();
+        if awaited.any(|awaited| awaited.split.adjusts(instrument)) {
+            if let Some(trading) = observation.trading {
+                self.trading.insert(instrument, trading);
+            }
+            return None;
+        }
+        if !self.trading.is_empty() {
+            let held_back = self.trading.remove(&instrument);
+            observation.trading = observation.trading.or(held_back);
+        }
+        Some(observation)
     }
 
     /// The tap has restated its market for the split `id` of `instrument`.
@@ -125,12 +149,14 @@ impl BookedSplits {
             .retain(|awaited| awaited.instrument != instrument || awaited.id != *id);
     }
 
-    /// The venue missed updates. Those saying the tap restated its market were among them: a venue
-    /// books a split only once it has read its feed to the end, so what it then missed starts with
-    /// the first update after the split.
+    /// The venue missed updates, which may have said that the tap restated its market for a split
+    /// awaited here. So the tap is asked to say it again.
     pub(crate) fn lagged(&mut self) {
         self.read_booked();
-        self.awaited.clear();
+        for awaited in &self.awaited {
+            // An error means the tap is gone, and nothing more arrives to hold back.
+            let _ = self.splits_tx.send(Arc::clone(awaited));
+        }
     }
 }
 
@@ -577,8 +603,9 @@ impl PaperVenue {
     /// it holds from before `effective_time` for the instrument and for each option the split
     /// adjusts, with [`VenueMarketUpdate::apply_split`]. So from the instrument's next market event
     /// the venue prices it as the `Engine` does, and until then it trades nothing on it. An event
-    /// of the instrument that the tap was taking in as the venue booked the split may show the old
-    /// scale, so the venue skips it, with a warning.
+    /// of one of them that the tap was taking in as the venue booked the split may show the old
+    /// scale, so the venue skips it, with a warning. A trading state it reported reaches the venue
+    /// with the next event. A price band or a reference price does not, as its scale is unknown.
     ///
     /// - **A late call:** the venue itself restates the market it was last given whatever its age,
     ///   so in a call made after the first price at the new scale it divides that price too. Until
@@ -792,7 +819,7 @@ mod tests {
         let listed =
             generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
         let applied = split_of(&listed, "split");
-        let (booked_tx, booked) = BookedSplits::new();
+        let (booked_tx, booked) = BookedSplits::new(&feed);
         let mut market = paper_market(Arc::new(listed), &feed, booked);
         let mut take_in = || assert!(tap.next().now_or_never().flatten().is_some());
         let mut seen = || match market.next().now_or_never().flatten()? {
@@ -817,8 +844,8 @@ mod tests {
         assert_eq!(seen(), Some(("btc_usdt".into(), Some(dec!(50)))));
     }
 
-    /// A split sent through the handle reaches the tap and the venue's own feed as the venue applies
-    /// it, and neither before.
+    /// A split sent through the handle reaches the tap and the venue's own feed as the venue
+    /// applies it, and neither before.
     #[test]
     fn a_split_the_venue_applies_reaches_the_tap_and_the_venue_s_feed() {
         let instruments =
@@ -827,7 +854,7 @@ mod tests {
             generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
         let (mut tap, feed) =
             PaperMarketFeed::tap::<_, DataKind>(futures::stream::iter(vec![trade(0, dec!(1))]));
-        let (booked_tx, mut booked) = BookedSplits::new();
+        let (booked_tx, mut booked) = BookedSplits::new(&feed);
         let (request_tx, mut request_rx) = mpsc::unbounded_channel();
         let clock: MockExchangeClock = Arc::new(|| Timestamp::MIN);
         let venue = PaperVenue::new(
@@ -859,36 +886,85 @@ mod tests {
         else {
             panic!("the request carries the hook");
         };
-        assert!(!booked.hold_back(InstrumentIndex(0)));
+        let priced = || MarketObservation::new(MarketSnapshot::from_last_price(Some(dec!(1))));
+        assert!(booked.let_through(InstrumentIndex(0), priced()).is_some());
         assert!(tap.splits_rx.try_recv().is_err());
 
         on_applied.call();
 
-        assert!(booked.hold_back(InstrumentIndex(0)));
+        assert!(booked.let_through(InstrumentIndex(0), priced()).is_none());
         assert_eq!(tap.splits_rx.try_recv().unwrap().id, "split");
     }
 
     /// The venue's feed goes on once the tap has restated its market for the very split it waits
-    /// for, or once it has missed updates, which said so.
+    /// for. A halt held back meanwhile reaches the venue with the next observation, unless that
+    /// one reports a newer state.
     #[test]
     fn a_booked_split_is_awaited_until_the_tap_has_restated_it() {
+        use VenueTradingState::{Halted, Trading};
+
         let btc = InstrumentIndex(0);
         let instruments =
             IndexedInstruments::new([instrument(ExchangeId::BinanceSpot, "btc", "usdt")]);
         let listed =
             generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
-        let (booked_tx, mut booked) = BookedSplits::new();
+        let (_tap, feed) =
+            PaperMarketFeed::tap::<_, DataKind>(futures::stream::iter(vec![trade(0, dec!(1))]));
+        let (booked_tx, mut booked) = BookedSplits::new(&feed);
+        let reporting =
+            |state| MarketObservation::new(MarketSnapshot::default()).with_trading(state);
 
-        booked_tx.send(split_of(&listed, "first")).unwrap();
-        booked.restated(&"other".into(), btc);
-        booked.restated(&"first".into(), InstrumentIndex(1));
-        assert!(booked.hold_back(btc));
-        booked.restated(&"first".into(), btc);
-        assert!(!booked.hold_back(btc));
+        for (id, next, seen) in [
+            ("first", None, Some(Halted)),
+            ("second", Some(Trading), Some(Trading)),
+        ] {
+            booked_tx.send(split_of(&listed, id)).unwrap();
+            booked.restated(&"other".into(), btc);
+            booked.restated(&id.into(), InstrumentIndex(1));
+            assert_eq!(booked.let_through(btc, reporting(Some(Halted))), None);
+            assert_eq!(booked.let_through(btc, reporting(None)), None);
 
-        booked_tx.send(split_of(&listed, "second")).unwrap();
-        booked.lagged();
-        assert!(!booked.hold_back(btc));
+            booked.restated(&id.into(), btc);
+            let passed = booked.let_through(btc, reporting(next));
+            assert_eq!(passed, Some(reporting(seen)), "{id}");
+            let after = booked.let_through(btc, reporting(None));
+            assert_eq!(after, Some(reporting(None)), "{id}: reported once");
+        }
+    }
+
+    /// A venue that falls behind can miss the tap saying it has restated its market. It then goes
+    /// on holding back what it reads, and asks the tap to say so again.
+    #[test]
+    fn a_venue_that_missed_the_restatement_hears_of_it_again() {
+        let events = (0..5).map(|_| trade(0, dec!(100)));
+        let (mut tap, feed) = PaperMarketFeed::tap_with_capacity(futures::stream::iter(events), 2);
+        let instruments =
+            IndexedInstruments::new([instrument(ExchangeId::BinanceSpot, "btc", "usdt")]);
+        let listed =
+            generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
+        let applied = split_of(&listed, "split");
+        let (booked_tx, booked) = BookedSplits::new(&feed);
+        let mut market = paper_market(Arc::new(listed), &feed, booked);
+
+        assert!(tap.next().now_or_never().flatten().is_some());
+        assert!(market.next().now_or_never().flatten().is_some());
+        booked_tx.send(Arc::clone(&applied)).unwrap();
+        feed.splits_tx.send(applied).unwrap();
+        for _ in 0..3 {
+            assert!(tap.next().now_or_never().flatten().is_some());
+        }
+        // The first of the three observations and what the tap said before it are gone.
+        let missed = market.next().now_or_never().flatten();
+        assert_eq!(missed, Some(MarketFeedEvent::Lagged { missed: 2 }));
+        assert_eq!(market.next().now_or_never(), None);
+
+        assert!(tap.next().now_or_never().flatten().is_some());
+        let Some(Some(MarketFeedEvent::Observation { observation, .. })) =
+            market.next().now_or_never()
+        else {
+            panic!("the tap has said again that it restated its market");
+        };
+        assert_eq!(observation.snapshot.last_price, Some(dec!(50)));
     }
 
     /// The end of the stream is sent once, however often the tap is polled after it.
@@ -997,7 +1073,7 @@ mod tests {
             clock,
             Arc::new(listed),
             &feed,
-            BookedSplits::new().0,
+            BookedSplits::new(&feed).0,
         );
 
         assert_eq!(
