@@ -67,6 +67,14 @@ pub enum CorporateActionRefusal {
     InstrumentKindNotSupported,
     /// The venue does not model this kind of action.
     KindNotSupported,
+    /// The venue lists another split-eligible instrument on the same pair. A split of either would
+    /// adjust the options on that pair, and nothing says which of the two those are written on.
+    /// Refused whatever the ratio, and whether or not the venue lists such an option. The engine
+    /// refuses the split for the same reason.
+    ///
+    /// Applying the action again does not help, as a venue's instruments are fixed when it is
+    /// built. Build it with one split-eligible instrument for each pair.
+    AmbiguousSplitTarget,
     /// An order on another instrument holds the equity, as a sell of it against another quote
     /// asset does. The venue would have to restate that order's hold with the split, which it
     /// does not model. Cancel the order, then apply the action again.
@@ -244,7 +252,8 @@ impl SimulatedVenue {
 
     /// The answer to an action this venue does not apply, with the warning it gives, or `None` for
     /// one it applies. Checked in the engine's order: the instrument, then the id, then the
-    /// instrument's kind, then the action's.
+    /// instrument's kind, then the action's, then whether the instrument is the only equity on its
+    /// pair.
     fn corporate_action_refusal(
         &self,
         id: &str,
@@ -272,6 +281,15 @@ impl SimulatedVenue {
         let CorporateActionKind::StockSplit { .. } = kind else {
             return refuse(CorporateActionRefusal::KindNotSupported);
         };
+        // The underlying is compared by spelling, as `options_on` compares it.
+        let ambiguous = self.instruments.iter().any(|(name, listed)| {
+            name != instrument
+                && listed.kind.is_split_eligible()
+                && listed.underlying == traded.underlying
+        });
+        if ambiguous {
+            return refuse(CorporateActionRefusal::AmbiguousSplitTarget);
+        }
         None
     }
 
@@ -290,6 +308,10 @@ impl SimulatedVenue {
             }
             CorporateActionRefusal::KindNotSupported => {
                 "the venue does not model this kind of action"
+            }
+            CorporateActionRefusal::AmbiguousSplitTarget => {
+                "the venue lists another equity on the same pair, so nothing says which one the \
+                 pair's options are written on"
             }
             CorporateActionRefusal::HeldByAnotherInstrument => {
                 "an order on another instrument holds the equity"

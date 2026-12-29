@@ -75,6 +75,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies the action. A market event taken in at the very moment the venue books the split is
   skipped, with a warning, as its price may be the old one.
 
+### Fixed
+
+- **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,
+  #1421): one of an equity listed beside another on the same pair, where nothing says which of the
+  two the pair's options are written on. The venue applied it, so its balances, orders, option
+  strikes and prices were restated while the engine kept the old ones. It now answers with the new
+  `CorporateActionRefusal::AmbiguousSplitTarget`.
+
 ## [0.27.0] - 2026-12-29
 
 ### Added
