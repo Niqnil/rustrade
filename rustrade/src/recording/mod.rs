@@ -90,7 +90,9 @@ pub use recorder::Recorder;
 /// The [`Recording::format`] this version writes. It goes up when what a field means changes, not
 /// when a field is added.
 //
-// So that an older recording still loads, a field added to a type here needs `#[serde(default)]`.
+// So that an older recording still loads, a field added to any type a `Recording` holds needs
+// `#[serde(default)]`: those in other modules and crates too, such as `Trade` and `Instrument`.
+// `tests/data/recording_format_1.json` has one of each.
 pub const RECORDING_FORMAT: u32 = 1;
 
 /// How a run is recorded. [`Default`] samples the PnL at every instant it changes.
@@ -168,8 +170,8 @@ pub struct Recording {
     pub opening_balances: Vec<BalanceSample>,
     /// Whether the engine held a position when the recording began.
     pub opened_with_positions: bool,
-    /// The PnL there already was when the recording began, one entry a quote asset. Every sample
-    /// includes it.
+    /// The PnL there already was when the recording began, one entry a quote asset. The samples
+    /// include it, what a position had gained by then from its first price on.
     pub opening_pnl: Vec<OpeningPnl>,
     /// Every fill the engine booked, in the order it booked them.
     pub fills: Vec<FillBooked>,
@@ -191,8 +193,8 @@ pub struct Recording {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RecordedCashFlow {
-    /// When the engine learned of it, on its clock, which is when it shows in the PnL. The
-    /// [`flow`](Self::flow) has the venue's own time.
+    /// When the engine learned of it, on its clock, which is when it shows in the PnL if it was
+    /// applied to a position. The [`flow`](Self::flow) has the venue's own time.
     pub time: Timestamp,
     /// The exchange that sent it.
     pub exchange: ExchangeIndex,
@@ -210,9 +212,12 @@ pub struct RecordedCashFlow {
 pub struct OpeningPnl {
     /// The quote asset.
     pub asset: AssetIndex,
-    /// What those instruments had made: see [What the PnL is](self#what-the-pnl-is). A position
-    /// held with no price counts at the first price it has afterwards, or at which it closes,
-    /// since what it had gained before the recording is not known until then.
+    /// What those instruments had made: see [What the PnL is](self#what-the-pnl-is).
+    ///
+    /// What a position held with no price had gained is not known until the first price it has
+    /// afterwards, or at which it closes, so is taken as its gain at that price. If a fill adds to
+    /// it or closes part of it before then, what that made is not told apart: the added part's
+    /// gain until the first price counts as made before, and the closed part's as made since.
     pub net: Decimal,
 }
 
@@ -293,11 +298,13 @@ pub struct PnlRange {
     /// The lowest value in the interval.
     pub low: Decimal,
     /// The furthest the value was below its highest since the recording began, at any instant in
-    /// the interval. Never negative.
+    /// the interval. Never negative. That a position turns out to have gained or lost before the
+    /// recording, when it gets its first price, is no rise or fall: see [`OpeningPnl::net`].
     pub drawdown: Decimal,
-    /// The value that [`drawdown`](Self::drawdown) is below: the highest from the start of the
-    /// recording to that fall. The interval can go higher afterwards.
-    pub drawdown_peak: Decimal,
+    /// What had been made since the recording began at the highest value before that fall, the one
+    /// [`drawdown`](Self::drawdown) is below. Never negative. It is that value itself unless there
+    /// was PnL to begin with, which it leaves out.
+    pub drawdown_from: Decimal,
 }
 
 /// The worst fall of a PnL from its highest value so far. See [`Recording::max_drawdown`].
@@ -349,16 +356,12 @@ impl Recording {
             samples.map(|sample| sample.net)
         };
         let amount = falls().map(|net| net.drawdown).max()?;
-        // Capital is what the account was worth at the start, so holds what it had made by then.
-        let opening = self.opening_pnl.iter().find(|pnl| pnl.asset == asset);
-        let opening = opening.map_or(Decimal::ZERO, |pnl| pnl.net);
         let fraction = self.capital(asset).and_then(|capital| {
             falls().try_fold(Decimal::ZERO, |worst, net| {
                 if net.drawdown.is_zero() {
                     return Some(worst);
                 }
-                let made = net.drawdown_peak.checked_sub(opening)?;
-                let worth = capital.checked_add(made)?;
+                let worth = capital.checked_add(net.drawdown_from)?;
                 let positive = worth > Decimal::ZERO;
                 let fraction = positive.then(|| net.drawdown.checked_div(worth))??;
                 Some(worst.max(fraction))

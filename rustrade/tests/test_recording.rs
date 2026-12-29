@@ -426,14 +426,14 @@ fn several_instruments() -> (Bars, Orders) {
     (bars, orders)
 }
 
-/// `(close, high, low, drawdown, drawdown_peak)`.
+/// `(close, high, low, drawdown, drawdown_from)`.
 fn figures(net: PnlRange) -> [Decimal; 5] {
     [
         net.close,
         net.high,
         net.low,
         net.drawdown,
-        net.drawdown_peak,
+        net.drawdown_from,
     ]
 }
 
@@ -865,43 +865,17 @@ fn a_recording_survives_json() {
     assert_eq!(serde_json::from_str::<Recording>(&json).unwrap(), recording);
 }
 
-/// A stored recording outlives the version that wrote it. This is one of format 1, by hand: it must
-/// go on loading, and a change to a field's name fails here.
+/// A stored recording outlives the version that wrote it. This one of format 1 has an entry of every
+/// kind: it must go on loading, and a change to a field's name or form fails here.
 #[test]
 fn a_stored_recording_of_format_1_loads_and_a_newer_one_is_refused() {
-    let range = serde_json::json!({
-        "close": "1", "high": "2", "low": "-1", "drawdown": "3", "drawdown_peak": "2"
-    });
-    let time = "2026-01-02T03:04:05Z";
-    let balance = serde_json::json!({
-        "time": time, "asset": 0, "balance": { "total": "100", "free": "90" }
-    });
-    let mut stored = serde_json::json!({
-        "format": 1,
-        "time_start": time,
-        "time_end": time,
-        "options": { "interval": { "secs": 60, "nanos": 0 }, "capital": [[0, "7"], [0, "50"]] },
-        "exchanges": ["binance_spot"],
-        "assets": [],
-        "instruments": [],
-        "opening_balances": [balance],
-        "opened_with_positions": false,
-        "opening_pnl": [{ "asset": 0, "net": "-8" }],
-        "fills": [],
-        "exits": [],
-        "cash_flows": [],
-        "balances": [balance],
-        "positions": [{
-            "time": time, "instrument": 0, "quantity": "2", "price": "10", "realised": "1",
-            "carry": "0", "unrealised": null, "net": range
-        }],
-        "pnl": [{ "time": time, "asset": 0, "net": range, "unvalued": true }]
-    });
+    let stored = include_str!("data/recording_format_1.json");
+    let mut stored = serde_json::from_str::<serde_json::Value>(stored).unwrap();
     let recording = serde_json::from_value::<Recording>(stored.clone()).unwrap();
-    // 3 of the 50 it opened with and the 10 it had made since.
-    let worst = recording.max_drawdown(AssetIndex(0)).unwrap();
-    assert_eq!((worst.amount, worst.fraction), (dec!(3), Some(dec!(0.05))));
     assert_eq!(serde_json::to_value(&recording).unwrap(), stored);
+    // 3 of the 50 it opened with, by the last entry, and the 10 it had made since.
+    let worst = recording.max_drawdown(usdt()).unwrap();
+    assert_eq!((worst.amount, worst.fraction), (dec!(3), Some(dec!(0.05))));
 
     stored["format"] = (RECORDING_FORMAT + 1).into();
     let refused = serde_json::from_value::<Recording>(stored).unwrap_err();
@@ -1292,17 +1266,18 @@ fn each_quote_asset_is_totalled_apart() {
             s.asset,
             s.net.close,
             s.net.drawdown,
-            s.net.drawdown_peak,
+            s.net.drawdown_from,
         )
     });
     assert_eq!(
         totals.collect::<Vec<_>>(),
         [
-            (at(1), usdt(), dec!(10), dec!(0), dec!(10)),
-            (at(1), btc, dec!(-3), dec!(0), dec!(-3)),
-            (at(2), usdt(), dec!(4), dec!(6), dec!(10)),
-            (at(2), btc, dec!(-1), dec!(0), dec!(-1)),
-            (at(3), btc, dec!(-4), dec!(3), dec!(-1)),
+            (at(1), usdt(), dec!(10), dec!(0), dec!(0)),
+            (at(1), btc, dec!(-3), dec!(0), dec!(0)),
+            (at(2), usdt(), dec!(4), dec!(6), dec!(0)),
+            // Up 2 from the -3 it began at, and then down 3.
+            (at(2), btc, dec!(-1), dec!(0), dec!(2)),
+            (at(3), btc, dec!(-4), dec!(3), dec!(2)),
         ]
     );
     let worst = |asset| recording.max_drawdown(asset).unwrap().amount;
@@ -1336,10 +1311,10 @@ fn a_held_positions_first_price_is_no_drawdown() {
         let (_, recording) = engine.finish();
         let falls = |samples: &[PositionSample]| {
             let last = samples.last().unwrap();
-            (last.net.drawdown, last.net.drawdown_peak)
+            (last.net.drawdown, last.net.drawdown_from)
         };
-        assert_eq!(falls(&of(&recording, BTC)), (dec!(5), dec!(-25)));
-        assert_eq!(falls(&of(&recording, ETH)), (dec!(10), dec!(-30)));
+        assert_eq!(falls(&of(&recording, BTC)), (dec!(5), dec!(0)));
+        assert_eq!(falls(&of(&recording, ETH)), (dec!(10), dec!(0)));
         assert_eq!(recording.opening_pnl[0].net, dec!(-55));
         let worst = recording.max_drawdown(usdt()).unwrap();
         assert_eq!(
@@ -1347,6 +1322,57 @@ fn a_held_positions_first_price_is_no_drawdown() {
             (dec!(15), Some(dec!(0.015)))
         );
     }
+}
+
+/// A fall before another held position has its first price is still of what the account was worth
+/// then, whatever that price turns out to be.
+#[test]
+fn a_first_price_leaves_an_earlier_fall_as_it_was() {
+    let interval = RecordingOptions::default().with_interval(Duration::from_secs(10));
+    for options in [RecordingOptions::default(), interval] {
+        for first in [dec!(1200), dec!(130), dec!(5)] {
+            let seeds = vec![seed(BTC, dec!(1)), seed(ETH, dec!(1))];
+            let (engine, ..) = venue(0, 0, &vec![], seeds);
+            let options = options.clone().with_capital(usdt(), dec!(1000));
+            let mut engine = RecordingEngine::new(engine, options);
+            for bar in [
+                (1, BTC, dec!(200)),
+                (2, BTC, dec!(150)),
+                (3, BTC, dec!(200)),
+                (4, ETH, first),
+            ] {
+                engine.process(EngineEvent::Market(market(bar)));
+            }
+            let (_, recording) = engine.finish();
+            let worst = recording.max_drawdown(usdt()).unwrap();
+            assert_eq!((worst.amount, worst.fraction), (dec!(50), Some(dec!(0.05))));
+        }
+    }
+}
+
+/// What a fill costs at the instant of a held position's first price is a loss of the run.
+#[test]
+fn a_fill_at_a_first_price_is_part_of_the_run() {
+    let mut engine = seeded(BTC, dec!(1));
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(80)))));
+    engine.process(fill("bought", 1, Side::Buy, dec!(1), dec!(90)));
+    let (_, recording) = engine.finish();
+    assert_eq!(recording.opening_pnl[0].net, dec!(-20));
+    assert_eq!(recording.max_drawdown(usdt()).unwrap().amount, dec!(10));
+}
+
+/// A position marked at a gain when the recording began, and closed at its entry price at that same
+/// instant, leaves nothing behind but the loss of that gain.
+#[test]
+fn a_gain_lost_at_the_first_instant_is_a_drawdown() {
+    let (mut engine, ..) = venue(1, 0, &vec![], vec![seed(BTC, dec!(1))]);
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(130)))));
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(fill("sold", 1, Side::Sell, dec!(1), dec!(100)));
+    let (_, recording) = engine.finish();
+    assert_eq!(recording.opening_pnl[0].net, dec!(30));
+    assert_eq!(of(&recording, BTC).len(), 1);
+    assert_eq!(recording.max_drawdown(usdt()).unwrap().amount, dec!(30));
 }
 
 /// The balance an account opened with already holds what it had made by then.
