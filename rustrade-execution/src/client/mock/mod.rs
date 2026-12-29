@@ -126,6 +126,21 @@ pub struct MockExecutionConfig {
     /// driver that feeds the venue bars, as `SimRunner` does on a candle feed.
     #[serde(default)]
     pub market_order_timing: MarketOrderTiming,
+    /// How long after a bar began an order held for it may arrive and still trade at the bar's
+    /// open, under [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open). An order that arrives
+    /// later trades at the bar's close.
+    ///
+    /// Defaults to `None`: the round trip of [`latency`](Self::latency), its two legs together. An
+    /// order sent on a bar's close then trades at the next bar's open, though it arrives
+    /// `to_venue` after that bar began, and so does one sent in answer to a fill at that close.
+    /// Set it longer for a sender that takes time of its own to decide. A grace of zero gives the
+    /// open only to an order there by the time the bar began.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "jiff::fmt::serde::unsigned_duration::optional"
+    )]
+    pub next_bar_grace: Option<Duration>,
     /// What the mock exchange does with an order when the instrument's market is stale.
     ///
     /// Defaults to [`StaleMarketPolicy::Off`]: it fills against the market it holds, however old.
@@ -536,6 +551,7 @@ impl MockExecutionConfig {
             spot_fee_asset: SpotFeeAsset::default(),
             slippage: SlippageConfig::default(),
             market_order_timing: MarketOrderTiming::default(),
+            next_bar_grace: None,
             stale_market: StaleMarketPolicy::default(),
             halt_policy: HaltPolicy::default(),
             band_policy: BandPolicy::default(),
@@ -595,6 +611,15 @@ impl MockExecutionConfig {
     pub fn with_market_order_timing(self, market_order_timing: MarketOrderTiming) -> Self {
         Self {
             market_order_timing,
+            ..self
+        }
+    }
+
+    /// This config with its [`next_bar_grace`](Self::next_bar_grace) set to `next_bar_grace`.
+    #[must_use]
+    pub fn with_next_bar_grace(self, next_bar_grace: Duration) -> Self {
+        Self {
+            next_bar_grace: Some(next_bar_grace),
             ..self
         }
     }
@@ -2452,6 +2477,7 @@ mod tests {
         .with_spot_fee_asset(SpotFeeAsset::Received)
         .with_slippage(slippage)
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_next_bar_grace(Duration::from_millis(250))
         .with_stale_market(stale_market)
         .with_halt_policy(HaltPolicy::Reject)
         .with_immediate_remainder(ImmediateRemainder::Expired)
@@ -2483,6 +2509,7 @@ mod tests {
             config.market_order_timing,
             MarketOrderTiming::NextBar(NextBarPrice::Open)
         );
+        assert_eq!(config.next_bar_grace, Some(Duration::from_millis(250)));
         assert_eq!(config.stale_market, stale_market);
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);

@@ -2758,6 +2758,46 @@ fn the_strategys_bar_does_not_freshen_a_market_the_venue_feed_shows_idle() {
     assert_eq!(filled_at, [at(3_660)]);
 }
 
+/// An order sent on a bar's close reaches the venue after the next bar began, late by its latency
+/// alone, so it still fills at that bar's open, unless the venue is told to allow no such delay.
+#[test]
+fn an_order_sent_on_a_close_fills_at_the_next_bars_open_despite_its_latency() {
+    let minute = |secs, open| {
+        let mut event = lasting(BTC, secs, dec!(90), dec!(110), 60);
+        if let DataKind::Candle(candle) = &mut event.kind {
+            candle.open = open;
+        }
+        shown(event)
+    };
+    // Three seconds each way.
+    let next_bar =
+        config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let strict = next_bar
+        .clone()
+        .with_next_bar_grace(std::time::Duration::ZERO);
+    for (config, price) in [(next_bar, dec!(101)), (strict, dec!(110))] {
+        let mut s =
+            session_configured(config, usdt(dec!(10_000)), None, DefaultStrategy::default());
+        let first = minute(60, dec!(100));
+        s.stepper.step(&mut s.engine, at(60), [first]).unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(1), "on-close"));
+        let next = minute(120, dec!(101));
+        let mut audits = s.stepper.step(&mut s.engine, at(120), [next]).unwrap();
+        // The fill is reported three seconds after the bar that made it.
+        let after = minute(180, dec!(110));
+        audits.extend(s.stepper.step(&mut s.engine, at(180), [after]).unwrap());
+
+        let traded = fills(events(&audits));
+        assert_eq!(
+            traded
+                .iter()
+                .map(|fill| (fill.2, fill.4))
+                .collect::<Vec<_>>(),
+            [(price, at(120))]
+        );
+    }
+}
+
 /// Steps that show the strategy bars before any venue events are reported once those begin, since
 /// orders were matched against the bars. The first step is not counted.
 #[test]

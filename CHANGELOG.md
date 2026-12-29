@@ -109,12 +109,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   market is now as old as the trading the candle repeats:
   - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
     than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
-    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or fill-or-kill order does
-    not wait: it is refused on that close, and one already held for the next bar is ended by the
-    candle if the venue has seen nothing trade since it arrived.
+    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or
+    fill-or-kill order does not wait: it is refused on that close, and one already held for the next
+    bar is ended by the candle if the venue has seen nothing trade since it arrived.
   - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
   - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
     trades unless the queue is modelled (`QueueModel::Displayed`).
+- **A market order that arrives partway through a bar no longer fills at that bar's open**
+  (`rustrade-execution`, #1385). Under `MarketOrderTiming::NextBar(NextBarPrice::Open)` it filled at
+  a price from before it was sent, by up to a whole bar. It now fills at the bar's close, unless it
+  arrived within a grace period of the bar's beginning. The new
+  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to the round trip of the
+  venue's latency, so an order sent on a bar's close still fills at the next bar's open. The same
+  goes for a limit order that `StaleMarketPolicy::Wait` holds for the next bar. An order sent
+  overnight on daily bars fills at the open only if the venue has a session calendar.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

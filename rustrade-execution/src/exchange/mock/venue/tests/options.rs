@@ -1308,7 +1308,8 @@ fn a_held_option_limit_buy_fills_at_the_ask_where_the_bars_spread_leaves_no_posi
             max_age: Duration::from_secs(10),
         };
     });
-    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"))
+        .with_period(Duration::from_secs(1));
     let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
     let _ = venue.apply_market(&option_name(), plain, time(2));
     advance(&mut venue, time(13));

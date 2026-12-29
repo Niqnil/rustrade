@@ -183,7 +183,8 @@ impl MarketSnapshot {
 /// If the instrument's first observation is a bar with no period, its low and high count for no
 /// resting order. An order that reaches the venue after a bar began, latency included, is tested
 /// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
-/// count for an order".
+/// count for an order". So does whether a market order held for the bar was there for its open: see
+/// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
 ///
 /// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
 /// than one, or trades beside bars, does not match its resting orders against the same trading

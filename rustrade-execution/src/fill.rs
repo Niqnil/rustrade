@@ -313,6 +313,26 @@ pub enum MarketOrderTiming {
 pub enum NextBarPrice {
     /// The next bar's open: the first price the market traded at after the order was sent. The
     /// realistic choice.
+    ///
+    /// An order that arrives once the bar has begun was not there for its open, so it trades at the
+    /// bar's **close**, the one price of the bar known to have traded after it arrived. One sent on
+    /// the close of the bar before arrives late by its latency alone, and the open is still the
+    /// best estimate of what it traded at, so an order within
+    /// [`MockExecutionConfig::next_bar_grace`] of the bar's beginning is given the open too.
+    ///
+    /// # When a bar began
+    /// Its [`period`](crate::market::MarketBar::period) before it ended or, for a bar that does not
+    /// say, where the instrument's last bar ended. Give bars their period: after a gap in the feed,
+    /// a bar with none is taken to cover the gap, and an order sent in it trades at the close.
+    ///
+    /// Where the instrument has a session calendar
+    /// ([`MockExecutionConfig::sessions`]), a bar begins no earlier than the
+    /// first session it holds anything from. So an order sent overnight trades at the open of the
+    /// next day's bar, though a daily bar is labelled from the close before. Without a calendar the
+    /// venue cannot tell, and that order trades at the close.
+    ///
+    /// [`MockExecutionConfig::next_bar_grace`]: crate::client::mock::MockExecutionConfig::next_bar_grace
+    /// [`MockExecutionConfig::sessions`]: crate::client::mock::MockExecutionConfig::sessions
     Open,
 
     /// The next bar's worst price for the order: its high for a buy, its low for a sell.
@@ -322,6 +342,9 @@ pub enum NextBarPrice {
     /// the longer or more volatile the bar. Its use is as a stress test: a strategy that still
     /// makes money under it does not owe its edge to fill quality. It already charges more than
     /// any slippage would, so combining it with slippage counts the same cost twice.
+    ///
+    /// It is the whole bar's extreme for an order that arrived partway through the bar too, which
+    /// is never better than the extreme of what was left of it.
     AdverseExtreme,
 }
 
@@ -1150,7 +1173,8 @@ pub enum BarShareError {
 }
 
 impl NextBarPrice {
-    /// The reference price `bar` gives an order on `side`.
+    /// The reference price `bar` gives an order on `side` that arrived in time for its open: see
+    /// [`Open`](Self::Open).
     pub fn reference(self, side: Side, bar: &MarketBar) -> Decimal {
         match (self, side) {
             (Self::Open, _) => bar.open,
