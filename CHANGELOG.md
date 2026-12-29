@@ -25,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
   has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
   every bar beside a feed of quotes alone, or of quotes and trades unless the venue models the queue
-  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed` if the feed is out
-  of order or reaches no venue, or if the strategy's data has a bar with no period on an instrument
-  the feed covers.
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed`, which holds a
+  `VenueFeedError`, if the feed is out of order or reaches no venue, or if the strategy's data has a
+  bar with no period on an instrument the feed covers. `SimStepper` refuses a venue event stamped
+  outside its step with `SimStepError::VenueEventOffStep`. The feed is the new trait
+  `BacktestVenueFeed`, with `NoVenueFeed` for none, the default of `BacktestArgsConstant`'s new
+  type parameter.
   - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
     an arm for `VenueFeed`.
   - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
