@@ -91,12 +91,13 @@ use std::{
 };
 
 const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
-/// Instruments are indexed by name: btc, eth, spx500 (a CFD of 10 a contract) and zcall (a call on
-/// btc struck at 90).
+/// Instruments are indexed by name: btc, eth, spx500 (a CFD of 10 a contract), zcall (a call on btc
+/// struck at 90) and zeth (eth quoted in btc, where every other is quoted in usdt).
 const BTC: usize = 0;
 const ETH: usize = 1;
 const SPX: usize = 2;
 const CALL: usize = 3;
+const ETH_BTC: usize = 4;
 /// When the call expires.
 const EXPIRY: i64 = 5;
 
@@ -125,11 +126,14 @@ fn instruments() -> IndexedInstruments {
         expiry: at(EXPIRY),
         strike: dec!(90),
     });
+    let mut eth_btc = instrument(EXCHANGE, "eth", "btc");
+    (eth_btc.name_internal, eth_btc.name_exchange) = ("zeth".into(), "zeth".into());
     IndexedInstruments::new([
         instrument(EXCHANGE, "btc", "usdt"),
         instrument(EXCHANGE, "eth", "usdt"),
         spx,
         call,
+        eth_btc,
     ])
 }
 
@@ -564,7 +568,7 @@ fn a_drawdown_is_a_fraction_of_the_capital_and_pnl_it_fell_from() {
     assert_eq!(
         recording.max_drawdown(btc),
         None,
-        "nothing is quoted in btc"
+        "nothing quoted in btc was traded"
     );
 
     // Given, the capital stands in for the balance, and the last given stands.
@@ -789,18 +793,22 @@ fn a_recording_survives_json() {
     assert_eq!(serde_json::from_str::<Recording>(&json).unwrap(), recording);
 }
 
+/// `quantity` of `instrument`, long from 100.
+fn seed(instrument: usize, quantity: Decimal) -> PositionSeed {
+    let name = instruments().instruments()[instrument]
+        .value
+        .name_internal
+        .clone();
+    PositionSeed::new(name, Side::Buy, quantity, dec!(100), at(0))
+}
+
 /// An engine alone, holding `quantity` of `instrument` long from 100, for events given by hand.
 fn seeded(
     instrument: usize,
     quantity: Decimal,
 ) -> RecordingEngine<DefaultGlobalData, DefaultInstrumentMarketData, Plan, DefaultRiskManager<State>>
 {
-    let name = instruments().instruments()[instrument]
-        .value
-        .name_internal
-        .clone();
-    let seed = PositionSeed::new(name, Side::Buy, quantity, dec!(100), at(0));
-    let (engine, ..) = venue(0, 0, &vec![], vec![seed]);
+    let (engine, ..) = venue(0, 0, &vec![], vec![seed(instrument, quantity)]);
     RecordingEngine::new(engine, RecordingOptions::default())
 }
 
@@ -851,6 +859,38 @@ fn an_expiry_is_recorded_at_the_instruments_expiry() {
     assert_eq!(recording.time_end, at(EXPIRY));
     assert!(recording.opened_with_positions);
     assert_eq!(recording.capital(usdt()), None);
+}
+
+/// Nothing is converted, so each quote asset has its own total, and its own peak to fall from: what
+/// its own positions were worth when the recording began, here one second into the run.
+#[test]
+fn each_quote_asset_is_totalled_apart() {
+    let seeds = vec![seed(BTC, dec!(1)), seed(ETH_BTC, dec!(1))];
+    let (mut engine, ..) = venue(0, 0, &vec![], seeds);
+    engine.process(EngineEvent::Market(market((1, BTC, dec!(110)))));
+    engine.process(EngineEvent::Market(market((1, ETH_BTC, dec!(97)))));
+
+    let mut engine = RecordingEngine::new(engine, RecordingOptions::default());
+    engine.process(EngineEvent::Market(market((2, BTC, dec!(104)))));
+    engine.process(EngineEvent::Market(market((2, ETH_BTC, dec!(99)))));
+    engine.process(EngineEvent::Market(market((3, ETH_BTC, dec!(96)))));
+    let (_, recording) = engine.finish();
+
+    let btc = instruments().instruments()[ETH_BTC].value.underlying.quote;
+    let totals = recording.pnl.iter();
+    let totals = totals.map(|s| (s.time, s.asset, s.net.close, s.net.drawdown, s.net.peak));
+    assert_eq!(
+        totals.collect::<Vec<_>>(),
+        [
+            (at(1), usdt(), dec!(10), dec!(0), dec!(10)),
+            (at(1), btc, dec!(-3), dec!(0), dec!(-3)),
+            (at(2), usdt(), dec!(4), dec!(6), dec!(10)),
+            (at(2), btc, dec!(-1), dec!(0), dec!(-1)),
+            (at(3), btc, dec!(-4), dec!(3), dec!(-1)),
+        ]
+    );
+    let worst = |asset| recording.max_drawdown(asset).unwrap().amount;
+    assert_eq!((worst(usdt()), worst(btc)), (dec!(6), dec!(3)));
 }
 
 #[test]

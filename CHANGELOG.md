@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A simulated run can be recorded** (`rustrade`, #1389): its fills, closed positions, cash flows
+  and balances, and its PnL over time with open positions included, which the summary's closed
+  positions leave out. `BacktestArgsConstant::with_recording` asks a backtest for one, returned in
+  `BacktestSummary::recording`, for each run of a sweep too. A `SimStepper` loop hands each call's
+  audits to a `Recorder`, and a `SimRunner` driven directly takes a `RecordingEngine` in the
+  `Engine`'s place. The PnL is per instrument and per quote asset, sampled at every instant it
+  changes or thinned to an interval that keeps its high, low and worst drawdown.
+  `Recording::max_drawdown` gives the drawdown as an amount and as a fraction of the capital. A
+  `Recording` is plain data that serialises, and a run that does not ask for one is unchanged. It
+  holds prices, so check a data provider's terms before sharing one. Live and paper runs are not
+  recorded yet.
+  - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
+    it can no longer be built outside the crate, nor matched without `..`.
+
 ## [0.27.0] - 2026-12-29
 
 ### Added
@@ -35,19 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     an arm for `VenueFeed`.
   - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
     trade print as evidence for resting orders.
-- **A simulated run can be recorded** (`rustrade`, #1389): its fills, closed positions, cash flows
-  and balances, and its PnL over time with open positions included, which the summary's closed
-  positions leave out. `BacktestArgsConstant::with_recording` asks a backtest for one, returned in
-  `BacktestSummary::recording`, for each run of a sweep too. A `SimStepper` loop hands each call's
-  audits to a `Recorder`, and a `SimRunner` driven directly takes a `RecordingEngine` in the
-  `Engine`'s place. The PnL is per instrument and per quote asset, sampled at every instant it
-  changes or thinned to an interval that keeps its high, low and worst drawdown.
-  `Recording::max_drawdown` gives the drawdown as an amount and as a fraction of the capital. A
-  `Recording` is plain data that serialises, and a run that does not ask for one is unchanged. It
-  holds prices, so check a data provider's terms before sharing one. Live and paper runs are not
-  recorded yet.
-  - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
-    it can no longer be built outside the crate, nor matched without `..`.
 - **The engine reports each fill as it booked it** (`rustrade`, #1389). The new
   `EngineOutput::FillBooked` carries the trade its position took and the position's size before and
   after. The trade a venue reports can differ from it: the engine may add its own fee, value a fee
