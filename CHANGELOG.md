@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-29
+
 ### Added
 
 - **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
@@ -135,7 +137,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell. One written by an earlier release does not: it still loads, and is refused only if it
   holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
   restored as a cross margin account.
-
 - **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
   `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
   names the order. When an account snapshot was that report, the position the fill closed and its
