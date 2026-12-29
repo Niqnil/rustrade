@@ -187,7 +187,8 @@ impl MarketSnapshot {
 ///
 /// It says too whether a market order held for the bar was there for its open. For that, a bar with
 /// no period is taken to have begun where the instrument's last bar ended, whatever was observed
-/// between them: see [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
+/// between them, and any bar no earlier than its session: see
+/// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
 ///
 /// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
 /// than one, or trades beside bars, does not match its resting orders against the same trading

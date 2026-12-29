@@ -119,13 +119,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`rustrade-execution`, #1385). Under `MarketOrderTiming::NextBar(NextBarPrice::Open)` it filled at
   a price from before it was sent, by up to a whole bar. It now fills at the bar's close, unless it
   arrived within a grace period of the bar's beginning. The new
-  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to the round trip of the
-  venue's latency, so an order sent on a bar's close still fills at the next bar's open. The same
-  goes for a limit order that `StaleMarketPolicy::Wait` holds for the next bar.
-  - The market order of a cancel-then-open group sent on a close arrives after that default, and
-    fills at the close unless the grace is set longer.
-  - Give bars their `period`: without it, an order sent in a gap between bars fills at the close.
-  - An order sent overnight on daily bars fills at the open only if the venue has a session calendar.
+  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to two round trips of the
+  venue's latency, so an order sent on a bar's close still fills at the next bar's open, one in a
+  cancel-then-open group included. The same goes for a limit order that `StaleMarketPolicy::Wait`
+  holds for the next bar.
+  - Give bars their `period`: without it, an order sent in a gap between bars of one session, or of
+    a venue with no session calendar, fills at the close.
+  - An order sent on daily bars between one trading day and the next fills at the open only if the
+    venue has a session calendar.
 - **A simulated margin account's snapshot is refused by a restore into the other kind of margin
   account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
   cross margin account, had its stock sold whatever its margin level, with no notice, and the

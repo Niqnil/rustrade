@@ -65,16 +65,16 @@ fn price_of(
     trades[0].price
 }
 
-/// The grace is the round trip, whether or not the bars say their period.
+/// The grace is two round trips, whether or not the bars say their period.
 #[test]
-fn an_order_within_a_round_trip_of_the_bars_beginning_trades_at_its_open_and_a_later_one_at_its_close()
+fn an_order_within_two_round_trips_of_the_bars_beginning_trades_at_its_open_and_a_later_one_at_its_close()
  {
     for period in [Some(MINUTE), None] {
         for (at, price) in [
             (60_000, "101"),
             (60_030, "101"),
-            (60_100, "101"),
-            (60_101, "110"),
+            (60_200, "101"),
+            (60_201, "110"),
             (90_000, "110"),
             (119_999, "110"),
         ] {
@@ -216,6 +216,30 @@ fn a_bar_of_another_timeframe_does_not_move_where_a_bar_began() {
         price_of(&mut venue, Some(MINUTE), Side::Buy, time(90)),
         d("110")
     );
+}
+
+/// A venue restored with an order held has seen no bar, so nothing says when the first one began if
+/// it states no period, and the order is not late for it, even with a calendar.
+#[test]
+fn no_restored_order_is_late_for_a_first_bar_that_states_no_period() {
+    for (period, price) in [(None, "101"), (Some(MINUTE), "110")] {
+        let config = config().with_sessions(new_york_hours());
+        let mut original = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        let last = at("2023-11-15T15:00:00Z");
+        advance(&mut original, last);
+        let bar = observation(ohlc("100", "100", "100", "100"), period);
+        let _ = original.apply_market(&instrument_name(), bar, last);
+        advance(&mut original, at("2023-11-15T15:00:30Z"));
+        let _ = original.open_order(gtc_buy("held", "1"));
+
+        let mut restored =
+            SimulatedVenue::from_snapshot(&config, spot_instruments(), original.snapshot())
+                .unwrap();
+        let first = observation(ohlc("101", "112", "95", "110"), period);
+        let next = at("2023-11-15T15:01:00Z");
+        let events = restored.apply_market(&instrument_name(), first, next);
+        assert_eq!(trades_in(&events)[0].price, d(price), "{period:?}");
+    }
 }
 
 /// A weekly bar begins at the open of the week's first session, not of the one it ends in, so an
@@ -360,7 +384,7 @@ fn an_order_sent_overnight_trades_at_a_daily_bars_open_where_a_calendar_says_whe
     }
 }
 
-/// A stored config that does not state the grace has the round trip's.
+/// A stored config that does not state the grace has the default.
 #[test]
 fn the_grace_is_left_out_of_a_stored_config_unless_it_is_set() {
     let unset = config();

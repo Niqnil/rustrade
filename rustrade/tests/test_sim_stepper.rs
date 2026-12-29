@@ -2770,17 +2770,17 @@ fn minute_opening_at(secs: i64, open: Decimal) -> EngineEvent<DataKind> {
 }
 
 /// The open of a cancel-then-open group sent on a bar's close waits for the cancel's answer, so it
-/// arrives a leg after the round trip that the venue allows by default. It takes a longer grace to
-/// fill at the open of the bar that began on that close.
+/// arrives three legs after the close. The venue allows two round trips by default, so it still
+/// fills at the open of the bar that began on that close, as it would not after one.
 #[test]
-fn a_group_sent_on_a_close_needs_a_grace_of_three_legs_to_fill_at_the_next_bars_open() {
+fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_cancel() {
     // Three seconds each way.
     let next_bar =
         config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
-    let longer = next_bar
+    let one_round_trip = next_bar
         .clone()
-        .with_next_bar_grace(std::time::Duration::from_secs(9));
-    for (config, price) in [(next_bar, dec!(110)), (longer, dec!(101))] {
+        .with_next_bar_grace(std::time::Duration::from_secs(6));
+    for (config, price) in [(next_bar, dec!(101)), (one_round_trip, dec!(110))] {
         let start = usdt(dec!(10_000));
         let mut s = session_configured(config, start, None, DefaultStrategy::default());
         let first = minute_opening_at(60, dec!(100));

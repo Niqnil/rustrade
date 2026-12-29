@@ -130,15 +130,14 @@ pub struct MockExecutionConfig {
     /// open, under [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open). An order that arrives
     /// later trades at the bar's close.
     ///
-    /// Defaults to `None`: the round trip of [`latency`](Self::latency), its two legs together. An
-    /// order sent on a bar's close then trades at the next bar's open, though it arrives
-    /// `to_venue` after that bar began, and so does one sent in answer to a fill at that close. Not
-    /// so an open that waits for the answer to a cancel sent on the close, such as the `rustrade`
-    /// crate's cancel-then-open group: it arrives a `to_venue` after the round trip.
+    /// Defaults to `None`: two round trips of [`latency`](Self::latency). An order sent on a bar's
+    /// close then trades at the next bar's open, though it arrives `to_venue` after that bar began.
+    /// So does one sent in answer to a fill at that close, and an open that waits for the answer to
+    /// a cancel sent at either moment, such as the `rustrade` crate's cancel-then-open group.
     ///
-    /// Set it longer for such an order, or a sender that takes time of its own to decide. A grace
-    /// of zero gives the open only to an order there by the time the bar began. Without effect
-    /// under any other [`market_order_timing`](Self::market_order_timing).
+    /// Set it longer for a sender that takes time of its own to decide. A grace of zero gives the
+    /// open only to an order there by the time the bar began. Without effect under any other
+    /// [`market_order_timing`](Self::market_order_timing).
     ///
     /// Written as an ISO 8601 duration (`"PT0.25S"`), and left out when it is `None`.
     #[serde(

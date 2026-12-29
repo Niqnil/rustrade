@@ -1835,7 +1835,7 @@ impl SimulatedVenue {
             market_order_timing: config.market_order_timing,
             next_bar_grace: config
                 .next_bar_grace
-                .unwrap_or_else(|| config.latency.total()),
+                .unwrap_or_else(|| config.latency.total().saturating_mul(2)),
             stale_market: config.stale_market,
             halt_policy: config.halt_policy,
             band_policy: config.band_policy,
