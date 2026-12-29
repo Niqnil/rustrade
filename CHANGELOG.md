@@ -43,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
   method empty. `Engine::process_corporate_action` takes the `effective_time`, and
   `Position::apply_split` expects its `last_price` on the post-split scale.
+- **Breaking: a backtest's venue restates its market at a split, as the engine does** (`rustrade`,
+  #1418). `VenueMarketUpdate` has a new required method, `apply_split(state, ratio, effective_time)`,
+  which `SimRunner` and `SimStepper` call on the split equity and on each option the split adjusts.
+  Before, the first event of an option after a split handed the venue its old market back, so an
+  order filled at the old price while the engine held the new one. The equity's market was dropped
+  instead, and the venue then priced from the first new event alone where the engine still held a
+  restated book. To migrate: a custom kind divides the prices its state holds from before
+  `effective_time` by the ratio and multiplies the sizes, as for `InstrumentDataState::apply_split`.
 
 ## [0.27.0] - 2026-12-29
 

@@ -15,6 +15,7 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
+use market::split_folds;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
@@ -451,8 +452,12 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// [`MockExecutionConfig::split`](rustrade_execution::client::mock::MockExecutionConfig::split)
 /// rule, restates the account's holding of it, and trades nothing on it until its next market
 /// event. What the venue caused reaches the `Engine` one `from_venue` leg later, so the `Engine`
-/// has already applied the split to its own state when the venue's reports arrive. Options on the
-/// instrument keep their pre-split terms: see the method's `# What it does not do yet`.
+/// has already applied the split to its own state when the venue's reports arrive. A whole-number
+/// forward split adjusts the options on the instrument too, at the venue as in the `Engine`: see
+/// the method's `# What a split does to the options on the equity`.
+///
+/// The market this runner holds for the instrument and those options is restated with
+/// [`VenueMarketUpdate::apply_split`], so the venue goes on pricing them as the `Engine` does.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
@@ -1642,8 +1647,9 @@ where
 /// did: an order the venue cancelled on a split arrives as a report of an order the `Engine` has
 /// already rescaled.
 ///
-/// When any venue applies it, the market folded so far for `instrument` is dropped, so the next
-/// event starts a new fold rather than mixing post-split prices into pre-split ones.
+/// When a venue applies it, the market folded so far for `instrument`, and for each option the split
+/// adjusts, is restated with [`split_folds`], as the venue restates the market it holds. The next
+/// event then adds to a fold on the new scale.
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
@@ -1660,7 +1666,6 @@ fn route_corporate_action<MarketKind>(
 where
     MarketKind: VenueMarketUpdate,
 {
-    let mut applied = false;
     for (exchange, slot) in venues.iter_mut() {
         let Some(name) = slot
             .indexer
@@ -1674,7 +1679,9 @@ where
         let outcome = slot
             .venue
             .apply_corporate_action(id, name, kind, policy, effective_time);
-        applied |= outcome.response == CorporateActionResponse::Applied;
+        if outcome.response == CorporateActionResponse::Applied {
+            split_folds::<MarketKind>(market, &slot.indexer.map, instrument, kind, effective_time);
+        }
 
         // The action moves the venue's clock, and cancelling an order can end a loan, so either
         // can move its next deadline.
@@ -1691,10 +1698,6 @@ where
         )?;
 
         schedule_events(pending, seq, *exchange, delivers, outcome.events);
-    }
-
-    if applied {
-        market.remove(&instrument);
     }
 
     Ok(())
@@ -2463,7 +2466,7 @@ mod tests {
         exchange::mock::VenueInstrumentMarket,
         fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
         holding_cost::{AccrualDays, DailyAccrual, DayCount, RateSeries},
-        market::MarketSnapshot,
+        market::{MarketDepth, MarketSnapshot},
         order::{
             OrderKey, OrderKind, TimeInForce,
             id::{ClientOrderId, StrategyId},
@@ -3201,10 +3204,10 @@ mod tests {
         )
     }
 
-    /// The book folded before a split does not survive it: a trade after the split is the venue's
-    /// whole market, with no pre-split bid or ask beside it.
+    /// The book folded before a split is restated: beside a trade after the split the venue shows
+    /// its sides at half their prices and twice their sizes.
     #[tokio::test]
-    async fn the_market_folded_before_a_split_is_dropped() {
+    async fn the_market_folded_before_a_split_is_restated() {
         let mut harness = Harness::new(
             0,
             vec![l1(5, dec!(99), dec!(101)), split(10), market(20, dec!(50))],
@@ -3220,9 +3223,9 @@ mod tests {
         let _ = harness.rest_events().await;
 
         let market = harness.venue_market().unwrap();
-        assert_eq!(market.snapshot.last_price, Some(dec!(50)));
-        assert_eq!(market.snapshot.best_bid, None);
-        assert_eq!(market.snapshot.best_ask, None);
+        assert_eq!(market.snapshot.best_bid, Some(dec!(49.5)));
+        assert_eq!(market.snapshot.best_ask, Some(dec!(50.5)));
+        assert_eq!(market.depth, MarketDepth::new(Some(dec!(2)), Some(dec!(2))));
     }
 
     /// A split the venue does not apply keeps the folded market: here, the same split again, which

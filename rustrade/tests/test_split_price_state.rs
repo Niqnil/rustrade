@@ -1,9 +1,10 @@
 //! What a stock split does to an instrument's price state: which instruments' states the engine and
-//! its audit replica restate and with what, and that a daily-bar backtest stamping the split with
-//! `split_event_instant` trades what it holds.
+//! its audit replica restate and with what, that a simulated venue then fills at the price the
+//! engine holds, and that a daily-bar backtest stamping the split with `split_event_instant` trades
+//! what it holds.
 #![allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 
-use jiff::{Timestamp, civil::date};
+use jiff::{SignedDuration, Timestamp, civil::date};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -33,8 +34,8 @@ use rustrade::{
         AccountStreamEvent,
         request::ExecutionRequest,
         sim::{
-            SimExecutionBuild, SimExecutionBuilder, SimStart, SimStepper, SimVenueOptions,
-            StartBalance,
+            SimEngine, SimExecutionBuild, SimExecutionBuilder, SimStart, SimStepper,
+            SimVenueOptions, StartBalance,
         },
     },
     risk::DefaultRiskManager,
@@ -46,9 +47,10 @@ use rustrade::{
     },
 };
 use rustrade_data::{
+    books::Level,
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
-    subscription::candle::Candle,
+    subscription::{book::OrderBookL1, candle::Candle, trade::PublicTrade},
 };
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, CashFlow,
@@ -334,24 +336,33 @@ fn market_order(side: Side, quantity: Decimal, cid: &str) -> OrderRequestOpen {
 
 /// The day's bar for SPY, flat at `price`, closing at `close`.
 fn bar(close: Timestamp, price: Decimal) -> EngineEvent<DataKind> {
+    let candle = Candle::new(close, price, price, price, price);
+    market(close, SPY, DataKind::Candle(candle))
+}
+
+fn market(at: Timestamp, instrument: InstrumentIndex, kind: DataKind) -> EngineEvent<DataKind> {
     EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
-        time_exchange: close,
-        time_received: close,
+        time_exchange: at,
+        time_received: at,
         exchange: EXCHANGE,
-        instrument: SPY,
-        kind: DataKind::Candle(Candle::new(close, price, price, price, price)),
+        instrument,
+        kind,
     }))
 }
 
-/// The bar of the day before the split closes at the split date's midnight UTC. Were the split
-/// stamped then too, it would go ahead of the bar, as it does in a backtest, and the strategy would
-/// sell the 100 shares it held after the split at the 100 each traded at before it.
-#[test]
-fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
-    let [bought, last, after] = [14, 15, 16].map(|day| time(&format!("2026-01-{day}T00:00:00Z")));
-    let split_time = split_event_instant(date(2026, 1, 15)).unwrap();
+type DailyEngine = SimEngine<
+    DefaultGlobalData,
+    DefaultInstrumentMarketData,
+    SellOnBar,
+    DefaultRiskManager<DailyState>,
+>;
 
-    let instruments = instruments();
+/// An engine and the one simulated venue it trades on, holding 10,000 in cash at `start`.
+fn session(
+    instruments: &IndexedInstruments,
+    strategy: SellOnBar,
+    start: Timestamp,
+) -> (DailyEngine, SimStepper<DataKind>) {
     let config = MockExecutionConfig::new(
         EXCHANGE,
         AccountSnapshot {
@@ -365,7 +376,7 @@ fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
     let SimExecutionBuild {
         execution_tx_map,
         venues,
-    } = SimExecutionBuilder::new(&instruments)
+    } = SimExecutionBuilder::new(instruments)
         .add_venue_with_start(
             config,
             SimVenueOptions::default(),
@@ -373,23 +384,95 @@ fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
         )
         .unwrap()
         .build();
-    let clock = HistoricalClock::new(bought);
-    let state: DailyState = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+    let clock = HistoricalClock::new(start);
+    let state: DailyState = EngineStateBuilder::new(instruments, DefaultGlobalData, |_| {
         DefaultInstrumentMarketData::default()
     })
-    .time_engine_start(bought)
+    .time_engine_start(start)
     .trading_state(TradingState::Enabled)
     .build();
-    let mut engine = Engine::new(
+    let engine = Engine::new(
         clock.clone(),
         state,
         execution_tx_map,
         InFlightDeadlines::default(),
-        SellOnBar(last),
+        strategy,
         DefaultRiskManager::<DailyState>::default(),
     );
-    let mut stepper = SimStepper::new(venues, clock).unwrap();
+    (engine, SimStepper::new(venues, clock).unwrap())
+}
 
+/// The side, quantity and price of each fill the engine was told of, in order.
+fn fills<Output>(
+    audits: &[EngineAudit<EngineEvent<DataKind>, Output>],
+) -> Vec<(Side, Decimal, Decimal)> {
+    audits
+        .iter()
+        .filter_map(|audit| match audit {
+            EngineAudit::Process(process) => match &process.event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => Some((trade.side, trade.quantity, trade.price)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A venue prices from the last book it was given, as the engine does. A trade after the split is
+/// not what either prices from, so both must hold the book restated: the option's, and the
+/// equity's.
+#[test]
+fn after_a_split_the_venue_fills_at_the_price_the_engine_holds() {
+    let at = |second: i64| time("2026-01-15T07:59:00Z") + SignedDuration::from_secs(second);
+    for (instrument, cid) in [(SPY, "equity"), (CALL, "option")] {
+        let (mut engine, mut stepper) = session(&instruments(), SellOnBar(Timestamp::MAX), at(0));
+        let book = DataKind::OrderBookL1(OrderBookL1 {
+            last_update_time: at(1),
+            best_bid: Some(Level::new(dec!(9), dec!(1))),
+            best_ask: Some(Level::new(dec!(11), dec!(1))),
+        });
+        let trade = DataKind::Trade(PublicTrade {
+            id: "after".into(),
+            price: dec!(6),
+            amount: dec!(1),
+            side: None,
+        });
+        for (second, event) in [
+            (1, market(at(1), instrument, book)),
+            (2, split(dec!(2), at(2))),
+            (3, market(at(3), instrument, trade)),
+        ] {
+            stepper.step(&mut engine, at(second), [event]).unwrap();
+        }
+        let held = engine
+            .state
+            .instruments
+            .instrument_index(&instrument)
+            .data
+            .price();
+        assert_eq!(held, Some(dec!(5)), "{cid}");
+
+        let mut order = market_order(Side::Buy, dec!(1), cid);
+        order.key.instrument = instrument;
+        engine.action(&Command::SendOpenRequests(OneOrMany::One(order)));
+        let audits = stepper.settle(&mut engine).unwrap();
+
+        assert_eq!(fills(&audits), [(Side::Buy, dec!(1), dec!(5))], "{cid}");
+    }
+}
+
+/// The bar of the day before the split closes at the split date's midnight UTC. Were the split
+/// stamped then too, it would go ahead of the bar, as it does in a backtest, and the strategy would
+/// sell the 100 shares it held after the split at the 100 each traded at before it.
+#[test]
+fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
+    let [bought, last, after] = [14, 15, 16].map(|day| time(&format!("2026-01-{day}T00:00:00Z")));
+    let split_time = split_event_instant(date(2026, 1, 15)).unwrap();
+
+    let (mut engine, mut stepper) = session(&instruments(), SellOnBar(last), bought);
     let mut audits = stepper
         .step(&mut engine, bought, [bar(bought, dec!(100))])
         .unwrap();
@@ -411,21 +494,8 @@ fn a_daily_bar_strategy_sells_what_it_holds_on_the_last_bar_before_a_split() {
         audits.extend(stepper.step(&mut engine, instant[0].0, shown).unwrap());
     }
 
-    let fills = audits
-        .iter()
-        .filter_map(|audit| match audit {
-            EngineAudit::Process(process) => match &process.event {
-                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
-                    kind: AccountEventKind::Trade(trade),
-                    ..
-                })) => Some((trade.side, trade.quantity, trade.price)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        fills,
+        fills(&audits),
         [
             (Side::Buy, dec!(10), dec!(100)),
             (Side::Sell, dec!(10), dec!(100)),
