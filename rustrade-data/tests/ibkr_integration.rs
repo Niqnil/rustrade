@@ -1221,8 +1221,9 @@ async fn resolve_aapl_call_option(url: &str, client_id: i32) -> Contract {
 }
 
 /// Resolve `count` AAPL calls listed on one expiration, at the strikes that expiration lists
-/// nearest its median strike (about at the money). See [`resolve_aapl_call_option`] for how the
-/// series is chosen.
+/// nearest its median strike (about at the money). The expiration is the first more than about two
+/// weeks out that lists at least `count` calls. See [`resolve_aapl_call_option`] for where the
+/// contracts come from.
 ///
 /// Connects its own client on `client_id`, with a 60-second bound on each request, and
 /// disconnects it before returning.
@@ -1269,54 +1270,72 @@ async fn resolve_aapl_calls_near_the_money(
         .or_else(|| chains.entries.first())
         .expect("at least one AAPL option chain entry");
 
-    // Earliest expiration at least ~2 weeks out: avoids about-to-expire
-    // contracts while staying on a standard, well-populated series.
+    // Expirations more than ~2 weeks out, earliest first: avoids about-to-expire contracts.
     let cutoff = Offset::UTC.to_datetime(Timestamp::now()).date() + SignedDuration::from_hours(336);
-    let expiration = chain
+    let mut expirations: Vec<_> = chain
         .expirations
         .iter()
         .filter(|d| **d > cutoff)
-        .min()
         .copied()
-        .expect("a future AAPL option expiration in the chain");
-
-    // The chain's strikes are the union over all its expirations, so this expiration may not
-    // list a given one, and IBKR refuses such a contract ("No security definition"). Ask for the
-    // calls this expiration does list instead: one request, which also qualifies each contract.
-    let query = Contract::options_on(&aapl_contract())
-        .expect("a stock underlying takes an options query")
-        .expiring(
-            ExpirationDate::new(
-                u16::try_from(expiration.year()).expect("a four-digit year"),
-                u8::try_from(expiration.month()).expect("a month fits u8"),
-                u8::try_from(expiration.day()).expect("a day fits u8"),
-            )
-            .expect("an expiration from the live chain is a calendar date"),
-        )
-        .calls()
-        .trading_class(chain.trading_class.clone());
-    let lister = Arc::clone(&client);
-    let listed = tokio::task::spawn_blocking(move || lister.option_contracts(query))
-        .await
-        .expect("task join failed");
-    client.disconnect();
-    let mut calls: Vec<Contract> = listed
-        .expect("list the AAPL calls of the chosen expiration")
-        .into_iter()
-        .map(|details| details.contract)
-        .filter(|call| call.strike.is_some_and(f64::is_finite))
         .collect();
-    calls.sort_by(|a, b| {
-        a.strike
-            .unwrap_or_default()
-            .total_cmp(&b.strike.unwrap_or_default())
-    });
-    calls.dedup_by(|a, b| a.strike == b.strike);
+    expirations.sort_unstable();
+
+    // The chain's strikes are the union over all its expirations, so an expiration may not list a
+    // given one, and IBKR refuses such a contract ("No security definition"). Ask for the calls an
+    // expiration does list instead: one request each, which also qualifies the contracts.
+    let queries: Vec<_> = expirations
+        .into_iter()
+        .map(|expiration| {
+            Contract::options_on(&aapl_contract())
+                .expect("a stock underlying takes an options query")
+                .expiring(
+                    ExpirationDate::new(
+                        u16::try_from(expiration.year()).expect("a four-digit year"),
+                        u8::try_from(expiration.month()).expect("a month fits u8"),
+                        u8::try_from(expiration.day()).expect("a day fits u8"),
+                    )
+                    .expect("an expiration from the live chain is a calendar date"),
+                )
+                .calls()
+                .trading_class(chain.trading_class.clone())
+        })
+        .collect();
+
+    // A weekly lists few strikes when it is new, so take the first expiration that lists enough.
+    let lister = Arc::clone(&client);
+    let listed = tokio::task::spawn_blocking(move || {
+        let mut most: Vec<Contract> = Vec::new();
+        for query in queries {
+            let mut calls: Vec<Contract> = lister
+                .option_contracts(query)?
+                .into_iter()
+                .map(|details| details.contract)
+                .filter(|call| call.strike.is_some_and(f64::is_finite))
+                .collect();
+            calls.sort_by(|a, b| {
+                a.strike
+                    .unwrap_or_default()
+                    .total_cmp(&b.strike.unwrap_or_default())
+            });
+            calls.dedup_by(|a, b| a.strike == b.strike);
+            if calls.len() > most.len() {
+                most = calls;
+            }
+            if most.len() >= count {
+                break;
+            }
+        }
+        Ok::<_, ibapi::Error>(most)
+    })
+    .await
+    .expect("task join failed");
+    client.disconnect();
+    let mut calls = listed.expect("list the AAPL calls of an expiration");
 
     // The median listed strike ≈ at the money; take the `count` strikes around it.
     assert!(
         count <= calls.len(),
-        "{count} calls asked, {} listed for {expiration}",
+        "{count} calls asked, but no expiration after {cutoff} lists more than {}",
         calls.len()
     );
     let first = (calls.len() / 2)
