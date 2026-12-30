@@ -460,17 +460,15 @@ fn candle_columns(candles: &[Candle], slots: &Slots) -> Result<Option<Candles>, 
         values
     };
     let from_close = |price: fn(&Candle) -> Decimal| {
-        let distance = |bar: &Candle| {
-            let (price, close) = (price(bar), bar.close);
-            let larger = if price.abs() > close.abs() {
-                price
-            } else {
-                close
-            };
-            price.checked_sub(close).map(Some).ok_or(TooLarge(larger))
+        let distances = candles.iter().map(|bar| price(bar).checked_sub(bar.close));
+        // A distance too large is named by the price that makes it so, since the caller gave that.
+        let largest = || {
+            let given = candles.iter().flat_map(|bar| [price(bar), bar.close]);
+            TooLarge(given.max_by_key(Decimal::abs).unwrap_or_default())
         };
-        let distances = candles.iter().map(distance).collect::<Result<_, _>>()?;
-        Column::new(&place(distances))
+        let distances: Option<Vec<_>> = distances.map(|distance| distance.map(Some)).collect();
+        let distances = distances.ok_or_else(largest)?;
+        Column::new(&place(distances)).map_err(|_| largest())
     };
     let closes = candles.iter().map(|bar| Some(bar.close)).collect();
     let volumes = candles.iter().map(|bar| bar.volume).collect();

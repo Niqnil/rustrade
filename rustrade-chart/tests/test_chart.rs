@@ -652,14 +652,17 @@ fn a_value_too_large_says_where_it_is() {
         ),
         "{error}"
     );
-    // So far from the close that the distance is no `Decimal`: the price is named, not the distance.
-    let mut far = bar(1, dec!(5));
-    far.low = Decimal::MIN;
-    let error = refused(far);
-    assert!(
-        matches!(&error, ChartError::ValueTooLarge { value, .. } if *value == Decimal::MIN),
-        "{error}"
-    );
+    // A distance from the close is drawn, but the price the caller gave is the one named, whether
+    // the distance is only too long to draw or too long for a `Decimal`.
+    for low in [-huge, Decimal::MIN] {
+        let mut far = bar(1, dec!(5));
+        far.low = low;
+        let error = refused(far);
+        assert!(
+            matches!(&error, ChartError::ValueTooLarge { value, .. } if *value == low),
+            "{error}"
+        );
+    }
 }
 
 #[test]
