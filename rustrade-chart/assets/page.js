@@ -26,7 +26,7 @@
     return column.v.map((delta) => (delta === null ? null : (units += delta) / one));
   };
   // How many decimal places to write: `least`, or enough to show four digits of the largest value,
-  // but none past the places the values have.
+  // but none past the places the values have, except as below.
   const format = (values, least, places = MOST_PLACES) => {
     const largest = values.reduce((most, value) => Math.max(most, Math.abs(value ?? 0)), 0);
     const needed = largest > 0 ? 3 - Math.floor(Math.log10(largest)) : 0;
@@ -38,7 +38,7 @@
   };
   const MONEY = 4, PRICE = 8, OTHER = 2;
   // The library reads only rgb() colours, so any other is painted and read back. Null for one the
-  // browser does not know, or that means nothing outside a style sheet, such as var().
+  // browser does not know, or that means nothing outside a style sheet, such as var() or currentcolor.
   const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
   const rgb = (name) => {
     // A canvas keeps the colour it had when given one it cannot use.
@@ -47,7 +47,7 @@
       pen.fillStyle = name;
       return pen.fillStyle !== before;
     });
-    if (!taken) return null;
+    if (!taken || /currentcolor/i.test(name)) return null;
     pen.clearRect(0, 0, 1, 1);
     pen.fillRect(0, 0, 1, 1);
     const [red, green, blue, opacity] = pen.getImageData(0, 0, 1, 1).data;
