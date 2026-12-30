@@ -6142,11 +6142,16 @@ mod tests {
             ));
 
             if amend_known {
-                let ActiveOrderState::AmendInFlight(amend) = &state.orders.get(&cid).unwrap().state
-                else {
+                let tracked = state.orders.get(&cid).unwrap();
+                let ActiveOrderState::AmendInFlight(amend) = &tracked.state else {
                     panic!("the amend is still unanswered");
                 };
                 assert_eq!(amend.order.id, VenueOrderId::Assigned(new_id.clone()));
+                assert_eq!(
+                    (tracked.price, tracked.quantity),
+                    (Some(dec!(100)), dec!(10)),
+                    "the terms wait for the amend's answer"
+                );
                 let mut answer = amend_answered(&cid, (&old_id, &new_id), quantity, filled);
                 answer.state.as_mut().unwrap().price = Some(dec!(99));
                 state.update_from_amend_response(&answer);

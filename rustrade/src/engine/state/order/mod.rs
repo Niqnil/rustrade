@@ -4639,6 +4639,32 @@ mod tests {
             }
         }
 
+        /// An amend a reported cancel carries is not the engine's own, so it is not recorded,
+        /// whether the order was awaiting its open or resting.
+        #[test]
+        fn an_amend_a_cancel_snapshot_carries_is_not_recorded() {
+            for held in [
+                ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+                ActiveOrderState::Open(open_assigned("1", t(0))),
+            ] {
+                let mut orders = tracked(held.clone());
+                let carried = |amend| {
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        Some(open_assigned("1", t(1))),
+                        t(5),
+                        None,
+                        amend,
+                    ))
+                };
+                let amend = unanswered(AmendPatch::default().with_price(dec!(2)));
+                orders.update_from_state_only_snapshot(Snapshot(&order(
+                    cid(),
+                    OrderState::<u64, u64>::Active(carried(amend)),
+                )));
+                assert_eq!(tracked_order(&orders).state, carried(None), "{held:?}");
+            }
+        }
+
         /// A report behind the cancel can show an order the venue has already raised filled past
         /// its old total. A refused cancel retires it only once the raised total is filled too.
         #[test]
