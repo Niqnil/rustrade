@@ -1,0 +1,592 @@
+//! The images of a recorded run, read back from the SVG.
+
+use super::{AAA, BBB, ROUND_TRIP, at, bar, bars, run};
+use jiff::Timestamp;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use rustrade::recording::Recording;
+use rustrade_chart::{Chart, ChartError, ImageOptions, Indicator, Panel, Theme, View};
+use rustrade_instrument::{Side, asset::AssetIndex};
+
+const UP: &str = "#26a69a";
+const HELD: &str = "#5c85d6";
+const FALL: &str = "#e57373";
+const FIRST_LINE: &str = "#ff9800";
+
+fn svg(chart: &Chart<'_>, view: View) -> String {
+    chart.to_svg(view, &ImageOptions::default()).unwrap()
+}
+
+/// Every text in `svg`, in order.
+fn texts(svg: &str) -> Vec<&str> {
+    let after = svg.split("<text ").skip(1);
+    after
+        .map(|text| {
+            let (_, text) = text.split_once('>').unwrap();
+            text.split_once("</text>").unwrap().0
+        })
+        .collect()
+}
+
+fn says(svg: &str, text: &str) -> bool {
+    texts(svg).contains(&text)
+}
+
+/// The value of an attribute of `element`.
+fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
+    let (_, value) = element.split_once(&format!(" {name}=\""))?;
+    Some(value.split_once('"').unwrap().0)
+}
+
+/// The paths whose `attribute` is `colour`, each as its element.
+fn paths<'a>(svg: &'a str, of: &str, colour: &str) -> Vec<&'a str> {
+    let elements = svg.split("<path").skip(1);
+    elements
+        .map(|element| element.split_once("/>").unwrap().0)
+        .filter(|element| attribute(element, of) == Some(colour))
+        .collect()
+}
+
+/// The boxes filled with `colour`: left, top, width and height. Signs in it are left out, since
+/// none of those used here has an upright side.
+fn boxes(svg: &str, colour: &str) -> Vec<[f64; 4]> {
+    let paths = paths(svg, "fill", colour);
+    let path = paths.iter().find(|path| path.contains('v')).unwrap();
+    boxes_of(path)
+}
+
+fn boxes_of(path: &str) -> Vec<[f64; 4]> {
+    let boxes = attribute(path, "d").unwrap().split('M').skip(1);
+    boxes
+        .map(|each| {
+            let numbers: Vec<f64> = each
+                .split([' ', 'h', 'v', 'z'])
+                .filter(|number| !number.is_empty())
+                .map(|number| number.parse().unwrap())
+                .collect();
+            numbers[..4].try_into().unwrap()
+        })
+        .collect()
+}
+
+/// The points of the line drawn in `colour`, which is not the short one of its legend.
+fn line(svg: &str, colour: &str) -> Vec<(f64, f64)> {
+    let lines = paths(svg, "stroke", colour);
+    let lines = lines.iter().map(|path| attribute(path, "d").unwrap());
+    let path = lines.into_iter().find(|path| !path.contains('h')).unwrap();
+    let points = path.split(['M', 'L']).skip(1);
+    points
+        .map(|point| {
+            let (x, y) = point.split_once(' ').unwrap();
+            (x.parse().unwrap(), y.parse().unwrap())
+        })
+        .collect()
+}
+
+fn near(one: f64, other: f64) -> bool {
+    // Places are written to a tenth, and heights are the difference of two.
+    (one - other).abs() < 0.25
+}
+
+#[test]
+fn a_round_trip_is_drawn_to_scale() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording)
+        .with_title("Four bars")
+        .with_candles(AAA, bars());
+    let svg = svg(&chart, View::Instrument(AAA));
+    for text in [
+        "Four bars",
+        "aaausd · 2023-11-14 22:15:00 to 2023-11-14 22:18:00",
+        "Buy to enter",
+        "Sell to exit",
+        "Position",
+        "PnL, usd",
+        "Total PnL, usd",
+        "Drawdown of the total, usd",
+        "worst -200",
+        "Times are UTC.",
+    ] {
+        assert!(says(&svg, text), "{text}: {:?}", texts(&svg));
+    }
+    let figures = texts(&svg)[2].replace('\u{a0}', " ");
+    assert!(figures.starts_with("PnL: 200 · Fills: 2 · Closed positions: 1 · Total PnL: 200"));
+
+    // Each closes 1 above its open: a wick and a body, all rising. They close at 100, 110, 90 and
+    // 120, with highs 2 above and lows 3 below.
+    let candles = boxes(&svg, UP);
+    assert_eq!(candles.len(), 8);
+    let wicks: Vec<_> = candles.iter().step_by(2).collect();
+    let bodies: Vec<_> = candles.iter().skip(1).step_by(2).collect();
+    let unit = wicks[0][3] / 5.0;
+    for (wick, body) in wicks.iter().zip(&bodies) {
+        assert!(
+            near(wick[3], 5.0 * unit) && near(body[3], unit),
+            "{candles:?}"
+        );
+        assert!(near(body[1], wick[1] + 2.0 * unit), "{candles:?}");
+        assert!(near(body[0] + body[2] / 2.0, wick[0] + 0.5));
+    }
+    for (wick, close) in wicks.iter().zip([100.0, 110.0, 90.0, 120.0]) {
+        assert!(near(wick[1] - wicks[0][1], (100.0 - close) * unit));
+    }
+    let apart = wicks[1][0] - wicks[0][0];
+    assert!(near(wicks[3][0] - wicks[0][0], 3.0 * apart));
+
+    // Held over three bars of the four, side by side.
+    let held = paths(&svg, "fill", HELD);
+    let held = boxes_of(
+        held.iter()
+            .find(|path| path.contains("crispEdges"))
+            .unwrap(),
+    );
+    assert_eq!(held.len(), 3);
+    assert!(near(held[0][0] + held[0][2], held[1][0]));
+    assert!(near(held[0][2], apart));
+    // Down only in the third, where it ended at its worst.
+    let falls = paths(&svg, "fill", FALL);
+    let falls = boxes_of(
+        falls
+            .iter()
+            .find(|path| path.contains("crispEdges"))
+            .unwrap(),
+    );
+    assert_eq!(falls.len(), 1);
+    assert!(near(falls[0][0], held[2][0]));
+
+    // Its PnL was 0, 100, -100 and 200, as the total's, which is drawn first and in its own colour.
+    let made = line(&svg, FIRST_LINE);
+    assert_eq!(made.len(), 4);
+    let hundred = made[0].1 - made[1].1;
+    assert!(hundred > 0.0);
+    assert!(near(made[2].1 - made[0].1, hundred));
+    assert!(near(made[0].1 - made[3].1, 2.0 * hundred));
+}
+
+/// Five thousand flat bars at 100, but for one that rose to 200 and one that fell to 10.
+fn long() -> Vec<rustrade_data::subscription::candle::Candle> {
+    let mut bars: Vec<_> = (1..=5_000)
+        .map(|minute| bar(minute, dec!(100)).with_volume(Some(Decimal::ONE)))
+        .collect();
+    bars[1_234].high = dec!(200);
+    bars[4_321].low = dec!(10);
+    bars
+}
+
+#[test]
+fn more_bars_than_fit_are_merged_keeping_their_extremes_and_the_image_says_so() {
+    let recording = run(ROUND_TRIP);
+    let spikes = [
+        (at(700), 1.0),
+        (at(701), 9.0),
+        (at(702), -5.0),
+        (at(4_900), 1.0),
+    ];
+    let chart = Chart::new(&recording)
+        .with_candles(BBB, long())
+        .with_indicator(
+            BBB,
+            Indicator::new("Spikes", Panel::Named("Own".into()), spikes),
+        );
+    let svg = svg(&chart, View::Instrument(BBB));
+    let note = texts(&svg)
+        .into_iter()
+        .find(|text| text.starts_with("Each candle is"))
+        .unwrap();
+    let merged: usize = note.split(' ').nth(3).unwrap().parse().unwrap();
+    assert_eq!(
+        note,
+        format!(
+            "Each candle is {merged} of the 5000 bars merged, with their highest and lowest values."
+        )
+    );
+
+    let candles = boxes(&svg, UP);
+    let wicks: Vec<_> = candles.iter().step_by(2).collect();
+    assert_eq!(wicks.len(), 5_000_usize.div_ceil(merged));
+    assert!(merged > 1 && wicks.len() > 300, "{merged}");
+    // The candle each spike is in reaches to it, and no other does.
+    let usual = wicks[0];
+    for (at, wick) in wicks.iter().enumerate() {
+        let (rose, fell) = (at == 1_234 / merged, at == 4_321 / merged);
+        assert_eq!(rose, wick[1] < usual[1] - 1.0, "{at}");
+        assert_eq!(fell, wick[1] + wick[3] > usual[1] + usual[3] + 1.0, "{at}");
+    }
+    // 100 over the usual high of 102 is 98 up, and 10 is 87 under the usual low of 97.
+    let up = usual[1] - wicks[1_234 / merged][1];
+    let fallen = wicks[4_321 / merged];
+    let down = fallen[1] + fallen[3] - usual[1] - usual[3];
+    assert!((up / down - 98.0 / 87.0).abs() < 0.02, "{up} {down}");
+
+    // A merged candle traded what its bars did together. The last may be of fewer.
+    let volumes = boxes(&svg, "#8a93a0");
+    assert_eq!(volumes.len(), wicks.len());
+    let rest = 5_000 - (wicks.len() - 1) * merged;
+    #[allow(clippy::cast_precision_loss)] // A few bars
+    let share = rest as f64 / merged as f64;
+    assert!(near(volumes.last().unwrap()[3], volumes[0][3] * share));
+
+    // The three points of one place are all on the line, in their order.
+    let drawn = line(&svg, FIRST_LINE);
+    let [one, nine, five, last] = drawn.try_into().unwrap();
+    assert!(nine.1 < one.1 && one.1 < five.1);
+    assert!(near(one.1, last.1));
+    assert!(five.0 < last.0);
+}
+
+/// Merging must not show a position that closed in between as held all along.
+#[test]
+fn a_position_held_for_part_of_a_merged_place_is_faint() {
+    // The paths of the position, without the legend's sign.
+    let held = |svg: &str| -> Vec<(Option<String>, Vec<[f64; 4]>)> {
+        let paths = paths(svg, "fill", HELD).into_iter();
+        let paths = paths.filter(|path| path.contains("crispEdges"));
+        paths
+            .map(|path| {
+                let opacity = attribute(path, "fill-opacity").map(str::to_owned);
+                (opacity, boxes_of(path))
+            })
+            .collect()
+    };
+    // Held over the first bar alone, of 5,000: long, then the same made short.
+    let long_run = run(&[(1, Side::Buy, dec!(10)), (2, Side::Sell, dec!(10))]);
+    let mut short_run = long_run.clone();
+    for sample in &mut short_run.positions {
+        sample.quantity = -sample.quantity;
+    }
+    for recording in [long_run, short_run] {
+        let chart = Chart::new(&recording).with_candles(AAA, long());
+        let merged = held(&svg(&chart, View::Instrument(AAA)));
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].0.as_deref(), Some("0.4"));
+        assert_eq!(merged[0].1.len(), 1);
+
+        let few = ImageOptions::default().with_range(at(1), at(4));
+        let single = held(&chart.to_svg(View::Instrument(AAA), &few).unwrap());
+        assert_eq!(single.len(), 1, "{single:?}");
+        assert_eq!(single[0].0, None);
+        // As tall as when merged.
+        assert!(near(single[0].1[0][3], merged[0].1[0][3]));
+    }
+}
+
+/// A position that only grew is solid as far as it was held throughout.
+#[test]
+fn a_position_added_to_in_a_merged_place_is_solid_up_to_what_it_was() {
+    let recording = run(&[(1, Side::Buy, dec!(10)), (2, Side::Buy, dec!(5))]);
+    let chart = Chart::new(&recording).with_candles(AAA, long());
+    let svg = svg(&chart, View::Instrument(AAA));
+    let paths = paths(&svg, "fill", HELD);
+    let paths: Vec<_> = paths.iter().filter(|p| p.contains("crispEdges")).collect();
+    let [solid, faint] = paths[..] else {
+        panic!("{paths:?}");
+    };
+    let (solid, faint) = (boxes_of(solid), boxes_of(faint));
+    assert_eq!(faint.len(), 1);
+    // 10 throughout and 5 more for a part, then 15.
+    assert!(near(solid[0][3], 2.0 * faint[0][3]));
+    assert!(near(faint[0][1] + faint[0][3], solid[0][1]));
+    assert!(near(solid[1][3], 3.0 * faint[0][3]));
+}
+
+#[test]
+fn a_range_shows_the_bars_that_close_in_it() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let ranged = |from: Timestamp, to| {
+        let options = ImageOptions::default().with_range(from, to);
+        chart.to_svg(View::Instrument(AAA), &options)
+    };
+    let svg = ranged(at(2), at(3)).unwrap();
+    let shown = "aaausd · 2023-11-14 22:16:00 to 2023-11-14 22:17:00";
+    assert!(says(&svg, shown), "{:?}", texts(&svg));
+    assert_eq!(boxes(&svg, UP).len(), 4);
+    // Neither fill is in it, and the PnL goes on from what it was.
+    assert!(!says(&svg, "Buy to enter") && !says(&svg, "Sell to exit"));
+    assert!(says(&svg, "100") && says(&svg, "-100"), "{:?}", texts(&svg));
+    let figures = texts(&svg)[2];
+    assert!(
+        figures.starts_with("Of the whole run: PnL: 200"),
+        "{figures}"
+    );
+
+    for (from, to) in [(at(5), at(9)), (at(3), at(2))] {
+        let error = ranged(from, to).unwrap_err();
+        assert!(
+            matches!(&error, ChartError::EmptyRange { view, .. } if view == "aaausd"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_view_with_nothing_in_it_is_refused() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording);
+    let refused = |view| chart.to_svg(view, &ImageOptions::default()).unwrap_err();
+    let unpaid = recording.instruments[0].underlying.base;
+    for (view, name) in [
+        (View::Instrument(BBB), "bbbusd"),
+        (View::Total(unpaid), "Total PnL in aaa"),
+    ] {
+        let error = refused(view);
+        assert!(
+            matches!(&error, ChartError::NothingToDraw { view } if view == name),
+            "{error}"
+        );
+    }
+    assert!(matches!(
+        refused(View::Total(AssetIndex(9))),
+        ChartError::NotRecorded {
+            what: "asset",
+            index: 9
+        }
+    ));
+}
+
+#[test]
+fn the_total_has_a_view_of_its_own() {
+    let recording = run(ROUND_TRIP);
+    let usd = recording.pnl[0].asset;
+    let svg = svg(&Chart::new(&recording), View::Total(usd));
+    assert!(says(&svg, "Total PnL, usd") && says(&svg, "worst -200"));
+    assert!(!says(&svg, "Position") && !says(&svg, "PnL, usd"));
+    assert_eq!(line(&svg, FIRST_LINE).len(), 4);
+}
+
+#[test]
+fn an_image_too_small_for_its_panels_says_how_high_it_must_be() {
+    let recording = run(ROUND_TRIP);
+    let mut chart = Chart::new(&recording).with_candles(AAA, bars());
+    for number in 0..8 {
+        let panel = Panel::Named(format!("Panel {number}"));
+        chart = chart.with_indicator(AAA, Indicator::new("One", panel, [(at(1), 1.0)]));
+    }
+    let drawn = |height| {
+        let options = ImageOptions::default().with_size(800, height);
+        chart.to_svg(View::Instrument(AAA), &options)
+    };
+    let error = drawn(500).unwrap_err();
+    let ChartError::ImageTooShort {
+        view,
+        height: 500,
+        least,
+    } = &error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(view, "aaausd");
+    assert!(drawn(least - 1).is_err());
+    let svg = drawn(*least).unwrap();
+    assert!(svg.contains(&format!("width=\"800\" height=\"{least}\"")));
+    // Nothing is below the image, whose last line is this one.
+    let last = svg.rsplit("<text ").next().unwrap();
+    assert!(last.contains("Times are UTC."));
+    assert_eq!(
+        attribute(&format!(" {last}"), "y"),
+        Some(&*(least - 12).to_string())
+    );
+}
+
+#[test]
+fn a_side_out_of_bounds_is_refused() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording);
+    let drawn = |width, height| {
+        let options = ImageOptions::default().with_size(width, height);
+        chart.to_svg(View::Instrument(AAA), &options)
+    };
+    for (width, height) in [(299, 700), (700, 299), (16_385, 700), (700, 16_385)] {
+        assert!(matches!(
+            drawn(width, height),
+            Err(ChartError::ImageSize { width: w, height: h }) if (w, h) == (width, height)
+        ));
+    }
+    assert!(drawn(300, 700).is_ok());
+    assert!(drawn(16_384, 16_384).is_ok());
+}
+
+#[test]
+fn the_page_limit_is_not_on_images() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording)
+        .with_candles(AAA, bars())
+        .with_max_bars(1);
+    assert!(chart.to_html().is_err());
+    assert_eq!(boxes(&svg(&chart, View::Instrument(AAA)), UP).len(), 8);
+}
+
+/// Fills before the first candle and after the last are marked at their own price.
+#[test]
+fn a_fill_outside_the_candles_is_drawn_at_its_price() {
+    let recording = run(ROUND_TRIP);
+    let middle = bars()[1..3].to_vec();
+    let svg = svg(
+        &Chart::new(&recording).with_candles(AAA, middle),
+        View::Instrument(AAA),
+    );
+    // Bought at 100 and sold at 120, with candles from 87 to 112 between them.
+    let dots: Vec<_> = paths(&svg, "fill", "#69707d")
+        .into_iter()
+        .map(|path| boxes_of(path)[0])
+        .collect();
+    let candles = boxes(&svg, UP);
+    let (first, last) = (dots[0], *dots.last().unwrap());
+    assert!(first[0] < candles[0][0] && last[0] > candles[2][0]);
+    // From 112, the first candle's high, to 107, its low.
+    let unit = candles[0][3] / 5.0;
+    let at = |price: f64| candles[0][1] + (112.0 - price) * unit;
+    assert!(
+        (first[1] + 1.0 - at(100.0)).abs() < 0.5,
+        "{dots:?} {candles:?}"
+    );
+    assert!(
+        (last[1] + 1.0 - at(120.0)).abs() < 0.5,
+        "{dots:?} {candles:?}"
+    );
+}
+
+/// Repeats the first fill of `recording`, a buy that enters, `times` over.
+fn repeat(recording: &mut Recording, times: usize) {
+    let fill = recording.fills[0].clone();
+    recording.fills.splice(0..1, vec![fill; times]);
+}
+
+#[test]
+fn fills_that_share_a_marker_are_counted_where_there_is_room() {
+    let mut recording = run(ROUND_TRIP);
+    repeat(&mut recording, 3);
+    let several = "A marker can stand for several fills. Times are UTC.";
+    let roomy = svg(
+        &Chart::new(&recording).with_candles(AAA, bars()),
+        View::Instrument(AAA),
+    );
+    assert!(says(&roomy, "×3") && !says(&roomy, several));
+    let crowded = svg(
+        &Chart::new(&recording).with_candles(AAA, long()),
+        View::Instrument(AAA),
+    );
+    assert!(!says(&crowded, "×3") && says(&crowded, several));
+}
+
+#[test]
+fn a_flip_has_a_marker_of_its_own() {
+    let mut recording = run(ROUND_TRIP);
+    recording.fills[1].quantity_after = dec!(-10);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let svg = svg(&chart, View::Instrument(AAA));
+    assert!(says(&svg, "Sell to flip") && !says(&svg, "Sell to exit"));
+    // Its sign in the legend, and the fill.
+    assert_eq!(paths(&svg, "fill", "#ab47bc").len(), 2);
+}
+
+#[test]
+fn a_colour_that_is_no_colour_is_replaced() {
+    let recording = run(ROUND_TRIP);
+    let colour = |given: &str| {
+        let points = [(at(1), 1.0), (at(2), 2.0)];
+        let line = Indicator::new("Mine", Panel::Price, points).with_colour(given);
+        let chart = Chart::new(&recording)
+            .with_candles(AAA, bars())
+            .with_indicator(AAA, line);
+        svg(&chart, View::Instrument(AAA))
+    };
+    for good in ["#123456", "rebeccapurple", "rgb(10%, 20%, 30%)"] {
+        // In the legend and in the panel.
+        assert_eq!(paths(&colour(good), "stroke", good).len(), 2, "{good}");
+    }
+    let chosen = paths(&colour("none"), "stroke", FIRST_LINE).len();
+    for bad in [
+        "url(https://example.com/#a)",
+        "URL(#a)",
+        "var(--a)",
+        "currentColor",
+        "\"/><script>",
+        "",
+    ] {
+        let svg = colour(bad);
+        assert_eq!(paths(&svg, "stroke", FIRST_LINE).len(), chosen, "{bad}");
+        assert!(
+            !svg.contains("example.com") && !svg.contains("<script"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_callers_text_cannot_become_markup() {
+    let hostile = "</text><script>\"'&\u{0}\u{1b}";
+    let safe = "&lt;/text&gt;&lt;script&gt;&quot;&#39;&amp;\u{fffd}\u{fffd}";
+    let mut recording = run(ROUND_TRIP);
+    recording.instruments[0].name_exchange = hostile.into();
+    let indicator = Indicator::new(hostile, Panel::Named(hostile.into()), [(at(1), 1.0)]);
+    let chart = Chart::new(&recording)
+        .with_title(hostile)
+        .with_indicator(AAA, indicator);
+    let svg = svg(&chart, View::Instrument(AAA));
+    assert!(!svg.contains("<script"));
+    assert!(!svg.contains(['\u{0}', '\u{1b}']));
+    // The title twice, the instrument, the panel and the line.
+    assert_eq!(svg.matches(safe).count(), 5);
+}
+
+#[test]
+fn a_dark_image_differs_only_in_its_colours() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let light = svg(&chart, View::Instrument(AAA));
+    let options = ImageOptions::default().with_theme(Theme::Dark);
+    let dark = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    let recoloured = [
+        ("#ffffff", "#14171c"),
+        ("#1c2026", "#dfe3e8"),
+        ("#69707d", "#949ba7"),
+        ("#e3e6ea", "#2a2f37"),
+    ]
+    .iter()
+    .fold(light.clone(), |svg, (from, to)| {
+        assert!(svg.contains(from), "{from}");
+        svg.replace(from, to)
+    });
+    assert_eq!(dark, recoloured);
+    assert_ne!(dark, light);
+}
+
+#[cfg(feature = "png")]
+mod png {
+    use super::*;
+
+    /// The width and height a PNG states.
+    fn size(png: &[u8]) -> [u32; 2] {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        [16, 20].map(|at| u32::from_be_bytes(png[at..at + 4].try_into().unwrap()))
+    }
+
+    /// Needs a font on the machine, as a caller does.
+    #[test]
+    fn a_png_is_the_image_at_its_scale() {
+        let recording = run(ROUND_TRIP);
+        let chart = Chart::new(&recording).with_candles(AAA, bars());
+        let drawn = |options: ImageOptions| {
+            let png = chart.to_png(View::Instrument(AAA), &options).unwrap();
+            size(&png)
+        };
+        let options = ImageOptions::default().with_size(600, 500);
+        assert_eq!(drawn(options.clone()), [1200, 1000]);
+        assert_eq!(drawn(options.with_scale(1)), [600, 500]);
+    }
+
+    #[test]
+    fn a_png_too_large_is_refused_at_its_scale() {
+        let recording = run(ROUND_TRIP);
+        let chart = Chart::new(&recording);
+        for (scale, pixels) in [(0, 0), (20, 24_000), (u32::MAX, u32::MAX)] {
+            let options = ImageOptions::default().with_scale(scale);
+            let error = chart.to_png(View::Instrument(AAA), &options).unwrap_err();
+            assert!(
+                matches!(&error, ChartError::ImageSize { width, .. } if *width == pixels),
+                "{error}"
+            );
+        }
+    }
+}

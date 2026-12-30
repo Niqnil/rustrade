@@ -1,10 +1,12 @@
-use crate::{page, view};
+#[cfg(feature = "png")]
+use crate::png;
+use crate::{image, page, view};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade::recording::Recording;
 use rustrade_data::subscription::candle::Candle;
-use rustrade_instrument::instrument::InstrumentIndex;
-use std::collections::BTreeMap;
+use rustrade_instrument::{asset::AssetIndex, instrument::InstrumentIndex};
+use std::{collections::BTreeMap, ops::RangeInclusive};
 use thiserror::Error;
 
 /// The most bars one view holds unless [`Chart::with_max_bars`] says otherwise, which also says
@@ -13,6 +15,9 @@ use thiserror::Error;
 /// About half a year of one-minute candles in a market that never closes. The browser holds all of
 /// the view on screen in memory: about 0.7 GB at this limit with three indicators, in Chrome.
 pub const DEFAULT_MAX_BARS: usize = 250_000;
+
+/// How long each side of an image may be, in pixels.
+pub(crate) const IMAGE_SIDES: RangeInclusive<u32> = 300..=16_384;
 
 /// A recorded run to draw. See the [crate docs](crate) for what the file shows.
 #[derive(Debug, Clone)]
@@ -79,7 +84,8 @@ impl<'a> Chart<'a> {
         self
     }
 
-    /// The most bars one view may hold. [`DEFAULT_MAX_BARS`] unless set.
+    /// The most bars one view of the HTML file may hold. [`DEFAULT_MAX_BARS`] unless set. An image
+    /// has no limit.
     ///
     /// A bar is a candle, or an instant outside the candles at which the run filled an order or its
     /// position was sampled. In a view without candles, every such instant is one, and so is every
@@ -103,7 +109,40 @@ impl<'a> Chart<'a> {
     ///
     /// See [`ChartError`]. A chart that would leave out something it was given is an error.
     pub fn to_html(&self) -> Result<String, ChartError> {
-        page::html(&self.title, view::views(self)?)
+        page::html(&self.title, view::entries(self)?)
+    }
+
+    /// The content of an SVG file that shows `view`, drawn as `options` say. See
+    /// [Images](crate#images).
+    ///
+    /// Its text is in whatever sans-serif font the program that shows it has.
+    ///
+    /// # Errors
+    ///
+    /// See [`ChartError`]. A view the run has nothing in is [`ChartError::NothingToDraw`].
+    /// [`with_max_bars`](Self::with_max_bars) does not limit an image.
+    pub fn to_svg(&self, view: View, options: &ImageOptions) -> Result<String, ChartError> {
+        image::svg(self, view, options, |_| true)
+    }
+
+    /// The content of a PNG file that shows `view`, drawn as `options` say: the image
+    /// [`to_svg`](Self::to_svg) gives, [`with_scale`](ImageOptions::with_scale) times its size.
+    ///
+    /// Its text is in a font installed on the machine that runs this, which each call looks for.
+    ///
+    /// # Errors
+    ///
+    /// As [`to_svg`](Self::to_svg), and [`ChartError::NoFont`] on a machine without a font to
+    /// draw the text in, as many containers are.
+    #[cfg(feature = "png")]
+    pub fn to_png(&self, view: View, options: &ImageOptions) -> Result<Vec<u8>, ChartError> {
+        let (width, height) = options.size;
+        let [width, height] = [width, height].map(|side| side.saturating_mul(options.scale));
+        if !IMAGE_SIDES.contains(&width) || !IMAGE_SIDES.contains(&height) {
+            return Err(ChartError::ImageSize { width, height });
+        }
+        let svg = image::svg(self, view, options, png::knows)?;
+        png::png(&svg, (width, height), &png::system_fonts())
     }
 }
 
@@ -139,6 +178,9 @@ impl Indicator {
 
     /// Draw the line in `colour`, any CSS colour, such as `#e91e63`. One is chosen unless set, or
     /// when the browser does not know the one given.
+    ///
+    /// Use a `#` code, a name or `rgb()` for an image. What shows an SVG may leave out a line in a
+    /// colour it does not know, which `Chart::to_svg` cannot tell. `Chart::to_png` chooses one.
     #[must_use]
     pub fn with_colour(self, colour: impl Into<String>) -> Self {
         Self {
@@ -158,6 +200,94 @@ pub enum Panel {
     Price,
     /// In a panel of its own, with every other indicator of the instrument that names the same one.
     Named(String),
+}
+
+/// One of the views a [`Chart`] has: what the selector of the HTML file lists, and what one image
+/// shows. See [What the file shows](crate#what-the-file-shows).
+///
+/// `#[non_exhaustive]`, so a view can be added without breaking a caller that matches on it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The PnL of every instrument quoted in this asset, and its drawdown.
+    Total(AssetIndex),
+    /// One instrument: its price, fills, position and PnL, beside the total of its quote asset.
+    Instrument(InstrumentIndex),
+}
+
+/// How to draw an image of a [`View`]: 1200 by 700, in light colours, over the whole run unless
+/// set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageOptions {
+    pub(crate) size: (u32, u32),
+    #[cfg(feature = "png")]
+    pub(crate) scale: u32,
+    pub(crate) theme: Theme,
+    pub(crate) range: Option<(Timestamp, Timestamp)>,
+}
+
+impl Default for ImageOptions {
+    fn default() -> Self {
+        Self {
+            size: (1200, 700),
+            #[cfg(feature = "png")]
+            scale: 2,
+            theme: Theme::Light,
+            range: None,
+        }
+    }
+}
+
+impl ImageOptions {
+    /// The width and height, each from 300 to 16,384. A wider image has room for more bars before
+    /// it merges any, and one with many panels has to be taller.
+    #[must_use]
+    pub fn with_size(self, width: u32, height: u32) -> Self {
+        Self {
+            size: (width, height),
+            ..self
+        }
+    }
+
+    /// How many pixels of a PNG each unit of the [size](Self::with_size) has across and down: 2
+    /// unless set, which is sharp on most screens. No side may come to more than 16,384 pixels. An
+    /// SVG is sharp at any size, so this does not change one.
+    #[cfg(feature = "png")]
+    #[must_use]
+    pub fn with_scale(self, scale: u32) -> Self {
+        Self { scale, ..self }
+    }
+
+    /// The colours.
+    #[must_use]
+    pub fn with_theme(self, theme: Theme) -> Self {
+        Self { theme, ..self }
+    }
+
+    /// Show only the bars that close from `from` to `to`, both included.
+    ///
+    /// The position, PnL and drawdown are the same as over the whole run: the PnL does not start
+    /// from zero at `from`. The figures at the top stay those of the whole run, and say so.
+    #[must_use]
+    pub fn with_range(self, from: Timestamp, to: Timestamp) -> Self {
+        Self {
+            range: Some((from, to)),
+            ..self
+        }
+    }
+}
+
+/// The colours of an image. The HTML file follows the browser's setting instead.
+///
+/// `#[non_exhaustive]`, so a theme can be added without breaking a caller that matches on it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Theme {
+    /// Dark on white.
+    #[default]
+    Light,
+    /// Light on near-black.
+    Dark,
 }
 
 /// Why a [`Chart`] could not be drawn.
@@ -242,6 +372,52 @@ pub enum ChartError {
         /// The value, or the largest in its series.
         value: Decimal,
     },
+    /// The run has nothing in the view an image was asked of, and no candles or indicators were
+    /// given for it.
+    #[error(
+        "there is nothing to draw in {view}: the run did nothing there, and no candles were given"
+    )]
+    NothingToDraw {
+        /// The view, as the selector would name it.
+        view: String,
+    },
+    /// No bar of the view closes in the range an image was asked to show.
+    #[error("no bar of {view} closes from {from} to {to}")]
+    EmptyRange {
+        /// The view, as the selector would name it.
+        view: String,
+        /// The start of the range.
+        from: Timestamp,
+        /// Its end.
+        to: Timestamp,
+    },
+    /// A side of an image is too short or too long to draw.
+    #[error("an image of {width} by {height} pixels cannot be drawn: a side has 300 to 16384")]
+    ImageSize {
+        /// The width, in pixels.
+        width: u32,
+        /// The height, in pixels.
+        height: u32,
+    },
+    /// The panels of a view do not fit in the height given.
+    #[error("the panels of {view} need an image at least {least} high, not {height}")]
+    ImageTooShort {
+        /// The view, as the selector would name it.
+        view: String,
+        /// The height given.
+        height: u32,
+        /// The least it takes at this width.
+        least: u32,
+    },
+    /// The machine has no font to draw a PNG's text in. Install one, such as DejaVu Sans, or draw
+    /// an SVG.
+    #[cfg(feature = "png")]
+    #[error("no font installed on this machine can draw the image's text")]
+    NoFont,
+    /// The PNG could not be drawn or written.
+    #[cfg(feature = "png")]
+    #[error("the PNG could not be drawn: {0}")]
+    Png(String),
     /// The data could not be written as JSON.
     #[error("the chart's data could not be written: {0}")]
     Json(String),

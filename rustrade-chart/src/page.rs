@@ -1,6 +1,6 @@
 //! The HTML file around the views.
 
-use crate::{ChartError, view::View};
+use crate::{ChartError, view::Entry};
 
 const LIBRARY: &str =
     include_str!("../assets/lightweight-charts/lightweight-charts.standalone.production.js");
@@ -14,7 +14,7 @@ const STYLE: &str = include_str!("../assets/page.css");
 const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                       img-src data:; base-uri 'none'; form-action 'none'";
 
-pub(crate) fn html(title: &str, views: Vec<View>) -> Result<String, ChartError> {
+pub(crate) fn html(title: &str, views: Vec<Entry>) -> Result<String, ChartError> {
     let title = escape(title);
     let notice = escape(NOTICE.trim());
     // The names in it are the caller's. In a script element only `<` could end it.

@@ -1,7 +1,7 @@
 # rustrade-chart
 
-Draws a recorded [rustrade](https://github.com/Niqnil/rustrade) run as one interactive HTML file:
-candles with the run's fills on them, volume, position, PnL after fees and carry, and drawdown, on
+Draws a recorded [rustrade](https://github.com/Niqnil/rustrade) run as one interactive HTML file,
+or as SVG and PNG images: candles with the run's fills on them, volume, position, PnL after fees and carry, and drawdown, on
 one time axis.
 
 The file needs no server and no network. The script that draws it and all its data are inside, and
@@ -21,6 +21,10 @@ it forbids itself any request. TradingView's logo on the chart is a link to thei
   data, record with an interval (`RecordingOptions::with_interval`): the total PnL has a bar
   for every instant recorded, however long the candles are.
 - **Light and dark**, as the browser is set.
+- **Images too.** `Chart::to_svg` draws one instrument, or the total, for a report. `Chart::to_png`
+  does with the `png` feature, in a font installed on the machine. A run with more bars than fit has
+  neighbours merged, keeping their highs and lows, and the image says so. `ImageOptions` sets the
+  size, the theme and the time range.
 
 ## Quick start
 
@@ -40,10 +44,16 @@ let html = Chart::new(&recording)
 std::fs::write("run.html", html)?;
 ```
 
-For a complete run on made-up prices:
+For an image instead:
+
+```rust,ignore
+let svg = chart.to_svg(View::Instrument(btc), &ImageOptions::default())?;
+```
+
+For a complete run on made-up prices, in a file of any of the three kinds:
 
 ```sh
-cargo run -p rustrade-chart --example chart_a_run -- run.html
+cargo run -p rustrade-chart --example chart_a_run --features png -- run.html
 ```
 
 ## Before you share a file
@@ -52,6 +62,9 @@ It holds the candles it draws and the run's fill prices, and anyone who has the 
 out of it. Some data providers let you share a chart but not the data behind it, so check your
 provider's terms first.
 
+An image holds only what it shows. From an SVG of few bars, though, their prices can be worked out
+nearly exactly.
+
 ## Browsers
 
 Any current version of Chrome, Edge, Firefox or Safari. The file unpacks its data with the
@@ -59,7 +72,7 @@ browser's `DecompressionStream`, which Safari has had since 16.4 and Firefox sin
 
 ## Licence
 
-This crate's own code is under the MIT licence. It carries, and each file it writes embeds, an
+This crate's own code is under the MIT licence. It carries, and each HTML file it writes embeds, an
 unmodified copy of [Lightweight Charts™](https://www.tradingview.com/lightweight-charts/), Copyright
 (c) TradingView, Inc., under the Apache License 2.0
 ([licence](assets/lightweight-charts/LICENSE), [notice](assets/lightweight-charts/NOTICE)). Its

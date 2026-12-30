@@ -17,8 +17,9 @@
 )]
 
 //! # Rustrade-Chart
-//! Draws a recorded run as one interactive HTML file: candles with the run's fills on them, the
-//! position, the PnL after fees and carry, and its drawdown, on one time axis.
+//! Draws a recorded run as one interactive HTML file, or as SVG and PNG images: candles with the
+//! run's fills on them, the position, the PnL after fees and carry, and its drawdown, on one time
+//! axis.
 //!
 //! A [`Chart`] takes a [`Recording`](rustrade::recording::Recording), the candles to draw and any
 //! indicators, and [`to_html`](Chart::to_html) returns the file's content. The file needs no server
@@ -76,9 +77,36 @@
 //! the points of its indicators count too. What the total PnL did before and after is only in the
 //! view of the quote asset.
 //!
+//! # Images
+//!
+//! [`Chart::to_svg`] draws one [`View`] as an SVG image, for a report or a page of your own, and
+//! `Chart::to_png` as a PNG, with the crate's `png` feature:
+//!
+//! ```no_run
+//! use rustrade_chart::{Chart, ChartError, ImageOptions, Theme, View};
+//! use rustrade_instrument::instrument::InstrumentIndex;
+//!
+//! fn draw(chart: &Chart<'_>) -> Result<String, ChartError> {
+//!     let options = ImageOptions::default()
+//!         .with_size(1600, 900)
+//!         .with_theme(Theme::Dark);
+//!     chart.to_svg(View::Instrument(InstrumentIndex::new(0)), &options)
+//! }
+//! ```
+//!
+//! It has the panels the HTML file has, with a legend in place of the text shown at the pointer.
+//!
+//! An image has room for a few hundred bars, so in a longer view neighbours are merged, and the
+//! image says how many. A merged candle has the first one's open, the last one's close, the highest
+//! high, the lowest low and the volume of all. A line passes through the highest and lowest value
+//! of the bars merged, and a drawdown reaches the worst. A position is solid as far as it was held
+//! throughout, and faint up to the most it was. Fills of one kind on one bar share a marker, with
+//! their count where there is room, and otherwise a note.
+//! [`ImageOptions::with_range`] shows part of the run, with each bar on its own when they fit.
+//!
 //! # Large runs
 //!
-//! Nothing is thinned out: the file holds a value for every candle given. A view with more bars
+//! Nothing is thinned out of the HTML file: it holds a value for every candle given. A view with more bars
 //! than [`Chart::with_max_bars`] allows is an error, never a shorter chart, and that method says
 //! how to have fewer. The browser unpacks only the view on screen, so the limit is on each view,
 //! not on the file.
@@ -93,13 +121,17 @@
 //! read them out of it. Some data providers let you share a chart but not the data behind it. If
 //! yours forbids passing its data on, sharing the file may be a breach: check the terms first.
 //!
+//! An image holds what it shows and no more. In an SVG that is the place of each candle drawn, from
+//! which its prices can be worked out nearly exactly when the image is of few bars. A PNG gives them
+//! only as finely as its pixels.
+//!
 //! # Lightweight Charts
 //!
-//! The file is drawn by [Lightweight Charts™](https://www.tradingview.com/lightweight-charts/),
+//! The HTML file is drawn by [Lightweight Charts™](https://www.tradingview.com/lightweight-charts/),
 //! Copyright (c) TradingView, Inc., under the Apache License 2.0. This crate carries an unmodified
 //! copy, and each file it writes embeds it. Its licence asks for a notice and a link to TradingView
 //! where the chart is shown, and for a copy of the licence. The file has all three, so leave them
-//! in if you change it.
+//! in if you change it. The images are drawn without it.
 
 // Silence unused_crate_dependencies for a dev-dependency used only by the example and `tests/`.
 #[cfg(test)]
@@ -107,8 +139,12 @@ use rustrade_integration as _;
 
 mod chart;
 mod encode;
+mod image;
 mod page;
+#[cfg(feature = "png")]
+mod png;
+mod series;
 mod slots;
 mod view;
 
-pub use chart::{Chart, ChartError, DEFAULT_MAX_BARS, Indicator, Panel};
+pub use chart::{Chart, ChartError, DEFAULT_MAX_BARS, ImageOptions, Indicator, Panel, Theme, View};
