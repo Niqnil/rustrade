@@ -5,7 +5,7 @@ use resvg::{
     tiny_skia::{Pixmap, Transform},
     usvg::{
         self, FontResolver, FontdbResolver, ImageHrefResolver, Node, Options, Resolvers, Tree,
-        fontdb::{Database, Family, Query, Style, Weight},
+        fontdb::{Database, FaceInfo, Family, Query, Style, Weight},
     },
 };
 use std::sync::LazyLock;
@@ -20,11 +20,18 @@ const PREFERRED: [&str; 5] = [
 ];
 
 /// What the names of fonts that draw signs in place of letters have in them, in lower case. Such a
-/// font may say that it has the letters, so what it holds does not tell. `D050000L` is the dingbats
+/// font says that it has the letters, so what it holds does not tell. `D050000L` is the dingbats
 /// that come with Ghostscript.
-const SIGNS: [&str; 9] = [
-    "symbol", "dingbat", "d050000l", "wingding", "webding", "emoji", "icon", "awesome", "music",
+const SIGNS_FOR_LETTERS: [&str; 5] = [
+    "d050000l",
+    "standard symbols",
+    "dingbat",
+    "wingding",
+    "webding",
 ];
+
+/// The same of fonts for signs alone: not to draw text in, but the ones to take such a sign from.
+const SIGNS: [&str; 5] = ["symbol", "emoji", "icon", "awesome", "music"];
 
 /// The fonts installed on this machine. Looking for them reads every font file, which can be
 /// hundreds of megabytes, so it is done once, when text first needs a font.
@@ -33,10 +40,29 @@ pub(crate) fn system_fonts() -> &'static FontdbResolver {
         FontdbResolver::new(|| {
             let mut fonts = Database::new();
             fonts.load_system_fonts();
-            with_sans_serif(fonts)
+            with_sans_serif(without_signs_for_letters(fonts))
         })
     });
     &FONTS
+}
+
+/// Whether the family of `face` has one of `words` in its name.
+fn named(face: &FaceInfo, words: &[&str]) -> bool {
+    face.families.iter().any(|(family, _)| {
+        let family = family.to_lowercase();
+        words.iter().any(|word| family.contains(word))
+    })
+}
+
+/// `fonts` less those that draw signs in place of letters. A letter that the font of the text does
+/// not have is drawn in any that says it has it, so to pass them over for the text is not enough.
+fn without_signs_for_letters(mut fonts: Database) -> Database {
+    let signs = fonts.faces().filter(|face| named(face, &SIGNS_FOR_LETTERS));
+    let signs: Vec<_> = signs.map(|face| face.id).collect();
+    for face in signs {
+        fonts.remove_face(face);
+    }
+    fonts
 }
 
 /// `fonts`, with an installed one as its `sans-serif`.
@@ -57,7 +83,7 @@ fn with_sans_serif(mut fonts: Database) -> Database {
     fonts
 }
 
-/// The installed family that suits text best, or `None` where all there are draw signs.
+/// The installed family that suits text best, or `None` where there are only fonts for signs.
 fn readable_family(fonts: &Database) -> Option<String> {
     let installed = |family: Family<'_>| {
         let query = Query {
@@ -76,23 +102,17 @@ fn readable_family(fonts: &Database) -> Option<String> {
     if installed(Family::Serif) {
         return Some(fonts.family_name(&Family::Serif).to_owned());
     }
-    let draws_letters = |family: &str| {
-        let family = family.to_lowercase();
-        !SIGNS.iter().any(|sign| family.contains(sign))
-    };
-    let named = fonts
+    let best = fonts
         .faces()
-        .filter_map(|face| Some((face, face.families.first()?.0.as_str())));
-    let best = named
-        .filter(|(_, family)| draws_letters(family))
-        .min_by_key(|(face, _)| {
+        .filter(|face| !named(face, &SIGNS))
+        .min_by_key(|face| {
             (
                 face.style != Style::Normal,
                 face.weight != Weight::NORMAL,
                 face.monospaced,
             )
         });
-    best.map(|(_, family)| family.to_owned())
+    Some(best?.families.first()?.0.clone())
 }
 
 /// `svg` as a PNG of `size` pixels, its text in `fonts`.
@@ -161,7 +181,7 @@ fn has_text(group: &usvg::Group) -> bool {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use resvg::usvg::fontdb::{FaceInfo, ID, Language, Source, Stretch};
+    use resvg::usvg::fontdb::{ID, Language, Source, Stretch};
     use std::sync::Arc;
 
     /// Fonts of which only the names are known.
@@ -212,20 +232,16 @@ mod tests {
                 vec![("Typed", Style::Normal, Weight::NORMAL, true)],
                 "Typed",
             ),
-            // Not one that draws signs in place of letters, even if any other is a worse fit.
+            // Not one for signs, even if any other is a worse fit.
             (
                 vec![
-                    plain("D050000L"),
-                    plain("Standard Symbols PS"),
+                    plain("Noto Sans Symbols"),
                     plain("Noto Color Emoji"),
                     ("Typed", Style::Italic, Weight::BLACK, true),
                 ],
                 "Typed",
             ),
-            (
-                vec![plain("D050000L"), plain("Noto Color Emoji")],
-                "Not installed",
-            ),
+            (vec![plain("Noto Color Emoji")], "Not installed"),
             // There is none to name.
             (vec![], "Not installed"),
         ] {
@@ -244,6 +260,27 @@ mod tests {
         fonts.set_sans_serif_family("Chosen");
         let fonts = with_sans_serif(fonts);
         assert_eq!(fonts.family_name(&Family::SansSerif), "Chosen");
+    }
+
+    #[test]
+    fn no_letter_is_drawn_in_a_font_that_has_signs_for_them() {
+        let names = [
+            "D050000L",
+            "Standard Symbols PS",
+            "Plain",
+            "ITC Zapf Dingbats",
+            "Noto Color Emoji",
+            "Wingdings 2",
+            "Noto Sans Symbols",
+            "Webdings",
+        ];
+        let fonts = fonts(&names.map(|name| (name, Style::Normal, Weight::NORMAL, false)));
+        let fonts = without_signs_for_letters(fonts);
+        let left: Vec<_> = fonts
+            .faces()
+            .map(|face| face.families[0].0.as_str())
+            .collect();
+        assert_eq!(left, ["Plain", "Noto Color Emoji", "Noto Sans Symbols"]);
     }
 
     fn svg(content: &str) -> String {

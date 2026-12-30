@@ -131,9 +131,10 @@ impl<'a> Chart<'a> {
     /// Needs the crate's `png` feature.
     ///
     /// Its text is in a sans-serif font installed on the machine that runs this, or in another if
-    /// there is none, but not in one whose name says it draws symbols. The first call looks for the
+    /// there is none, but not in one whose name says it is for symbols. The first call looks for the
     /// fonts, which can take a while where there are many, and later calls use what it found. A
-    /// letter that no installed font has is drawn as a box or not at all, without an error.
+    /// letter this font does not have is drawn in another that has it, or if none does, as a box or
+    /// not at all, without an error.
     ///
     /// It draws before it returns, so in async code call it from a blocking task. It holds up to
     /// about eight bytes for each pixel: 2 GiB for the largest image.
