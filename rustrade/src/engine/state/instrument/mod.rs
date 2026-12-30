@@ -6357,30 +6357,49 @@ mod tests {
     }
 
     /// An order cancelled behind its unanswered amend may still have been moved to a new id. The
-    /// answer to another order's cancel keeps the fills parked meanwhile, and the amend's answer
-    /// books them.
+    /// answer to another order's cancel keeps the fills parked meanwhile, as does the refusal of the
+    /// order's own, and the amend's answer books them.
     #[test]
     fn an_amend_answer_behind_a_cancel_replays_the_fills_parked_for_its_new_id() {
-        let (cid, old_id, new_id, position_id) = amended_order();
-        let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
-        let mut state =
-            cancel_sent_with_a_fill_parked(&other, &other_id, &PositionId::new("other-position"));
-        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
-        send_amend(&mut state, &cid, &old_id, dec!(6));
-        send_cancel(&mut state, &cid, &old_id);
-        state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+        for cancel_refused in [false, true] {
+            let (cid, old_id, new_id, position_id) = amended_order();
+            let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
+            let mut state = cancel_sent_with_a_fill_parked(
+                &other,
+                &other_id,
+                &PositionId::new("other-position"),
+            );
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            send_amend(&mut state, &cid, &old_id, dec!(6));
+            send_cancel(&mut state, &cid, &old_id);
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
 
-        state.update_from_cancel_response(&cancel_answered(&other, &other_id));
-        assert_eq!(state.pending_fills.len(), 1, "kept for the amend's answer");
+            state.update_from_cancel_response(&cancel_answered(&other, &other_id));
+            if cancel_refused {
+                state.update_from_cancel_response(&cancel_refused_with(
+                    &cid,
+                    OrderError::Rejected(ApiError::OrderRejected("busy".to_owned())),
+                ));
+            }
+            assert_eq!(
+                state.pending_fills.len(),
+                1,
+                "{cancel_refused}: kept for the amend's answer"
+            );
 
-        let applied = state.update_from_amend_response(&amend_answered(
-            &cid,
-            (&old_id, &new_id),
-            dec!(6),
-            dec!(1),
-        ));
-        assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
-        assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+            let applied = state.update_from_amend_response(&amend_answered(
+                &cid,
+                (&old_id, &new_id),
+                dec!(6),
+                dec!(1),
+            ));
+            assert_eq!(
+                moves(&applied.fills),
+                [(dec!(1), dec!(0), dec!(1))],
+                "{cancel_refused}"
+            );
+            assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+        }
     }
 
     /// An amend's answer drops the parked fills it leaves nothing to claim, refused or made, as a

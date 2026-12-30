@@ -142,8 +142,8 @@ impl<ExchangeKey, InstrumentKey> SnapshotApplied<ExchangeKey, InstrumentKey> {
 ///   or else by its venue order id, moves to the new one, keeping its strategy, its fills and
 ///   its terms. Its old client order id is remembered as retired, so a late report under it is
 ///   ignored. A cancel or amend in flight under the old id is dropped: the venue answers it under
-///   that id, which `Orders` no longer tracks. The order keeps the state the request was sent
-///   from, and the report is then applied to it.
+///   that id, which `Orders` no longer tracks. The order goes back to `Open` if the venue has
+///   reported it working, else to `OpenInFlight`, and the report is then applied to it.
 /// - **Late reports of the order replaced**, naming a venue order id the order was replaced from,
 ///   are ignored: a working report, and an ended one, such as the cancel of the old order a venue
 ///   reports alongside its replacement. A fill naming such an id still counts towards the order
@@ -623,12 +623,12 @@ impl<ExchangeKey, InstrumentKey> Orders<ExchangeKey, InstrumentKey> {
     ///
     /// # What it will not do
     ///
-    /// Nothing happens unless the order is already tracked and working, `Open` or with an amend
-    /// in flight, under this exact venue [`OrderId`], or one it was replaced from (see "Orders
-    /// replaced at the venue" on [`Orders`]). A fill for an untracked order cannot insert one, so this cannot resurrect an
-    /// order that has retired -- unlike an order snapshot, which reaches a vacant-entry arm that
-    /// inserts. A fill arriving after its order retired is therefore safe to apply here, and is
-    /// simply ignored.
+    /// Nothing happens unless the order is already tracked and working, `Open` or `AmendInFlight`,
+    /// under this exact venue [`OrderId`], or one it was replaced from (see "Orders replaced at the
+    /// venue" on [`Orders`]). A fill for an untracked order cannot insert one, so this cannot
+    /// resurrect an order that has retired -- unlike an order snapshot, which reaches a
+    /// vacant-entry arm that inserts. A fill arriving after its order retired is therefore safe to
+    /// apply here, and is simply ignored.
     ///
     /// An order the venue has not named -- `VenueOrderId::ClientAssigned` -- is never advanced
     /// here, because a fill is reported against a venue id and that order has none to match.

@@ -1557,7 +1557,8 @@ where
     ///   [`CancelRefusal::NotApplied`]. The cancel failed. An order listed under another venue
     ///   order id than the cancel named was replaced at the venue, by an amend whose answer had
     ///   not arrived, so its report links the id named and states the terms listed: the engine
-    ///   follows it to the new id, on the terms it now has;
+    ///   follows it to the new id. It takes the terms listed too, unless an amend of its own is
+    ///   still unanswered, whose answer then settles them;
     /// - unresolved: nothing, and the order stays in flight for the engine's in-flight deadline
     ///   to flag. The cancel failed, since the order may be working.
     fn process_cancel_settlement(
@@ -5128,7 +5129,7 @@ mod tests {
 
         /// The order a cancel left unknown was for, listed live under another venue order id than
         /// the cancel named, was replaced at the venue: its report links the id named and states
-        /// the terms listed, so the engine follows the order to its new id and terms.
+        /// the terms listed, so the engine can follow the order to its new id.
         #[tokio::test(start_paused = true)]
         async fn a_cancelled_order_found_live_under_another_id_is_reported_as_a_replacement() {
             let client = ScriptedClient::new(vec![("stop", 0, Answer::NotLive)]);
