@@ -5,7 +5,7 @@ candles with the run's fills on them, volume, position, PnL after fees and carry
 one time axis.
 
 The file needs no server and no network. The script that draws it and all its data are inside, and
-it forbids itself any request.
+it forbids itself any request. TradingView's logo on the chart is a link to their site.
 
 ## Features
 
@@ -17,7 +17,9 @@ it forbids itself any request.
   computes none, so what is drawn is what the strategy used.
 - **Nothing thinned out.** The file holds every candle given. A view above the limit
   (`Chart::with_max_bars`) is an error, not a shorter chart. Zoomed out, the browser merges
-  neighbouring candles to draw them, and shows each again when zoomed in.
+  neighbouring candles to draw them, and shows each again when zoomed in. For a long run on fine
+  data, record with an interval (`RecordingOptions::with_interval`): the total PnL has a bar
+  for every instant recorded, however long the candles are.
 - **Light and dark**, as the browser is set.
 
 ## Quick start
@@ -61,4 +63,5 @@ This crate's own code is under the MIT licence. It carries, and each file it wri
 unmodified copy of [Lightweight Charts™](https://www.tradingview.com/lightweight-charts/), Copyright
 (c) TradingView, Inc., under the Apache License 2.0
 ([licence](assets/lightweight-charts/LICENSE), [notice](assets/lightweight-charts/NOTICE)). Its
-licence asks for a notice and a link to TradingView where a chart is shown. The files have both.
+licence asks for a notice and a link to TradingView where a chart is shown, and for a copy of the
+licence. The files have all three.

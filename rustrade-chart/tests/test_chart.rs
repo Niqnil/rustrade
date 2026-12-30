@@ -42,16 +42,18 @@ use rustrade_execution::{
         id::{ClientOrderId, StrategyId},
         request::{OrderRequestOpen, RequestOpen},
     },
+    trade::TradeOrigin,
 };
 use rustrade_instrument::{
     Side, Underlying,
-    asset::name::AssetNameExchange,
+    asset::{AssetIndex, name::AssetNameExchange},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::{Instrument, InstrumentIndex},
 };
 use rustrade_integration::collection::one_or_many::OneOrMany;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const EXCHANGE: ExchangeId = ExchangeId::Simulated;
 const AAA: InstrumentIndex = InstrumentIndex(0);
@@ -92,6 +94,10 @@ type Orders<'a> = &'a [(i64, Side, Decimal)];
 const ROUND_TRIP: Orders<'static> = &[(1, Side::Buy, dec!(10)), (4, Side::Sell, dec!(10))];
 
 fn run(orders: Orders<'_>) -> Recording {
+    run_recorded(orders, RecordingOptions::default())
+}
+
+fn run_recorded(orders: Orders<'_>, options: RecordingOptions) -> Recording {
     let instruments = IndexedInstruments::new(["aaa", "bbb"].map(|base| {
         let name = format!("{base}usd");
         Instrument::spot(
@@ -136,7 +142,7 @@ fn run(orders: Orders<'_>) -> Recording {
         DefaultRiskManager::default(),
     );
     let mut stepper = SimStepper::new(venues, clock).unwrap();
-    let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
+    let mut recorder = Recorder::new(options, &engine);
     for (minute, bar) in (1..).zip(bars()) {
         let event = EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
             time_exchange: bar.close_time,
@@ -286,7 +292,8 @@ fn the_figures_are_the_recordings() {
     // Down 200 from a peak worth 10,100.
     let total = json!([
         ["Total PnL", "200"],
-        ["Worst total drawdown", "200 (1.98%)"]
+        ["Worst total drawdown", "200"],
+        ["Worst as a share of peak worth", "1.98%"],
     ]);
     assert_eq!(views[0]["figures"], total);
     assert_eq!(views[1]["asset"], "usd");
@@ -297,7 +304,8 @@ fn the_figures_are_the_recordings() {
             ["Fills", "2"],
             ["Closed positions", "1"],
             ["Total PnL", "200"],
-            ["Worst total drawdown", "200 (1.98%)"],
+            ["Worst total drawdown", "200"],
+            ["Worst as a share of peak worth", "1.98%"],
         ])
     );
 }
@@ -400,7 +408,7 @@ fn a_longer_candle_keeps_its_worst_drawdown_and_all_its_fills() {
     let recording = run(ROUND_TRIP);
     let long = Candle::new(at(4), dec!(99), dec!(122), dec!(87), dec!(120))
         .with_volume(Some(dec!(7)))
-        .with_period(Some(std::time::Duration::from_secs(4 * 60)));
+        .with_period(Some(Duration::from_secs(4 * 60)));
     let html = Chart::new(&recording)
         .with_candles(AAA, [long])
         .to_html()
@@ -449,7 +457,11 @@ fn an_indicator_that_cannot_be_drawn_whole_is_refused() {
     };
     let error = refused((at(5), 1.0));
     assert!(
-        matches!(&error, ChartError::IndicatorOutsideChart { time, .. } if *time == at(5)),
+        matches!(
+            &error,
+            ChartError::IndicatorOutsideChart { instrument: AAA, name, time, .. }
+                if name == "aaausd" && *time == at(5)
+        ),
         "{error}"
     );
     // The first candle covers a minute, as the second does, and not what was before it.
@@ -459,9 +471,48 @@ fn an_indicator_that_cannot_be_drawn_whole_is_refused() {
     ));
     let error = refused((at(2), f64::NAN));
     assert!(
-        matches!(&error, ChartError::IndicatorNotFinite { time, .. } if *time == at(2)),
+        matches!(
+            &error,
+            ChartError::IndicatorNotFinite { instrument: AAA, name, time, .. }
+                if name == "aaausd" && *time == at(2)
+        ),
         "{error}"
     );
+}
+
+/// Without candles there is no bar for a point to fall in, so none is lost or refused.
+#[test]
+fn an_indicators_points_have_places_of_their_own_without_candles() {
+    let half = SignedDuration::from_secs(30);
+    let points = [
+        (at(0), 1.0),
+        (at(2) + half, 2.0),
+        (at(3), 3.0),
+        (at(9), 4.0),
+    ];
+    let html = Chart::new(&run(ROUND_TRIP))
+        .with_indicator(AAA, Indicator::new("Signal", Panel::Price, points))
+        .to_html()
+        .unwrap();
+    let data = data(&html, "aaausd");
+    let half_past = ms(2) + MINUTE / 2;
+    assert_eq!(
+        times(&data),
+        [ms(0), ms(1), ms(2), half_past, ms(3), ms(4), ms(9)]
+    );
+    // Slots 0, 3, 4 and 6.
+    assert_eq!(data["i"][0]["s"], json!([0, 3, 1, 2]));
+    assert_eq!(data["i"][0]["v"], json!([1.0, 2.0, 3.0, 4.0]));
+}
+
+#[test]
+fn an_empty_set_of_candles_is_refused() {
+    let recording = run(ROUND_TRIP);
+    let error = Chart::new(&recording).with_candles(BBB, []).to_html();
+    assert!(matches!(
+        error,
+        Err(ChartError::NoCandles { instrument: BBB, name }) if name == "bbbusd"
+    ));
 }
 
 #[test]
@@ -508,6 +559,109 @@ fn an_instrument_the_recording_does_not_have_is_refused() {
     ));
 }
 
+/// A recording read from a file can have been altered.
+#[test]
+fn a_fee_in_an_asset_the_recording_does_not_have_is_refused() {
+    let mut recording = run(ROUND_TRIP);
+    recording.fills[1].trade.fees.asset = AssetIndex(9);
+    let error = Chart::new(&recording).to_html();
+    assert!(matches!(
+        error,
+        Err(ChartError::NotRecorded {
+            what: "asset",
+            index: 9
+        })
+    ));
+}
+
+/// Each instrument is beside the total of its own quote asset, and each total counts only its own.
+#[test]
+fn each_quote_asset_has_its_own_total() {
+    let mut recording = run(ROUND_TRIP);
+    // `bbb` is quoted in itself from here, and its account made 7 once.
+    let own = recording.instruments[BBB.index()].underlying.base;
+    recording.instruments[BBB.index()].underlying.quote = own;
+    let mut sample = *recording.pnl.last().unwrap();
+    sample.asset = own;
+    sample.net.close = dec!(7);
+    recording.pnl.push(sample);
+
+    let html = Chart::new(&recording)
+        .with_candles(AAA, bars())
+        .with_candles(BBB, bars())
+        .to_html()
+        .unwrap();
+    let mut listed = names(&html);
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["Total PnL in bbb", "Total PnL in usd", "aaausd", "bbbusd"]
+    );
+    let total = |view: &str| column(&data(&html, view)["a"]);
+    let usd = some([dec!(0), dec!(100), dec!(-100), dec!(200)]);
+    assert_eq!(total("aaausd"), usd);
+    assert_eq!(total("Total PnL in usd"), usd);
+    assert_eq!(total("bbbusd"), [None, None, None, Some(dec!(7))]);
+    assert_eq!(total("Total PnL in bbb"), some([dec!(7)]));
+
+    let views = index(&html);
+    let view = |name: &str| views.iter().find(|view| view["name"] == name).unwrap();
+    assert_eq!(view("bbbusd")["asset"], "bbb");
+    let figures = view("bbbusd")["figures"].as_array().unwrap();
+    assert!(figures.contains(&json!(["Total PnL", "7"])), "{figures:?}");
+}
+
+#[test]
+fn a_position_with_no_price_is_noted_beside_the_figures() {
+    let mut recording = run(ROUND_TRIP);
+    let noted = |recording: &Recording| {
+        let html = Chart::new(recording).to_html().unwrap();
+        let figures = index(&html)[0]["figures"].clone();
+        let figures = figures.as_array().unwrap().iter();
+        figures.filter(|figure| figure[0] == "Note").count()
+    };
+    assert_eq!(noted(&recording), 0);
+    recording.pnl[0].unvalued = true;
+    assert_eq!(noted(&recording), 1);
+}
+
+#[test]
+fn a_fill_that_was_no_order_says_what_it_was() {
+    let mut recording = run(ROUND_TRIP);
+    recording.fills[1].trade.origin = TradeOrigin::Liquidation;
+    let html = Chart::new(&recording).to_html().unwrap();
+    let data = data(&html, "aaausd");
+    assert_eq!(data["f"][0].get("o"), None);
+    assert_eq!(data["f"][1]["o"], TradeOrigin::Liquidation.to_string());
+}
+
+#[test]
+fn a_value_too_large_says_where_it_is() {
+    let recording = run(ROUND_TRIP);
+    let huge = dec!(1_000_000_000_000_000);
+    let refused = |bar: Candle| {
+        let chart = Chart::new(&recording).with_candles(BBB, [bar]);
+        chart.to_html().unwrap_err()
+    };
+    let error = refused(bar(1, dec!(5)).with_volume(Some(huge)));
+    assert!(
+        matches!(
+            &error,
+            ChartError::ValueTooLarge { view, series: "candles", value }
+                if view == "bbbusd" && *value == huge
+        ),
+        "{error}"
+    );
+    // So far from the close that the distance is no `Decimal`: the price is named, not the distance.
+    let mut far = bar(1, dec!(5));
+    far.low = Decimal::MIN;
+    let error = refused(far);
+    assert!(
+        matches!(&error, ChartError::ValueTooLarge { value, .. } if *value == Decimal::MIN),
+        "{error}"
+    );
+}
+
 #[test]
 fn candles_out_of_order_are_refused() {
     let recording = run(ROUND_TRIP);
@@ -520,7 +674,11 @@ fn candles_out_of_order_are_refused() {
             .to_html()
             .unwrap_err();
         assert!(
-            matches!(&error, ChartError::CandlesOutOfOrder { instrument } if instrument == "aaausd"),
+            matches!(
+                &error,
+                ChartError::CandlesOutOfOrder { instrument: AAA, name, time }
+                    if name == "aaausd" && *time == at(1)
+            ),
             "{error}"
         );
     }
@@ -560,6 +718,43 @@ fn the_limit_is_on_each_view_and_is_never_met_by_thinning() {
     ));
 }
 
+/// The total has a bar for each instant sampled, so only sampling less often makes it shorter.
+#[test]
+fn longer_candles_do_not_shorten_the_total() {
+    let long = || [bar(4, dec!(120)).with_period(Some(Duration::from_secs(4 * 60)))];
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording).with_candles(AAA, long());
+    let error = chart.with_max_bars(3).to_html().unwrap_err();
+    assert!(
+        matches!(&error, ChartError::TooManyBars { view, bars: 4, .. } if view == "Total PnL in usd"),
+        "{error}"
+    );
+
+    let every = RecordingOptions::default().with_interval(Duration::from_secs(2 * 60));
+    let recording = run_recorded(ROUND_TRIP, every);
+    let chart = Chart::new(&recording).with_candles(AAA, long());
+    assert!(chart.with_max_bars(3).to_html().is_ok());
+}
+
+/// Sampled every two minutes, the position and PnL change at the candles that end an interval, and
+/// the fills stay where they happened.
+#[test]
+fn a_thinned_recording_changes_once_an_interval() {
+    let every = RecordingOptions::default().with_interval(Duration::from_secs(2 * 60));
+    let recording = run_recorded(ROUND_TRIP, every);
+    let html = Chart::new(&recording)
+        .with_candles(AAA, bars())
+        .to_html()
+        .unwrap();
+    let data = data(&html, "aaausd");
+    let sampled: Vec<_> = recording.positions.iter().map(|s| s.time).collect();
+    assert_eq!(sampled, [2, 4].map(at));
+    let held = [None, Some(dec!(10)), Some(dec!(10)), Some(dec!(0))];
+    assert_eq!(column(&data["q"]), held);
+    assert_eq!(data["f"][0]["s"], 0);
+    assert_eq!(data["f"][1]["s"], 3);
+}
+
 /// The file must work offline and say nothing to anyone.
 #[test]
 fn the_file_loads_nothing_and_credits_its_library() {
@@ -579,6 +774,8 @@ fn the_file_loads_nothing_and_credits_its_library() {
     assert!(html.contains("TradingView Lightweight Charts™"));
     assert!(html.contains("https://www.tradingview.com/"));
     assert!(html.contains("attributionLogo: true"));
+    let licence = element(&html, "lightweight-charts-licence");
+    assert!(licence.contains("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION"));
 }
 
 #[test]

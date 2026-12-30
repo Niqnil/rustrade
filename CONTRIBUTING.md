@@ -337,6 +337,12 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    by hand with a short-lived API token scoped to `publish-new`, revoke the token, then add the
    trusted publisher to the crate before the next release tag.
 
+   That order works only if the new crate builds against the workspace crates already on crates.io.
+   One that needs what this release adds to another of them (as `rustrade-chart` needs
+   `rustrade::recording`) can only follow it: push the release tag, and the run fails at the new
+   crate, with those it depends on already out. Publish the new crate by hand from the tag, add its
+   trusted publisher, and re-push the tag as below, which skips the crates already there.
+
    **A failed publish does not need a version bump.** Before publishing a crate, the script looks
    up its exact version in the crates.io sparse index, so crates already there are skipped and a
    re-run resumes where it stopped. `publish.yml` has no `workflow_dispatch` trigger, so a retry

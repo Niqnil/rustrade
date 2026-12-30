@@ -1,6 +1,6 @@
 //! The time axis of one view: the instants its series share, and which of them an event belongs to.
 
-use crate::ChartError;
+use crate::encode::TooLarge;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade::recording::PnlSample;
@@ -31,14 +31,20 @@ impl Slots {
     /// A candle covers the time since the one before it closed. The first covers its period, or if
     /// it states none, as long as the second does.
     ///
-    /// `None` when the candles are not in the order of their close, a millisecond or more apart.
-    pub(crate) fn new(candles: &[Candle], events: impl Iterator<Item = i64>) -> Option<Self> {
+    /// The candles must be in the order of their close, a millisecond or more apart. The error is
+    /// the close of the first that is not after the one before it.
+    pub(crate) fn new(
+        candles: &[Candle],
+        events: impl Iterator<Item = i64>,
+    ) -> Result<Self, Timestamp> {
         let closes: Vec<_> = candles.iter().map(|bar| millis(bar.close_time)).collect();
-        if !closes.is_sorted_by(|earlier, later| earlier < later) {
-            return None;
+        for (pair, later) in closes.windows(2).zip(candles.iter().skip(1)) {
+            if pair[0] >= pair[1] {
+                return Err(later.close_time);
+            }
         }
         let (Some(first), Some(last)) = (candles.first(), closes.last().copied()) else {
-            return Some(Self::of(events));
+            return Ok(Self::of(events));
         };
         let period = first
             .period
@@ -53,7 +59,7 @@ impl Slots {
         outside.dedup();
         let after = outside.split_off(outside.partition_point(|time| *time <= start));
         let first_candle = outside.len();
-        Some(Self {
+        Ok(Self {
             start: outside.first().map_or(start, |first| first - 1),
             times: [outside, closes, after].concat(),
             first_candle,
@@ -97,7 +103,7 @@ impl Slots {
     pub(crate) fn drawdowns<'a>(
         &self,
         samples: impl Iterator<Item = &'a PnlSample>,
-    ) -> Result<Vec<Option<Drawdown>>, ChartError> {
+    ) -> Result<Vec<Option<Drawdown>>, TooLarge> {
         let mut samples: Vec<_> = samples.collect();
         samples.sort_by_key(|sample| sample.time);
         let mut samples = samples.into_iter().peekable();
@@ -110,9 +116,7 @@ impl Slots {
                 let net = sample.net;
                 let high = peak.map_or(net.high, |peak: Decimal| peak.max(net.high));
                 peak = Some(high);
-                let below = high
-                    .checked_sub(net.close)
-                    .ok_or(ChartError::ValueTooLarge { value: high })?;
+                let below = high.checked_sub(net.close).ok_or(TooLarge(high))?;
                 // The sample's own figure leaves out what was made before the recording began,
                 // which the values do not, so the end can be no further down than it.
                 held = Some(below.min(net.drawdown));
@@ -207,8 +211,10 @@ mod tests {
 
     #[test]
     fn candles_must_close_in_order() {
-        assert_eq!(Slots::new(&[bar(100), bar(100)], std::iter::empty()), None);
-        assert_eq!(Slots::new(&[bar(100), bar(90)], std::iter::empty()), None);
+        for (closes, wrong) in [([100, 100, 110], 100), ([100, 110, 90], 90)] {
+            let found = Slots::new(&closes.map(bar), std::iter::empty());
+            assert_eq!(found, Err(Timestamp::from_millisecond(wrong).unwrap()));
+        }
     }
 
     #[test]

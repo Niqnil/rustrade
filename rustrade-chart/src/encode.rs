@@ -20,15 +20,30 @@ pub(crate) struct Column {
     pub(crate) deltas: Vec<Option<i64>>,
 }
 
+/// A value with more than [`DIGITS`] digits before its decimal point.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TooLarge(pub(crate) Decimal);
+
+impl TooLarge {
+    /// The error for it in the `series` of `view`.
+    pub(crate) fn within(self, view: &str, series: &'static str) -> ChartError {
+        ChartError::ValueTooLarge {
+            view: view.to_owned(),
+            series,
+            value: self.0,
+        }
+    }
+}
+
 impl Column {
     /// Rounds to [`DIGITS`] digits of the largest value.
-    pub(crate) fn new(values: &[Option<Decimal>]) -> Result<Self, ChartError> {
+    pub(crate) fn new(values: &[Option<Decimal>]) -> Result<Self, TooLarge> {
         let present = || values.iter().flatten();
         let places = present().map(|value| value.normalize().scale()).max();
         let largest = present().map(|value| value.abs()).max().unwrap_or_default();
         let whole_digits = integer_digits(largest);
         if whole_digits > DIGITS {
-            return Err(ChartError::ValueTooLarge { value: largest });
+            return Err(TooLarge(largest));
         }
         let scale = places.unwrap_or(0).min(DIGITS - whole_digits);
 
@@ -37,13 +52,12 @@ impl Column {
             .iter()
             .map(|value| {
                 let Some(value) = value else { return Ok(None) };
-                let units =
-                    units(*value, scale).ok_or(ChartError::ValueTooLarge { value: *value })?;
+                let units = units(*value, scale).ok_or(TooLarge(*value))?;
                 let delta = units - last;
                 last = units;
                 Ok(Some(delta))
             })
-            .collect::<Result<_, ChartError>>()?;
+            .collect::<Result<_, TooLarge>>()?;
         Ok(Self { scale, deltas })
     }
 }
@@ -78,7 +92,7 @@ pub(crate) fn deltas(values: &[i64]) -> Vec<i64> {
 
 /// `value` as JSON, compressed (zlib) and in base64, which needs no escaping in HTML.
 pub(crate) fn pack<T: Serialize>(value: &T) -> Result<String, ChartError> {
-    let json = serde_json::to_vec(value)?;
+    let json = serde_json::to_vec(value).map_err(|error| ChartError::Json(error.to_string()))?;
     Ok(STANDARD.encode(miniz_oxide::deflate::compress_to_vec_zlib(&json, 6)))
 }
 
@@ -147,9 +161,7 @@ mod tests {
         assert_eq!(fits.deltas, [Some(-999_999_999_999_999)]);
         let value = dec!(1_000_000_000_000_000);
         let refused = Column::new(&[Some(dec!(1)), Some(-value)]);
-        assert!(
-            matches!(refused, Err(ChartError::ValueTooLarge { value: found }) if found == value)
-        );
+        assert_eq!(refused, Err(TooLarge(value)));
     }
 
     #[test]

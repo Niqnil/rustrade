@@ -8,14 +8,16 @@
   const figures = document.getElementById('figures');
   const dark = window.matchMedia('(prefers-color-scheme: dark)');
   const UP = '#26a69a', DOWN = '#ef5350', FLIP = '#ab47bc', FALL = '#e57373', LINES = ['#2962ff', '#ff9800', '#9c27b0', '#009688', '#795548'];
-  const MOST_IN_TIP = 12, REACH = 6;
+  const MOST_IN_TIP = 12, REACH = 6, MOST_PLACES = 15;
   let chart = null, asked = 0;
 
-  const unpack = async (number) => {
+  // The JSON of a view's data.
+  const unpack = (number) => {
     const text = atob(document.getElementById(`data-${number}`).textContent);
-    const bytes = Uint8Array.from(text, (character) => character.charCodeAt(0));
+    const bytes = new Uint8Array(text.length);
+    for (let at = 0; at < text.length; at++) bytes[at] = text.charCodeAt(at);
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
-    return new Response(stream).json();
+    return new Response(stream).text();
   };
   // Differences back to values. A gap stays a gap.
   const read = (column) => {
@@ -23,8 +25,57 @@
     const one = 10 ** column.s;
     return column.v.map((delta) => (delta === null ? null : (units += delta) / one));
   };
-  const places = (...columns) => Math.min(8, Math.max(0, ...columns.map((column) => column.s)));
-  const format = (digits) => ({ type: 'price', precision: digits, minMove: 1 / 10 ** digits });
+  // How many decimal places to write: `least`, or enough to show four digits of the largest value,
+  // but none past the places the values have.
+  const format = (values, least, places = MOST_PLACES) => {
+    const largest = values.reduce((most, value) => Math.max(most, Math.abs(value ?? 0)), 0);
+    const needed = largest > 0 ? 3 - Math.floor(Math.log10(largest)) : 0;
+    const digits = Math.min(Math.max(least, needed), places, MOST_PLACES);
+    return { type: 'price', precision: digits, minMove: 1 / 10 ** digits };
+  };
+  const MONEY = 4, PRICE = 8, OTHER = 2;
+  // The library reads only rgb() colours, so any other is painted and read back. Null for one the
+  // browser does not know.
+  const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const rgb = (name) => {
+    if (!CSS.supports('color', name)) return null;
+    pen.clearRect(0, 0, 1, 1);
+    pen.fillStyle = name;
+    pen.fillRect(0, 0, 1, 1);
+    const [red, green, blue, opacity] = pen.getImageData(0, 0, 1, 1).data;
+    return `rgba(${red}, ${green}, ${blue}, ${(opacity / 255).toFixed(3)})`;
+  };
+
+  // Shows the fills nearest to the pointer. Apart from `draw`, so that what the page keeps for it does
+  // not hold the view's unpacked data.
+  const explain = (chart, bySlot) => {
+    const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
+    // The bar with fills nearest to the pointer, if within a few pixels: zoomed out, a bar is thinner than one.
+    const filled = [...bySlot.keys()].sort((one, other) => one - other);
+    const nearest = (logical) => {
+      let from = 0, to = filled.length;
+      while (from < to) {
+        const middle = (from + to) >> 1;
+        if (filled[middle] < logical) from = middle + 1; else to = middle;
+      }
+      const away = (slot) => (slot === undefined ? Infinity : Math.abs(slot - logical));
+      const slot = away(filled[from - 1]) < away(filled[from]) ? filled[from - 1] : filled[from];
+      return away(slot) <= Math.max(0.5, REACH / chart.timeScale().options().barSpacing) ? slot : undefined;
+    };
+    chart.subscribeCrosshairMove((move) => {
+      const here = move.point && move.logical !== undefined ? bySlot.get(nearest(move.logical)) : undefined;
+      tip.hidden = !here;
+      if (!here) return;
+      const rows = here.slice(0, MOST_IN_TIP).map((fill) =>
+        `${fill.t}  ${fill.b ? 'buy' : 'sell'} ${fill.q} @ ${fill.p}  fee ${fill.f}  ${told[fill.k]}, position ${fill.a}${fill.o ? `  (${fill.o})` : ''}`);
+      if (here.length > MOST_IN_TIP) rows.push(`and ${here.length - MOST_IN_TIP} more`);
+      tip.textContent = rows.join('\n');
+      const area = box.getBoundingClientRect(), over = move.paneIndex ? chart.panes().slice(0, move.paneIndex) : [];
+      const top = area.top + move.point.y + over.reduce((sum, each) => sum + each.getHeight() + 1, 0);
+      tip.style.left = `${Math.max(4, Math.min(area.left + move.point.x + 16, window.innerWidth - tip.offsetWidth - 4))}px`;
+      tip.style.top = `${Math.max(4, Math.min(top + 16, window.innerHeight - tip.offsetHeight - 4))}px`;
+    });
+  };
 
   const draw = (data, asset) => {
     let clock = 0;
@@ -56,14 +107,14 @@
     let pane = -1;
     const next = (height) => { heights.push(height); return ++pane; };
 
-    let priced = null;
+    let priced = null, prices = null;
     if (data.c || data.x) {
       next(4);
       if (data.c) {
         const [open, high, low, close] = [data.c.o, data.c.h, data.c.l, data.c.c].map(read);
-        const digits = format(places(data.c.o, data.c.h, data.c.l, data.c.c));
+        prices = format(close, PRICE, Math.max(...[data.c.o, data.c.h, data.c.l, data.c.c].map((column) => column.s)));
         priced = chart.addSeries(L.CandlestickSeries, {
-          ...plain, upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, borderVisible: false, priceFormat: digits,
+          ...plain, upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, borderVisible: false, priceFormat: prices,
         }, pane);
         const bars = [];
         close.forEach((end, slot) => {
@@ -81,43 +132,45 @@
           priced.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.18 } });
         }
       } else {
-        priced = chart.addSeries(L.LineSeries, { ...plain, color: LINES[0], title: 'Price', priceFormat: format(places(data.x)) }, pane);
-        priced.setData(line(read(data.x)));
+        const values = read(data.x);
+        prices = format(values, PRICE, data.x.s);
+        priced = chart.addSeries(L.LineSeries, { ...plain, color: LINES[0], title: 'Price', priceFormat: prices }, pane);
+        priced.setData(line(values));
       }
     }
 
     const panels = new Map();
     data.i.forEach((indicator, number) => {
       if (indicator.panel !== null && !panels.has(indicator.panel)) panels.set(indicator.panel, next(1.2));
-      const on = indicator.panel === null ? 0 : panels.get(indicator.panel);
-      const options = { ...plain, lineWidth: 1, title: indicator.name, color: indicator.colour ?? LINES[(number + 1) % LINES.length] };
-      if (indicator.panel === null && data.c) options.priceFormat = format(places(data.c.c));
+      const over = indicator.panel === null;
+      const options = {
+        ...plain, lineWidth: 1, title: indicator.name, priceFormat: (over && prices) || format(indicator.v, OTHER),
+        color: (indicator.colour !== null && rgb(indicator.colour)) || LINES[(number + 1) % LINES.length],
+      };
       let slot = 0;
-      chart.addSeries(L.LineSeries, options, on)
+      chart.addSeries(L.LineSeries, options, over ? 0 : panels.get(indicator.panel))
         .setData(indicator.s.map((step, point) => ({ time: times[slot += step], value: indicator.v[point] })));
     });
     if (data.q) {
-      chart.addSeries(L.HistogramSeries, { ...plain, title: 'Position', color: '#5c85d6', priceFormat: format(places(data.q)) }, next(1))
-        .setData(line(read(data.q)));
+      const values = read(data.q);
+      chart.addSeries(L.HistogramSeries, { ...plain, title: 'Position', color: '#5c85d6', priceFormat: format(values, PRICE, data.q.s) }, next(1))
+        .setData(line(values));
     }
     if (data.p || data.a) {
       next(1.6);
-      const money = (column) => format(Math.min(places(column), 4));
-      if (data.a) {
-        chart.addSeries(L.LineSeries, { ...plain, lineWidth: 1, color: LINES[1], title: `Total PnL, ${asset}`, priceFormat: money(data.a) }, pane)
-          .setData(line(read(data.a)));
-      }
-      if (data.p) {
-        chart.addSeries(L.LineSeries, { ...plain, lineWidth: 2, color: LINES[0], title: `PnL, ${asset}`, priceFormat: money(data.p) }, pane)
-          .setData(line(read(data.p)));
-      }
+      const made = (column, options) => {
+        const values = read(column);
+        chart.addSeries(L.LineSeries, { ...plain, ...options, priceFormat: format(values, MONEY, column.s) }, pane).setData(line(values));
+      };
+      if (data.a) made(data.a, { lineWidth: 1, color: LINES[1], title: `Total PnL, ${asset}` });
+      if (data.p) made(data.p, { lineWidth: 2, color: LINES[0], title: `PnL, ${asset}` });
     }
     if (data.d) {
       // Candles from zero down, since a merged candle keeps its low where a merged line may not.
       const end = read(data.d.e), worst = read(data.d.w);
       const fall = chart.addSeries(L.CandlestickSeries, {
         ...plain, lastValueVisible: false, title: 'Drawdown', upColor: FALL, downColor: FALL, wickUpColor: FALL, wickDownColor: FALL,
-        borderVisible: false, priceFormat: format(Math.min(places(data.d.e, data.d.w), 4)),
+        borderVisible: false, priceFormat: format(worst, MONEY, Math.max(data.d.e.s, data.d.w.s)),
       }, next(1));
       const bars = [];
       let deepest = -1;
@@ -150,7 +203,7 @@
         shape: fill.k === 'exit' ? 'circle' : fill.k === 'none' ? 'square' : fill.b ? 'arrowUp' : 'arrowDown',
         color: fill.k === 'flip' ? FLIP : fill.b ? UP : DOWN,
         text: count > 1 ? `×${count}` : '',
-      })), { zOrder: 'top' });
+      })));
       const bare = (slot) => Boolean(data.c) && data.c.c.v[slot] === null;
       mark(priced, shown.filter(({ fill }) => !bare(fill.s)));
       // A marker moves to its series' nearest bar when it has none of its own. So fills outside the
@@ -159,39 +212,14 @@
       if (outside.length) {
         const points = chart.addSeries(L.LineSeries, {
           ...plain, lastValueVisible: false, lineVisible: false, pointMarkersVisible: true, color: colour('--soft'),
-          priceFormat: format(places(data.c.c)),
+          priceFormat: prices,
         }, 0);
         points.setData(outside.map(([slot, fills]) => ({ time: times[slot], value: Number(fills.at(-1).p) })));
         mark(points, shown.filter(({ fill }) => bare(fill.s)));
       }
     }
 
-    const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
-    // The bar with fills nearest to the pointer, if within a few pixels: zoomed out, a bar is thinner than one.
-    const filled = [...bySlot.keys()].sort((one, other) => one - other);
-    const nearest = (logical) => {
-      let from = 0, to = filled.length;
-      while (from < to) {
-        const middle = (from + to) >> 1;
-        if (filled[middle] < logical) from = middle + 1; else to = middle;
-      }
-      const away = (slot) => (slot === undefined ? Infinity : Math.abs(slot - logical));
-      const slot = away(filled[from - 1]) < away(filled[from]) ? filled[from - 1] : filled[from];
-      return away(slot) <= Math.max(0.5, REACH / chart.timeScale().options().barSpacing) ? slot : undefined;
-    };
-    chart.subscribeCrosshairMove((move) => {
-      const here = move.point && move.logical !== undefined ? bySlot.get(nearest(move.logical)) : undefined;
-      tip.hidden = !here;
-      if (!here) return;
-      const rows = here.slice(0, MOST_IN_TIP).map((fill) =>
-        `${fill.t}  ${fill.b ? 'buy' : 'sell'} ${fill.q} @ ${fill.p}  fee ${fill.f}  ${told[fill.k]}, position ${fill.a}${fill.o ? `  (${fill.o})` : ''}`);
-      if (here.length > MOST_IN_TIP) rows.push(`and ${here.length - MOST_IN_TIP} more`);
-      tip.textContent = rows.join('\n');
-      const area = box.getBoundingClientRect(), over = move.paneIndex ? chart.panes().slice(0, move.paneIndex) : [];
-      const top = area.top + move.point.y + over.reduce((sum, each) => sum + each.getHeight() + 1, 0);
-      tip.style.left = `${Math.max(4, Math.min(area.left + move.point.x + 16, window.innerWidth - tip.offsetWidth - 4))}px`;
-      tip.style.top = `${Math.max(4, Math.min(top + 16, window.innerHeight - tip.offsetHeight - 4))}px`;
-    });
+    explain(chart, bySlot);
     chart.timeScale().fitContent();
   };
 
@@ -208,9 +236,9 @@
       return row;
     }));
     try {
-      const data = await unpack(number);
-      // Another view was picked while this one unpacked.
-      if (mine === asked) draw(data, views[number].asset);
+      const text = await unpack(number);
+      // Unless another view was picked while this one unpacked.
+      if (mine === asked) draw(JSON.parse(text), views[number].asset);
     } catch (error) {
       if (mine === asked) box.textContent = `This view could not be drawn: ${error}`;
       throw error;

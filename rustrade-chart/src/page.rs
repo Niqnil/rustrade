@@ -1,10 +1,12 @@
 //! The HTML file around the views.
 
-use crate::{ChartError, encode::pack, view::View};
+use crate::{ChartError, view::View};
 
 const LIBRARY: &str =
     include_str!("../assets/lightweight-charts/lightweight-charts.standalone.production.js");
 const NOTICE: &str = include_str!("../assets/lightweight-charts/NOTICE");
+/// The library's licence asks that whoever receives a copy of it receives the licence too.
+const LICENCE: &str = include_str!("../assets/lightweight-charts/LICENSE");
 const SCRIPT: &str = include_str!("../assets/page.js");
 const STYLE: &str = include_str!("../assets/page.css");
 
@@ -12,11 +14,13 @@ const STYLE: &str = include_str!("../assets/page.css");
 const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                       img-src data:; base-uri 'none'; form-action 'none'";
 
-pub(crate) fn html(title: &str, views: &[View]) -> Result<String, ChartError> {
+pub(crate) fn html(title: &str, views: Vec<View>) -> Result<String, ChartError> {
     let title = escape(title);
     let notice = escape(NOTICE.trim());
     // The names in it are the caller's. In a script element only `<` could end it.
-    let index = serde_json::to_string(views)?.replace('<', "\\u003c");
+    let index = serde_json::to_string(&views)
+        .map_err(|error| ChartError::Json(error.to_string()))?
+        .replace('<', "\\u003c");
 
     let mut page = format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -29,10 +33,16 @@ pub(crate) fn html(title: &str, views: &[View]) -> Result<String, ChartError> {
          <footer>Times are UTC. Charts by {notice}</footer>\n\
          <script id=\"index\" type=\"application/json\">{index}</script>\n"
     );
-    for (number, view) in views.iter().enumerate() {
-        let data = pack(&view.data)?;
-        page += &format!("<script id=\"data-{number}\" type=\"text/plain\">{data}</script>\n");
+    let packed: usize = views.iter().map(|view| view.packed.len() + 64).sum();
+    page.reserve(packed + LICENCE.len() + LIBRARY.len() + SCRIPT.len() + 256);
+    for (number, view) in views.into_iter().enumerate() {
+        page += &format!("<script id=\"data-{number}\" type=\"text/plain\">");
+        page += &view.packed;
+        page += "</script>\n";
     }
+    page += "<script id=\"lightweight-charts-licence\" type=\"text/plain\">\n";
+    page += LICENCE;
+    page += "</script>\n";
     for script in [LIBRARY, SCRIPT] {
         page += "<script>";
         page += script;
@@ -55,7 +65,7 @@ mod tests {
 
     #[test]
     fn the_embedded_scripts_cannot_end_their_element() {
-        for script in [LIBRARY, SCRIPT] {
+        for script in [LICENCE, LIBRARY, SCRIPT] {
             assert!(!script.contains("</script"));
             assert!(!script.contains("<!--"));
         }

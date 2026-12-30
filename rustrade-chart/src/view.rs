@@ -2,19 +2,22 @@
 
 use crate::{
     Chart, ChartError, Indicator, Panel,
-    encode::{Column, deltas},
+    encode::{Column, TooLarge, deltas, pack},
     slots::{Slots, millis},
 };
 use rust_decimal::Decimal;
 use rustrade::{
     engine::state::instrument::FillBooked,
-    recording::{PnlSample, Recording},
+    recording::{PnlSample, PositionSample, Recording},
 };
 use rustrade_data::subscription::candle::Candle;
 use rustrade_execution::trade::TradeOrigin;
 use rustrade_instrument::{Side, asset::AssetIndex, instrument::InstrumentIndex};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 /// One entry of the selector.
 #[derive(Debug, Serialize)]
@@ -24,15 +27,16 @@ pub(crate) struct View {
     pub(crate) asset: String,
     /// Named figures of the whole recording, shown above the chart.
     pub(crate) figures: Vec<(&'static str, String)>,
-    /// Packed on its own, so that the page unpacks only the one on screen.
+    /// Its [`Data`]. Packed on its own, so that the page unpacks only the one on screen, and at
+    /// once, so that the unpacked data of one view at a time is in memory.
     #[serde(skip)]
-    pub(crate) data: Data,
+    pub(crate) packed: String,
 }
 
 /// The series of a view, a value for each of `times` unless it says otherwise. The page reads the
 /// short names.
 #[derive(Debug, Serialize)]
-pub(crate) struct Data {
+struct Data {
     /// Milliseconds since the epoch, each as its difference from the one before.
     #[serde(rename = "t")]
     times: Vec<i64>,
@@ -149,19 +153,61 @@ impl Action {
     }
 }
 
+/// What a recording holds, by the instrument or quote asset it is of. Gathered once, since every
+/// view needs a part of it.
+struct Activity<'a> {
+    fills: BTreeMap<InstrumentIndex, Vec<&'a FillBooked>>,
+    positions: BTreeMap<InstrumentIndex, Vec<&'a PositionSample>>,
+    exits: BTreeMap<InstrumentIndex, usize>,
+    totals: BTreeMap<AssetIndex, Total<'a>>,
+}
+
+/// The PnL in one quote asset.
+struct Total<'a> {
+    samples: Vec<&'a PnlSample>,
+    figures: Vec<(&'static str, String)>,
+}
+
+impl<'a> Activity<'a> {
+    fn of(recording: &'a Recording) -> Self {
+        let mut exits = BTreeMap::new();
+        for exit in &recording.exits {
+            *exits.entry(exit.instrument).or_default() += 1;
+        }
+        let samples = grouped(&recording.pnl, |sample| sample.asset);
+        let totals = samples.into_iter().map(|(asset, samples)| {
+            let figures = asset_figures(recording, asset, &samples);
+            (asset, Total { samples, figures })
+        });
+        Self {
+            fills: grouped(&recording.fills, |fill| fill.trade.instrument),
+            positions: grouped(&recording.positions, |sample| sample.instrument),
+            exits,
+            totals: totals.collect(),
+        }
+    }
+}
+
+fn grouped<K: Ord, T>(items: &[T], key: impl Fn(&T) -> K) -> BTreeMap<K, Vec<&T>> {
+    let mut groups: BTreeMap<K, Vec<&T>> = BTreeMap::new();
+    for item in items {
+        groups.entry(key(item)).or_default().push(item);
+    }
+    groups
+}
+
 /// The views of `chart`: its quote assets, then its instruments, each in the recording's order.
 pub(crate) fn views(chart: &Chart<'_>) -> Result<Vec<View>, ChartError> {
-    let recording = chart.recording;
-    let assets: BTreeSet<_> = recording.pnl.iter().map(|sample| sample.asset).collect();
-    let traded = recording.fills.iter().map(|fill| fill.trade.instrument);
-    let held = recording.positions.iter().map(|sample| sample.instrument);
-    let given = chart.candles.keys().chain(chart.indicators.keys()).copied();
-    let instruments: BTreeSet<_> = traded.chain(held).chain(given).collect();
+    let activity = Activity::of(chart.recording);
+    let recorded = activity.fills.keys().chain(activity.positions.keys());
+    let given = chart.candles.keys().chain(chart.indicators.keys());
+    let instruments: BTreeSet<_> = recorded.chain(given).copied().collect();
 
-    let totals = assets.into_iter().map(|asset| total(chart, asset));
+    let totals = activity.totals.iter();
+    let totals = totals.map(|(asset, total)| self::total(chart, *asset, total));
     let each = instruments
         .into_iter()
-        .map(|instrument| self::instrument(chart, instrument));
+        .map(|instrument| self::instrument(chart, &activity, instrument));
     let views = totals.chain(each).collect::<Result<Vec<_>, _>>()?;
     if views.is_empty() {
         return Err(ChartError::Empty);
@@ -170,32 +216,36 @@ pub(crate) fn views(chart: &Chart<'_>) -> Result<Vec<View>, ChartError> {
 }
 
 /// The view of the PnL in `asset`.
-fn total(chart: &Chart<'_>, asset: AssetIndex) -> Result<View, ChartError> {
-    let name = asset_name(chart.recording, asset)?;
-    let slots = Slots::of(totals(chart.recording, asset).map(|sample| millis(sample.time)));
-    let view = format!("Total PnL in {name}");
-    check_length(chart, &view, &slots)?;
+fn total(chart: &Chart<'_>, asset: AssetIndex, total: &Total<'_>) -> Result<View, ChartError> {
+    let asset = asset_name(chart.recording, asset)?;
+    let name = format!("Total PnL in {asset}");
+    let slots = Slots::of(total.samples.iter().map(|sample| millis(sample.time)));
+    check_length(chart, &name, &slots)?;
 
     Ok(View {
-        name: view,
-        figures: asset_figures(chart.recording, asset),
-        asset: name,
-        data: Data {
+        figures: total.figures.clone(),
+        asset,
+        packed: pack(&Data {
             times: deltas(&slots.times),
             candles: None,
             price: None,
             quantity: None,
             pnl: None,
-            total: total_column(chart.recording, asset, &slots)?,
-            drawdown: drawdowns(chart.recording, asset, &slots)?,
+            total: total_column(&name, &total.samples, &slots)?,
+            drawdown: drawdowns(&name, &total.samples, &slots)?,
             fills: vec![],
             indicators: vec![],
-        },
+        })?,
+        name,
     })
 }
 
 /// The view of `instrument`.
-fn instrument(chart: &Chart<'_>, instrument: InstrumentIndex) -> Result<View, ChartError> {
+fn instrument(
+    chart: &Chart<'_>,
+    activity: &Activity<'_>,
+    instrument: InstrumentIndex,
+) -> Result<View, ChartError> {
     let recording = chart.recording;
     let recorded =
         recording
@@ -214,72 +264,89 @@ fn instrument(chart: &Chart<'_>, instrument: InstrumentIndex) -> Result<View, Ch
         _ => recorded.name_exchange.to_string(),
     };
 
-    let candles = chart
-        .candles
-        .get(&instrument)
-        .map_or(&[][..], Vec::as_slice);
-    let fills = || {
-        let fills = recording.fills.iter();
-        fills.filter(move |fill| fill.trade.instrument == instrument)
-    };
-    let samples = || {
-        let samples = recording.positions.iter();
-        samples.filter(move |sample| sample.instrument == instrument)
-    };
-    let events = fills()
+    let given = chart.candles.get(&instrument);
+    if given.is_some_and(Vec::is_empty) {
+        return Err(ChartError::NoCandles { instrument, name });
+    }
+    let candles = given.map_or(&[][..], Vec::as_slice);
+    let indicators = chart.indicators.get(&instrument);
+    let indicators = indicators.map_or(&[][..], Vec::as_slice);
+    let fills = activity.fills.get(&instrument);
+    let fills = fills.map_or(&[][..], Vec::as_slice);
+    let samples = activity.positions.get(&instrument);
+    let samples = samples.map_or(&[][..], Vec::as_slice);
+    let total = activity.totals.get(&asset);
+    let totals = total.map_or(&[][..], |total| &total.samples);
+
+    // Without candles to fall in, an indicator's points have places of their own.
+    let points = indicators.iter().filter(|_| candles.is_empty());
+    let events = fills
+        .iter()
         .map(|fill| fill.trade.time_exchange)
-        .chain(samples().map(|sample| sample.time))
+        .chain(samples.iter().map(|sample| sample.time))
+        .chain(points.flat_map(|indicator| indicator.points.iter().map(|(time, _)| *time)))
         .map(millis);
-    let slots = Slots::new(candles, events).ok_or_else(|| ChartError::CandlesOutOfOrder {
-        instrument: name.clone(),
+    let slots = Slots::new(candles, events).map_err(|time| ChartError::CandlesOutOfOrder {
+        instrument,
+        name: name.clone(),
+        time,
     })?;
     check_length(chart, &name, &slots)?;
 
-    let indicators = chart.indicators.get(&instrument).into_iter().flatten();
-    let last = samples().max_by_key(|sample| sample.time);
+    let last = samples.iter().max_by_key(|sample| sample.time);
+    let closed = activity.exits.get(&instrument).copied().unwrap_or(0);
     let mut figures = vec![
         (
             "PnL",
             amount(last.map_or(Decimal::ZERO, |last| last.net.close)),
         ),
-        ("Fills", fills().count().to_string()),
-        ("Closed positions", {
-            let exits = recording.exits.iter();
-            exits
-                .filter(|exit| exit.instrument == instrument)
-                .count()
-                .to_string()
-        }),
+        ("Fills", fills.len().to_string()),
+        ("Closed positions", closed.to_string()),
     ];
-    figures.extend(asset_figures(recording, asset));
+    figures.extend(total.iter().flat_map(|total| total.figures.iter().cloned()));
 
     let price = candles.is_empty().then(|| {
-        let filled = fills().map(|fill| (millis(fill.trade.time_exchange), fill.trade.price));
-        let marked = samples().filter_map(|sample| Some((millis(sample.time), sample.price?)));
-        Column::new(&slots.held(filled.chain(marked)))
+        let filled = fills
+            .iter()
+            .map(|fill| (millis(fill.trade.time_exchange), fill.trade.price));
+        let marked = samples
+            .iter()
+            .filter_map(|sample| Some((millis(sample.time), sample.price?)));
+        slots.held(filled.chain(marked))
     });
+    let of_samples = |value: fn(&PositionSample) -> Decimal| {
+        slots.held(
+            samples
+                .iter()
+                .map(|sample| (millis(sample.time), value(sample))),
+        )
+    };
+    let view = name.as_str();
+    let too_large = |series| move |large: TooLarge| large.within(view, series);
+    let data = Data {
+        times: deltas(&slots.times),
+        candles: candle_columns(candles, &slots).map_err(too_large("candles"))?,
+        price: price
+            .map_or(Ok(None), |price| column_if_any(&price))
+            .map_err(too_large("price"))?,
+        quantity: column_if_any(&of_samples(|sample| sample.quantity))
+            .map_err(too_large("position"))?,
+        pnl: column_if_any(&of_samples(|sample| sample.net.close)).map_err(too_large("PnL"))?,
+        total: total_column(&name, totals, &slots)?,
+        drawdown: drawdowns(&name, totals, &slots)?,
+        fills: fills
+            .iter()
+            .filter_map(|fill| self::fill(recording, fill, &slots).transpose())
+            .collect::<Result<_, _>>()?,
+        indicators: indicators
+            .iter()
+            .map(|indicator| line(indicator, instrument, &name, &slots))
+            .collect::<Result<_, _>>()?,
+    };
     Ok(View {
         figures,
         asset: asset_name(recording, asset)?,
-        data: Data {
-            times: deltas(&slots.times),
-            candles: candle_columns(candles, &slots)?,
-            price: price.transpose()?,
-            quantity: column_if_any(
-                &slots.held(samples().map(|sample| (millis(sample.time), sample.quantity))),
-            )?,
-            pnl: column_if_any(
-                &slots.held(samples().map(|sample| (millis(sample.time), sample.net.close))),
-            )?,
-            total: total_column(recording, asset, &slots)?,
-            drawdown: drawdowns(recording, asset, &slots)?,
-            fills: fills()
-                .filter_map(|fill| self::fill(recording, fill, &slots))
-                .collect(),
-            indicators: indicators
-                .map(|indicator| line(indicator, &name, &slots))
-                .collect::<Result<_, _>>()?,
-        },
+        packed: pack(&data)?,
         name,
     })
 }
@@ -312,29 +379,26 @@ fn asset_name(recording: &Recording, asset: AssetIndex) -> Result<String, ChartE
     })
 }
 
-fn totals(recording: &Recording, asset: AssetIndex) -> impl Iterator<Item = &PnlSample> {
-    recording
-        .pnl
-        .iter()
-        .filter(move |sample| sample.asset == asset)
-}
-
-/// What the whole recording made in `asset`.
-fn asset_figures(recording: &Recording, asset: AssetIndex) -> Vec<(&'static str, String)> {
+/// What the whole recording made in `asset`, sampled in `samples`.
+fn asset_figures(
+    recording: &Recording,
+    asset: AssetIndex,
+    samples: &[&PnlSample],
+) -> Vec<(&'static str, String)> {
     let mut figures = Vec::new();
-    let Some(last) = totals(recording, asset).max_by_key(|sample| sample.time) else {
-        return figures;
-    };
-    figures.push(("Total PnL", amount(last.net.close)));
-    if let Some(worst) = recording.max_drawdown(asset) {
-        let share = worst
-            .fraction
-            .and_then(|fraction| fraction.checked_mul(Decimal::ONE_HUNDRED))
-            .map(|percent| format!(" ({}%)", percent.round_dp(2).normalize()))
-            .unwrap_or_default();
-        figures.push(("Worst total drawdown", amount(worst.amount) + &share));
+    if let Some(last) = samples.iter().max_by_key(|sample| sample.time) {
+        figures.push(("Total PnL", amount(last.net.close)));
     }
-    if totals(recording, asset).any(|sample| sample.unvalued) {
+    if let Some(worst) = recording.max_drawdown(asset) {
+        figures.push(("Worst total drawdown", amount(worst.amount)));
+        // Not beside the amount: the fall that was the largest share may be another one.
+        let share = worst.fraction;
+        if let Some(percent) = share.and_then(|share| share.checked_mul(Decimal::ONE_HUNDRED)) {
+            let percent = percent.round_dp(2).normalize();
+            figures.push(("Worst as a share of peak worth", format!("{percent}%")));
+        }
+    }
+    if samples.iter().any(|sample| sample.unvalued) {
         figures.push((
             "Note",
             "a position was held with no price, and left out of the PnL".to_owned(),
@@ -349,87 +413,112 @@ fn amount(value: Decimal) -> String {
     short.normalize().to_string()
 }
 
-fn column_if_any(values: &[Option<Decimal>]) -> Result<Option<Column>, ChartError> {
+fn column_if_any(values: &[Option<Decimal>]) -> Result<Option<Column>, TooLarge> {
     let any = values.iter().any(Option::is_some);
     any.then(|| Column::new(values)).transpose()
 }
 
 fn total_column(
-    recording: &Recording,
-    asset: AssetIndex,
+    view: &str,
+    samples: &[&PnlSample],
     slots: &Slots,
 ) -> Result<Option<Column>, ChartError> {
-    let samples = totals(recording, asset).map(|sample| (millis(sample.time), sample.net.close));
-    column_if_any(&slots.held(samples))
+    let samples = samples.iter();
+    let closes = samples.map(|sample| (millis(sample.time), sample.net.close));
+    column_if_any(&slots.held(closes)).map_err(|large| large.within(view, "total PnL"))
 }
 
 fn drawdowns(
-    recording: &Recording,
-    asset: AssetIndex,
+    view: &str,
+    samples: &[&PnlSample],
     slots: &Slots,
 ) -> Result<Option<Drawdowns>, ChartError> {
-    let falls = slots.drawdowns(totals(recording, asset))?;
+    let too_large = |large: TooLarge| large.within(view, "drawdown");
+    let falls = slots
+        .drawdowns(samples.iter().copied())
+        .map_err(too_large)?;
     if falls.iter().all(Option::is_none) {
         return Ok(None);
     }
     let ends: Vec<_> = falls.iter().map(|fall| Some(-(*fall)?.end)).collect();
     let worst: Vec<_> = falls.iter().map(|fall| Some(-(*fall)?.worst)).collect();
     Ok(Some(Drawdowns {
-        end: Column::new(&ends)?,
-        worst: Column::new(&worst)?,
+        end: Column::new(&ends).map_err(too_large)?,
+        worst: Column::new(&worst).map_err(too_large)?,
     }))
 }
 
 /// `candles` at their slots, with none at the slots before and after them.
-fn candle_columns(candles: &[Candle], slots: &Slots) -> Result<Option<Candles>, ChartError> {
+fn candle_columns(candles: &[Candle], slots: &Slots) -> Result<Option<Candles>, TooLarge> {
     if candles.is_empty() {
         return Ok(None);
     }
-    let place = |value: &dyn Fn(&Candle) -> Option<Decimal>| {
+    let place = |of_candles: Vec<Option<Decimal>>| {
         let mut values = vec![None; slots.first_candle];
-        values.extend(candles.iter().map(value));
+        values.extend(of_candles);
         values.resize(slots.times.len(), None);
         values
     };
     let from_close = |price: fn(&Candle) -> Decimal| {
-        let distances = candles.iter().map(|bar| price(bar).checked_sub(bar.close));
-        if distances.clone().any(|distance| distance.is_none()) {
-            return Err(ChartError::ValueTooLarge {
-                value: Decimal::MAX,
-            });
-        }
-        Column::new(&place(&|bar| price(bar).checked_sub(bar.close)))
+        let distance = |bar: &Candle| {
+            let (price, close) = (price(bar), bar.close);
+            let larger = if price.abs() > close.abs() {
+                price
+            } else {
+                close
+            };
+            price.checked_sub(close).map(Some).ok_or(TooLarge(larger))
+        };
+        let distances = candles.iter().map(distance).collect::<Result<_, _>>()?;
+        Column::new(&place(distances))
     };
-    let volumes = place(&|bar| bar.volume);
+    let closes = candles.iter().map(|bar| Some(bar.close)).collect();
+    let volumes = candles.iter().map(|bar| bar.volume).collect();
     Ok(Some(Candles {
         open: from_close(|bar| bar.open)?,
         high: from_close(|bar| bar.high)?,
         low: from_close(|bar| bar.low)?,
-        close: Column::new(&place(&|bar| Some(bar.close)))?,
-        volume: column_if_any(&volumes)?,
+        close: Column::new(&place(closes))?,
+        volume: column_if_any(&place(volumes))?,
     }))
 }
 
 /// `None` only for a fill in no slot, and every fill of the view's instrument was given one.
-fn fill(recording: &Recording, fill: &FillBooked, slots: &Slots) -> Option<Fill> {
+fn fill(
+    recording: &Recording,
+    fill: &FillBooked,
+    slots: &Slots,
+) -> Result<Option<Fill>, ChartError> {
     let trade = &fill.trade;
-    let fee_asset = recording.assets.get(trade.fees.asset.index());
-    let fee_asset = fee_asset.map_or("", |asset| asset.asset.as_ref());
+    let Some(slot) = slots.find(millis(trade.time_exchange)) else {
+        return Ok(None);
+    };
+    let index = trade.fees.asset.index();
+    let fee_asset = recording.assets.get(index);
+    let fee_asset = fee_asset.ok_or(ChartError::NotRecorded {
+        what: "asset",
+        index,
+    })?;
     let origin = (trade.origin != TradeOrigin::Order).then(|| trade.origin.to_string());
-    Some(Fill {
-        slot: slots.find(millis(trade.time_exchange))?,
+    Ok(Some(Fill {
+        slot,
         time: trade.time_exchange.to_string(),
         buy: trade.side == Side::Buy,
         action: Action::of(fill.quantity_before, fill.quantity_after),
         quantity: trade.quantity.normalize().to_string(),
         price: trade.price.normalize().to_string(),
-        fee: format!("{} {fee_asset}", trade.fees.fees.normalize()),
+        fee: format!("{} {}", trade.fees.fees.normalize(), fee_asset.asset),
         after: fill.quantity_after.normalize().to_string(),
         origin,
-    })
+    }))
 }
 
-fn line(indicator: &Indicator, instrument: &str, slots: &Slots) -> Result<Line, ChartError> {
+fn line(
+    indicator: &Indicator,
+    instrument: InstrumentIndex,
+    name: &str,
+    slots: &Slots,
+) -> Result<Line, ChartError> {
     let mut points = indicator.points.clone();
     points.sort_by_key(|(time, _)| *time);
     let mut placed: Vec<(usize, f64)> = Vec::with_capacity(points.len());
@@ -437,6 +526,8 @@ fn line(indicator: &Indicator, instrument: &str, slots: &Slots) -> Result<Line, 
         if !value.is_finite() {
             return Err(ChartError::IndicatorNotFinite {
                 indicator: indicator.name.clone(),
+                instrument,
+                name: name.to_owned(),
                 time,
             });
         }
@@ -444,7 +535,8 @@ fn line(indicator: &Indicator, instrument: &str, slots: &Slots) -> Result<Line, 
             .find(millis(time))
             .ok_or_else(|| ChartError::IndicatorOutsideChart {
                 indicator: indicator.name.clone(),
-                instrument: instrument.to_owned(),
+                instrument,
+                name: name.to_owned(),
                 time,
             })?;
         match placed.last_mut() {
@@ -453,12 +545,13 @@ fn line(indicator: &Indicator, instrument: &str, slots: &Slots) -> Result<Line, 
         }
     }
     let mut last = 0;
+    let mut digits = String::new();
     let (slots, values) = placed
         .into_iter()
         .map(|(slot, value)| {
             let step = slot - last;
             last = slot;
-            (step, short(value))
+            (step, short(value, &mut digits))
         })
         .unzip();
     Ok(Line {
@@ -474,9 +567,13 @@ fn line(indicator: &Indicator, instrument: &str, slots: &Slots) -> Result<Line, 
 }
 
 /// `value` to nine significant digits. The rest are far below a pixel and barely compress, so they
-/// would be most of the file.
-fn short(value: f64) -> f64 {
-    format!("{value:.8e}").parse().unwrap_or(value)
+/// would be most of the file. `digits` is room to write in, whose content does not matter.
+fn short(value: f64, digits: &mut String) -> f64 {
+    digits.clear();
+    match write!(digits, "{value:.8e}") {
+        Ok(()) => digits.parse().unwrap_or(value),
+        Err(_) => value,
+    }
 }
 
 #[cfg(test)]
@@ -506,10 +603,16 @@ mod tests {
 
     #[test]
     fn an_indicators_values_keep_nine_digits() {
-        assert_eq!(short(1.0 / 3.0), 0.333_333_333);
-        assert_eq!(short(-123_456.789_012_3), -123_456.789);
-        assert_eq!(short(0.0), 0.0);
-        assert_eq!(short(1.5e300), 1.5e300);
+        // One buffer for all, as a line does.
+        let mut digits = String::new();
+        for (value, kept) in [
+            (1.0 / 3.0, 0.333_333_333),
+            (-123_456.789_012_3, -123_456.789),
+            (0.0, 0.0),
+            (1.5e300, 1.5e300),
+        ] {
+            assert_eq!(short(value, &mut digits), kept);
+        }
     }
 
     #[test]

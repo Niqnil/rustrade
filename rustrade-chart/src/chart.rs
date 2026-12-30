@@ -7,7 +7,8 @@ use rustrade_instrument::instrument::InstrumentIndex;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-/// The most candles one view holds unless [`Chart::with_max_bars`] says otherwise.
+/// The most bars one view holds unless [`Chart::with_max_bars`] says otherwise, which also says
+/// what counts as one.
 ///
 /// About half a year of one-minute candles in a market that never closes. The browser holds all of
 /// the view on screen in memory: about 0.7 GB at this limit with three indicators, in Chrome.
@@ -48,7 +49,11 @@ impl<'a> Chart<'a> {
     ///
     /// They must be in the order they closed, no two within the same millisecond, and on the price
     /// scale the run traded at: candles adjusted for a later split do not line up with the fills
-    /// from before it. Give the same candles the strategy saw, or finer ones of the same period.
+    /// from before it. They need not be the ones the strategy saw. Longer ones make a smaller
+    /// chart, with more of the run's fills on each.
+    ///
+    /// Giving none is an error, [`ChartError::NoCandles`]. To draw an instrument from its fills and
+    /// samples alone, leave this call out.
     #[must_use]
     pub fn with_candles(
         mut self,
@@ -61,6 +66,10 @@ impl<'a> Chart<'a> {
     }
 
     /// Draw `indicator` on the chart of `instrument`, beside any given before.
+    ///
+    /// When the instrument has candles, every point must be within its chart, or
+    /// [`to_html`](Self::to_html) returns [`ChartError::IndicatorOutsideChart`]. An indicator
+    /// worked out from a longer history than the candles given has to be cut to theirs.
     #[must_use]
     pub fn with_indicator(mut self, instrument: InstrumentIndex, indicator: Indicator) -> Self {
         self.indicators
@@ -70,11 +79,20 @@ impl<'a> Chart<'a> {
         self
     }
 
-    /// The most candles, with fills and samples outside them, that one view may hold.
-    /// [`DEFAULT_MAX_BARS`] unless set.
+    /// The most bars one view may hold. [`DEFAULT_MAX_BARS`] unless set.
     ///
-    /// Above it, [`to_html`](Self::to_html) returns [`ChartError::TooManyBars`]. Raise it for a
-    /// machine with memory to spare, or draw fewer: a part of the run, or longer candles.
+    /// A bar is a candle, or an instant outside the candles at which the run filled an order or its
+    /// position was sampled. In a view without candles, every such instant is one, and so is every
+    /// point of an indicator. The total PnL's view never has candles: it has a bar for each instant
+    /// the PnL was sampled at.
+    ///
+    /// Above the limit, [`to_html`](Self::to_html) returns [`ChartError::TooManyBars`]. Either
+    /// raise it, for a machine with memory to spare, or draw fewer bars:
+    /// - **For any view,** record the run with
+    ///   [`RecordingOptions::with_interval`](rustrade::recording::RecordingOptions::with_interval),
+    ///   which samples less often.
+    /// - **For an instrument's view,** give longer candles over the whole run. This does nothing
+    ///   for the total's view.
     #[must_use]
     pub fn with_max_bars(self, max_bars: usize) -> Self {
         Self { max_bars, ..self }
@@ -86,7 +104,7 @@ impl<'a> Chart<'a> {
     ///
     /// See [`ChartError`]. A chart that would leave out something it was given is an error.
     pub fn to_html(&self) -> Result<String, ChartError> {
-        page::html(&self.title, &view::views(self)?)
+        page::html(&self.title, view::views(self)?)
     }
 }
 
@@ -105,7 +123,8 @@ impl Indicator {
     ///
     /// A point is drawn at the candle it falls in, as a fill is, and of several in one candle the
     /// latest. Leave a point out where the indicator has no value, as while it warms up: the line
-    /// joins the points on either side. Values are drawn to nine significant digits.
+    /// joins the points on either side. Values are drawn to nine significant digits. For an
+    /// instrument without candles, each point has a place of its own.
     pub fn new(
         name: impl Into<String>,
         panel: Panel,
@@ -119,7 +138,8 @@ impl Indicator {
         }
     }
 
-    /// Draw the line in `colour`, a CSS colour such as `#e91e63`. One is chosen unless set.
+    /// Draw the line in `colour`, any CSS colour, such as `#e91e63`. One is chosen unless set, or
+    /// when the browser does not know the one given.
     #[must_use]
     pub fn with_colour(self, colour: impl Into<String>) -> Self {
         Self {
@@ -130,6 +150,9 @@ impl Indicator {
 }
 
 /// Where an [`Indicator`] is drawn.
+///
+/// `#[non_exhaustive]`, so a place can be added without breaking a caller that matches on it.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Panel {
     /// Over the candles, on the price's scale.
@@ -154,16 +177,27 @@ pub enum ChartError {
     /// The recording has nothing to draw, and no candles were given.
     #[error("there is nothing to draw: no candles were given and the recording holds no activity")]
     Empty,
+    /// An instrument was given an empty set of candles, as when a query for them found none.
+    #[error("the candles given for {name} are an empty set")]
+    NoCandles {
+        /// The instrument.
+        instrument: InstrumentIndex,
+        /// The instrument, as its exchange names it.
+        name: String,
+    },
     /// The candles given for an instrument are not in the order of their close, or two close within
     /// one millisecond.
-    #[error(
-        "the candles of {instrument} are not in the order they closed, each at its own millisecond"
-    )]
+    #[error("the candle of {name} closing at {time} does not close after the one before it")]
     CandlesOutOfOrder {
+        /// The instrument.
+        instrument: InstrumentIndex,
         /// The instrument, as its exchange names it.
-        instrument: String,
+        name: String,
+        /// The close of the first candle out of order.
+        time: Timestamp,
     },
-    /// A view would hold more than [`Chart::with_max_bars`] allows.
+    /// A view would hold more than [`Chart::with_max_bars`] allows. That method says what counts as
+    /// a bar, and how to have fewer.
     #[error("the chart of {view} would hold {bars} bars, more than the limit of {limit}")]
     TooManyBars {
         /// The view, as the selector would name it.
@@ -174,30 +208,40 @@ pub enum ChartError {
         limit: usize,
     },
     /// An indicator has a point outside the time its instrument's chart covers.
-    #[error("the indicator {indicator} has a point at {time}, outside the chart of {instrument}")]
+    #[error("the indicator {indicator} has a point at {time}, outside the chart of {name}")]
     IndicatorOutsideChart {
         /// The indicator's name.
         indicator: String,
+        /// The instrument.
+        instrument: InstrumentIndex,
         /// The instrument, as its exchange names it.
-        instrument: String,
+        name: String,
         /// The point's time.
         time: Timestamp,
     },
     /// An indicator has a value that is not a finite number.
-    #[error("the indicator {indicator} has no finite value at {time}")]
+    #[error("the indicator {indicator} of {name} has no finite value at {time}")]
     IndicatorNotFinite {
         /// The indicator's name.
         indicator: String,
+        /// The instrument.
+        instrument: InstrumentIndex,
+        /// The instrument, as its exchange names it.
+        name: String,
         /// The point's time.
         time: Timestamp,
     },
     /// A value is too large for a browser to hold exactly: more than 15 digits before the point.
-    #[error("{value} is too large to draw")]
+    #[error("a value in the {series} of {view} is too large to draw: {value}")]
     ValueTooLarge {
+        /// The view, as the selector would name it.
+        view: String,
+        /// What the value is of, such as "candles" or "position".
+        series: &'static str,
         /// The value, or the largest in its series.
         value: Decimal,
     },
     /// The data could not be written as JSON.
     #[error("the chart's data could not be written: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(String),
 }

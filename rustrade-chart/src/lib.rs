@@ -23,7 +23,8 @@
 //! A [`Chart`] takes a [`Recording`](rustrade::recording::Recording), the candles to draw and any
 //! indicators, and [`to_html`](Chart::to_html) returns the file's content. The file needs no server
 //! and no network: the script that draws it and all its data are inside, and it forbids itself any
-//! request.
+//! request. The one way out of it is TradingView's logo on the chart, a link to their site.
+//! Followed from a file served by a web server, the link names that server and the file's path.
 //!
 //! ```no_run
 //! use rustrade::recording::Recording;
@@ -66,14 +67,20 @@
 //! candle are those at its close, and its drawdown is also the worst within it. A position opened
 //! and closed within one candle therefore shows in the fills and not in the position.
 //!
+//! A run recorded with an [interval](rustrade::recording::RecordingOptions::with_interval) has one
+//! sample for each, at the last instant in it that changed anything. On candles shorter than the
+//! interval, the position, PnL and drawdown therefore change once an interval, some candles after
+//! the fill that changed them.
+//!
 //! An instrument's view runs from its first candle, fill or sample to its last. What the total PnL
 //! did before and after is only in the view of the quote asset.
 //!
 //! # Large runs
 //!
-//! Nothing is thinned out: the file holds a value for every candle given. A view with more candles
-//! than [`Chart::with_max_bars`] allows is an error, never a shorter chart. The browser unpacks only
-//! the view on screen, so the limit is on each view, not on the file.
+//! Nothing is thinned out: the file holds a value for every candle given. A view with more bars
+//! than [`Chart::with_max_bars`] allows is an error, never a shorter chart, and that method says
+//! how to have fewer. The browser unpacks only the view on screen, so the limit is on each view,
+//! not on the file.
 //!
 //! When there are more candles than pixels, the browser merges neighbours to draw them, and shows
 //! them all again when zoomed in. Merged candles and drawdowns keep their extremes. A merged line,
@@ -90,7 +97,8 @@
 //! The file is drawn by [Lightweight Charts™](https://www.tradingview.com/lightweight-charts/),
 //! Copyright (c) TradingView, Inc., under the Apache License 2.0. This crate carries an unmodified
 //! copy, and each file it writes embeds it. Its licence asks for a notice and a link to TradingView
-//! where the chart is shown. The file has both, so leave them in if you change it.
+//! where the chart is shown, and for a copy of the licence. The file has all three, so leave them
+//! in if you change it.
 
 // Silence unused_crate_dependencies for a dev-dependency used only by the example and `tests/`.
 #[cfg(test)]
