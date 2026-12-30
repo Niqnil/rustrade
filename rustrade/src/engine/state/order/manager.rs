@@ -87,7 +87,7 @@ where
     /// - likewise behind a cancel in flight, though the order is not retired there: the cancel's
     ///   answer ends it.
     ///
-    /// While an amend is in flight nothing is adopted, since the amend's answer settles the
+    /// While an amend is in flight, behind a cancel or not, nothing is adopted, since the amend's answer settles the
     /// terms. The order is retired only once nothing is left of the greater of its quantity and
     /// the amend's, and a snapshot stating terms that match neither the order before the amend nor
     /// after it is reported as diverged.
@@ -120,11 +120,13 @@ where
     ///     `ExecutionManager`'s lookup to answer again;
     ///   - an error proving the order ended retires it;
     ///   - any other error refuses the cancel, and the order returns to where the cancel found it:
-    ///     [`Open`](rustrade_execution::order::state::Open) as last reported, or, when its open
-    ///     was unanswered,
-    ///     [`OpenInFlight`](rustrade_execution::order::state::OpenInFlight) with the open's own
-    ///     send time, so that answer still settles it. An order whose terms adopted
-    ///     behind the cancel left it nothing to fill is retired instead.
+    ///     [`Open`](rustrade_execution::order::state::Open) as last reported, or, when its open or
+    ///     an amend was unanswered,
+    ///     [`OpenInFlight`](rustrade_execution::order::state::OpenInFlight) or
+    ///     [`AmendInFlight`](rustrade_execution::order::state::AmendInFlight) with that request's
+    ///     own send time, so its answer still settles it. An order that reports or terms adopted
+    ///     behind the cancel left nothing to fill, of the greater of its quantity and an
+    ///     unanswered amend's, is retired instead.
     fn update_from_cancel_response<AssetKey>(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -135,13 +137,13 @@ where
     ///
     /// # Contract
     /// - `Ok(Amended)` commits the amended price, quantity and kind to an order with its amend in
-    ///   flight, or with a cancel sent since: a late answer behind a cancel still says what the
-    ///   order was while it rested. An
+    ///   flight, a cancel sent since or not: a late answer behind a cancel still says what the
+    ///   order was while it rested, and the order stays `CancelInFlight`. An
     ///   [`AmendInFlight`](rustrade_execution::order::state::AmendInFlight) order returns to
     ///   `Open`, carrying the identifier the venue now addresses it by. An order the amend left
     ///   with nothing to fill stops being tracked.
-    /// - `Ok(Amended)` is ignored for an `Open` order, which has no amend in flight, and for an
-    ///   answer about another venue order: one whose
+    /// - `Ok(Amended)` is ignored for an order with no amend in flight, `Open` or
+    ///   `CancelInFlight`, and for an answer about another venue order: one whose
     ///   [`previous_id`](rustrade_execution::order::amend::Amended::previous_id), or else whose
     ///   order's identifier, contradicts the identifier tracked
     ///   ([`VenueOrderId::contradicts`](rustrade_execution::order::id::VenueOrderId::contradicts)),
@@ -151,7 +153,8 @@ where
     ///   from, so a late report naming it is ignored, as for a replace the venue reports (see
     ///   "Orders replaced at the venue" on [`Orders`](super::Orders)).
     /// - A refusal or rejection returns an `AmendInFlight` order to `Open`, unchanged, or stops
-    ///   tracking it when fills while the amend was in flight left it nothing to fill.
+    ///   tracking it when fills while the amend was in flight left it nothing to fill. Behind a
+    ///   cancel, the order stays `CancelInFlight`, for the cancel's answer to settle.
     /// - An unknown outcome
     ///   ([`OrderError::is_outcome_unknown`](rustrade_execution::error::OrderError::is_outcome_unknown))
     ///   leaves the amend in flight: the `ExecutionManager` looks the order up and answers again.

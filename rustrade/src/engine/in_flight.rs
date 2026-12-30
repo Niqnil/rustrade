@@ -188,7 +188,9 @@ pub enum InFlightRequest {
     /// [`CancelInFlight`](rustrade_execution::order::state::CancelInFlight).
     Cancel,
     /// An amend: the order is
-    /// [`AmendInFlight`](rustrade_execution::order::state::AmendInFlight).
+    /// [`AmendInFlight`](rustrade_execution::order::state::AmendInFlight), or
+    /// [`CancelInFlight`](rustrade_execution::order::state::CancelInFlight) with a cancel sent
+    /// before its amend was answered, so that both requests await their answers.
     Amend,
 }
 
@@ -196,10 +198,10 @@ pub enum InFlightRequest {
 ///
 /// Emitted as [`EngineOutput::InFlightOverdue`](crate::engine::EngineOutput::InFlightOverdue), once per
 /// request, each timed from its own send. An order may have two requests in flight: a cancel sent
-/// before the order's open was answered leaves the open in flight too, so the open is flagged at
-/// its deadline even while the cancel awaits its answer, and the cancel at its own. A cancel
-/// refused before the open was answered returns the order to `OpenInFlight` with the open's own
-/// send time, so an open already flagged is not flagged again. A cancel resent while one is in
+/// before the order's open or amend was answered leaves that request in flight too, so it is
+/// flagged at its deadline even while the cancel awaits its answer, and the cancel at its own. A
+/// cancel refused before that answer returns the order to `OpenInFlight` or `AmendInFlight` with
+/// the request's own send time, so one already flagged is not flagged again. A cancel resent while one is in
 /// flight keeps the first one's send time. An open sent under a client order id the engine already
 /// tracks replaces that order, starting its time afresh. A restarted engine flags again, once, a
 /// request it restores already overdue. The engine leaves the order as it is; see the
@@ -251,9 +253,9 @@ pub struct InFlightOverdue<ExchangeKey = ExchangeIndex, InstrumentKey = Instrume
 /// # Once per request, without state on the order
 /// A check flags the requests whose deadline falls after the previous check and at or before now.
 /// One whose deadline fell at or before the previous check was flagged by it, so none is flagged
-/// twice, and nothing is stored on the order. An open still awaiting its answer under a cancel is
-/// checked against its own send, so a refused cancel that returns the order to `OpenInFlight`
-/// finds the open's deadline already checked. The watch lives on the `Engine`, not in
+/// twice, and nothing is stored on the order. An open or an amend still awaiting its answer under a
+/// cancel is checked against its own send, so a refused cancel that returns the order to
+/// `OpenInFlight` or `AmendInFlight` finds that request's deadline already checked. The watch lives on the `Engine`, not in
 /// `EngineState`, so a restored engine starts with no previous check, which is what flags an
 /// already-overdue order once more.
 ///
@@ -333,8 +335,8 @@ impl InFlightWatch {
     /// at most once, only to place an order the log lacks.
     ///
     /// Overdue orders are returned in instrument order, then by send time, client order id and
-    /// request (an open before its cancel when both share a send time), so a backtest's audit is
-    /// deterministic.
+    /// request (an open before its cancel, and a cancel before the amend it was sent behind, when
+    /// both share a send time), so a backtest's audit is deterministic.
     pub(crate) fn check<'a, InstrumentData: 'a>(
         &mut self,
         now: impl FnOnce() -> EngineInstant,
@@ -413,7 +415,8 @@ impl InFlightWatch {
 }
 
 /// The requests `state` awaits answers to, each with its send time: the order's own request, and,
-/// for a cancel sent before the order's open was answered, that open too, which is still in flight.
+/// for a cancel sent before the order's open or amend was answered, that request too, which is
+/// still in flight.
 ///
 /// An order whose cancel was recorded without its open's send time (state saved before
 /// [`CancelInFlight::open_sent`](rustrade_execution::order::state::CancelInFlight::open_sent)
@@ -425,11 +428,16 @@ fn requests_in_flight(state: &ActiveOrderState) -> [Option<(InFlightRequest, Tim
         }
         ActiveOrderState::CancelInFlight(cancel) => [
             Some((InFlightRequest::Cancel, cancel.time_sent)),
-            // An order the cancel carries was answered: it has no open in flight.
-            cancel
-                .open_sent
-                .filter(|_| cancel.order.is_none())
-                .map(|open_sent| (InFlightRequest::Open, open_sent)),
+            // An order the cancel carries was answered, so it has no open in flight, and only
+            // such an order can have an amend in flight.
+            match &cancel.order {
+                None => cancel
+                    .open_sent
+                    .map(|open_sent| (InFlightRequest::Open, open_sent)),
+                Some(_) => cancel
+                    .amend
+                    .map(|amend| (InFlightRequest::Amend, amend.time_sent)),
+            },
         ],
         ActiveOrderState::AmendInFlight(amend) => {
             [Some((InFlightRequest::Amend, amend.time_sent)), None]
@@ -447,8 +455,9 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_execution::order::{
         Order, OrderKind, TimeInForce,
+        amend::AmendPatch,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        state::{CancelInFlight, Open, OpenInFlight},
+        state::{AmendInFlight, CancelInFlight, Open, OpenInFlight, UnansweredAmend},
     };
     use rustrade_instrument::{
         Side, exchange::ExchangeId, index::IndexedInstruments,
@@ -705,6 +714,7 @@ mod tests {
                 order: None,
                 time_sent: at(0),
                 open_sent: None,
+                amend: None,
             }),
         );
 
@@ -819,6 +829,7 @@ mod tests {
                 order: None,
                 time_sent: at(secs),
                 open_sent: None,
+                amend: None,
             })
         };
         send_at(&mut state, &mut watch, 0, "a", cancel(0), instant(1_000));
@@ -844,6 +855,7 @@ mod tests {
             order: None,
             time_sent: at(secs),
             open_sent: open_secs.map(at),
+            amend: None,
         })
     }
 
@@ -957,6 +969,49 @@ mod tests {
         assert_eq!(overdue[0].request, InFlightRequest::Open);
     }
 
+    /// An order cancelled behind its unanswered amend awaits both answers: the amend is flagged at
+    /// its own deadline, and the cancel at the cancel's. A refused cancel returns the order to
+    /// awaiting the amend, which is not flagged again.
+    #[test]
+    fn an_amend_under_a_cancel_and_the_cancel_are_each_flagged_once() {
+        let (mut state, deadlines) = two_exchanges();
+        let mut watch = InFlightWatch::new(deadlines);
+        let working = Open::new(
+            VenueOrderId::Assigned(OrderId::new("venue")),
+            at(0),
+            dec!(0),
+        );
+        let patch = AmendPatch::default().with_price(dec!(1));
+        let amending =
+            ActiveOrderState::AmendInFlight(AmendInFlight::new(working.clone(), patch, at(0)));
+        send(&mut state, &mut watch, 0, "a", amending.clone());
+        send(
+            &mut state,
+            &mut watch,
+            0,
+            "a",
+            ActiveOrderState::CancelInFlight(CancelInFlight {
+                order: Some(working),
+                time_sent: at(5),
+                open_sent: None,
+                amend: Some(UnansweredAmend::new(patch, at(0))),
+            }),
+        );
+
+        assert!(check(&mut watch, &state, at(9)).is_empty());
+        assert_eq!(
+            check(&mut watch, &state, at(10)),
+            [("a".to_owned(), InFlightRequest::Amend)]
+        );
+        assert_eq!(
+            check(&mut watch, &state, at(15)),
+            [("a".to_owned(), InFlightRequest::Cancel)]
+        );
+
+        track(&mut state, 0, "a", amending);
+        assert!(check(&mut watch, &state, at(100)).is_empty());
+    }
+
     /// A cancel that kept no open's send time, as state saved before it was kept, or one of an
     /// order whose open was answered, awaits only its own answer.
     #[test]
@@ -972,6 +1027,7 @@ mod tests {
                 order: Some(working),
                 time_sent: at(5),
                 open_sent: Some(at(0)),
+                amend: None,
             }),
         ] {
             let (mut state, deadlines) = two_exchanges();

@@ -825,6 +825,7 @@ mod tests {
             Some(open),
             Timestamp::UNIX_EPOCH,
             None,
+            None,
         )));
         assert_eq!(cancelling.to_request_cancel(), None);
     }
