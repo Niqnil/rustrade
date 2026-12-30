@@ -280,11 +280,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     order awaited its id). The engine keeps the venue ids of the last 64 such orders of each
     instrument, in the new `InstrumentState::retired_without_position`.
   - Any other fill held is booked once no answer still to come can claim it, and counted. That can
-    be late when requests of an instrument overlap for long.
+    be late when requests of an instrument overlap for long. One naming the client order id of a
+    working order with a `PositionId` waits for the report that names its venue order id.
   - A fill still held when its instrument expires is logged at ERROR and counted on
     `TearSheet::fills_unallocated`.
   - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
-    before it loads with none.
+    as JSON before it loads with none.
 
 ## [0.26.0] - 2026-12-26
 

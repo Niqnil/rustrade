@@ -322,7 +322,8 @@ pub struct TearSheetGenerator {
     #[serde(default)]
     pub fills_forced: usize,
 
-    /// Settlement fills applied to no position. See [`TearSheet::fills_unallocated`].
+    /// Settlement fills, and fills still waiting at expiry, applied to no position.
+    /// See [`TearSheet::fills_unallocated`].
     #[serde(default)]
     pub fills_unallocated: usize,
 
