@@ -269,8 +269,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
   never came: one that had waited for the report that retired its order, one on an id its order was
   replaced from, and one of an order with an amend in flight. It is now booked under its order id
-  and counted on `TearSheet::fills_routed_by_fallback`. A fill that first arrives after such an
-  order has retired can still be lost this way.
+  and counted on `TearSheet::fills_routed_by_fallback`.
+- **A fill no order claims is booked, not lost, in `OmsMode::Hedging`** (`rustrade`, #1398). While
+  an order awaited its venue order id, a fill the engine could not place was held for it, and then
+  dropped by a later cancel's or amend's answer, or held for good. The position was wrong and no
+  counter said so. This took a late fill of an order that had ended with no `PositionId`, and any
+  fill of an order placed outside the engine.
+  - A late fill of an order that ended with no `PositionId` is booked as it arrives, under its order
+    id, and counted on `TearSheet::fills_routed_by_fallback` (it was `fills_unmatched` when no other
+    order awaited its id). The engine keeps the venue ids of the last 64 such orders of each
+    instrument, in the new `InstrumentState::retired_without_position`.
+  - Any other fill held is booked once no answer still to come can claim it, and counted. That can
+    be late when requests of an instrument overlap for long.
+  - A fill still held when its instrument expires is logged at ERROR and counted on
+    `TearSheet::fills_unallocated`.
+  - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
+    before it loads with none.
 
 ## [0.26.0] - 2026-12-26
 

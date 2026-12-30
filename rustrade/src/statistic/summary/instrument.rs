@@ -187,7 +187,9 @@ pub struct TearSheet<Interval> {
     #[serde(default)]
     pub fills_forced: usize,
 
-    /// Venue settlement fills, or parts of one, applied to no position — `OmsMode::Hedging` only.
+    /// Fills, or parts of one, applied to no position — `OmsMode::Hedging` only. Venue settlement
+    /// fills the engine could not place, and any fill still waiting to learn its order when the
+    /// instrument expired.
     ///
     /// A settlement fill, such as a liquidation or an option's expiry, exercise or assignment,
     /// matches none of this engine's orders, so in Hedging mode it reduces the one open position
@@ -442,7 +444,7 @@ impl TearSheetGenerator {
         self.fills_forced = self.fills_forced.saturating_add(1);
     }
 
-    /// Record a settlement fill, or the part of one, applied to no position. See
+    /// Record a fill, or the part of one, applied to no position. See
     /// [`TearSheet::fills_unallocated`].
     pub fn record_fill_unallocated(&mut self) {
         self.fills_unallocated = self.fills_unallocated.saturating_add(1);
