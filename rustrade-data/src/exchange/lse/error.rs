@@ -508,12 +508,12 @@ impl LseError {
             Self::Api { .. } => LseErrorKind::Api,
             Self::Io { .. } => LseErrorKind::Io,
 
-            // The caller's request or registry, not the provider's answer.
+            // The caller's request or registry, not the provider's answer. `Network` holds network
+            // options the client was set up with and cannot honour: the caller's configuration,
+            // refused before any request, unlike the transient `LseErrorKind::Network`.
             Self::InvalidInput { .. }
             | Self::UnsupportedInterval { .. }
             | Self::UnknownMarket(_)
-            // Network options the client was set up with and cannot honour: the caller's
-            // configuration, refused before any request, unlike the transient `Network` kind.
             | Self::Network(_)
             | Self::UnknownQuoteAsset { .. }
             | Self::UnknownInstrument { .. }

@@ -2,12 +2,13 @@
 //! [`ExpirySellOut`] for what the venue does, and when.
 
 use super::{
-    ExpirySellOut, FeePricing, Fill, InstrumentTerms, SellOutAffordability, SimulatedVenue,
-    intrinsic,
+    ExpirySellOut, FeePricing, Fill, InstrumentTerms, NetPosition, SellOutAffordability,
+    SimulatedVenue, intrinsic,
 };
 use crate::{
     UnindexedAccountEvent,
     fee::Liquidity,
+    margin::SpotMarginRegime,
     order::{id::StrategyId, state::EndReason},
     trade::{TimeSource, Trade, TradeOrigin},
 };
@@ -18,7 +19,10 @@ use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     instrument::{
-        kind::option::{OptionKind, OptionSettlement},
+        kind::{
+            InstrumentKind,
+            option::{OptionKind, OptionSettlement},
+        },
         name::InstrumentNameExchange,
     },
 };
@@ -85,7 +89,7 @@ impl SimulatedVenue {
             let budget = match budgets.get_mut(&asset) {
                 Some(budget) => budget,
                 None => {
-                    let budget = self.exercise_budget(&asset);
+                    let budget = self.exercise_budget(&asset, instruments);
                     budgets.entry(asset).or_insert(budget)
                 }
             };
@@ -109,15 +113,37 @@ impl SimulatedVenue {
 
     /// What the account has to exercise with in `asset`: its free balance, and, on a venue with
     /// spot margin, what the venue would lend for a buy (its leverage limit, and the asset's
-    /// borrow cap; nothing while a liquidation is under way).
-    fn exercise_budget(&self, asset: &AssetNameExchange) -> ExerciseBudget {
+    /// borrow cap; nothing while a liquidation is under way). A US stock margin account lends what
+    /// buying the stock beneath any call of `options` held long could borrow, the least of them,
+    /// since they share the budget. A put pays with shares the account has, and draws on no loan.
+    fn exercise_budget(
+        &self,
+        asset: &AssetNameExchange,
+        options: &[InstrumentNameExchange],
+    ) -> ExerciseBudget {
         let free = self.account.free(asset).max(Decimal::ZERO);
         let lendable = match self.spot_margin.as_ref() {
             Some(config) if !self.liquidation.under_way() => {
                 // A debt this venue cannot value could be any size, so it lends nothing more.
-                let room = self
-                    .leverage_room(config, asset, None)
-                    .unwrap_or(Decimal::ZERO);
+                let room = match config {
+                    SpotMarginRegime::Cross(config) => self.leverage_room(config, asset, None),
+                    SpotMarginRegime::UsEquity(config) => options
+                        .iter()
+                        .filter(|option| {
+                            self.positions
+                                .get(*option)
+                                .is_some_and(NetPosition::is_long)
+                        })
+                        .filter_map(|option| self.find_instrument_data(option).ok())
+                        .filter(|option| {
+                            matches!(&option.kind, InstrumentKind::Option(contract)
+                                if contract.kind == OptionKind::Call)
+                        })
+                        .map(|option| self.stock_room(config, &option.underlying.base, Side::Buy))
+                        .min()
+                        .flatten(),
+                }
+                .unwrap_or(Decimal::ZERO);
                 config
                     .max_borrow(asset)
                     .map_or(room, |cap| room.min(self.account.cap_room(asset, cap)))

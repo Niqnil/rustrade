@@ -104,16 +104,11 @@ fn bar(
         time_received: at(secs),
         exchange,
         instrument: InstrumentIndex::new(instrument),
-        kind: DataKind::Candle(Candle {
-            close_time: at(secs),
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(10)),
-            trade_count: Some(5),
-            spread: None,
-        }),
+        kind: DataKind::Candle(
+            Candle::new(at(secs), close, close, close, close)
+                .with_volume(Some(dec!(10)))
+                .with_trade_count(Some(5)),
+        ),
     }))
 }
 

@@ -5,7 +5,8 @@
 //! # Endpoints
 //!
 //! - [`AlpacaOptionsClient::fetch_contracts`]: `GET /v2/options/contracts` — discover available contracts
-//! - [`AlpacaOptionsClient::fetch_snapshots`]: `GET /v1beta1/options/snapshots` — chain snapshots with Greeks
+//! - [`AlpacaOptionsClient::fetch_snapshots`]: `GET /v1beta1/options/snapshots` — snapshots with Greeks of named contracts
+//! - [`AlpacaOptionsClient::fetch_chain_snapshots`]: `GET /v1beta1/options/snapshots/{underlying_symbol}` — snapshots with Greeks of a whole chain
 //!
 //! # Authentication
 //!
@@ -40,9 +41,9 @@
 //!
 //! # Testing Status
 //!
-//! **Tested locally, CI planned (free tier — paper trading allowed):**
+//! **Tested in CI against the real endpoints (free tier):**
 //! - Contract discovery via `fetch_contracts()`
-//! - Indicative feed (15-min delayed) via `fetch_snapshots()`
+//! - Indicative feed (15-min delayed) via `fetch_snapshots()` and `fetch_chain_snapshots()`
 //!
 //! **NOT tested (requires OPRA subscription via Algo Trader Plus):**
 //! - OPRA real-time feed — implemented but unverified against real endpoints

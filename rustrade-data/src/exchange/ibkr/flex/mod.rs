@@ -48,7 +48,7 @@ pub use corporate_action::{IbkrFlexCorporateAction, IbkrReorgType, parse_corpora
 
 use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str};
 use quick_xml::{Reader, events::Event};
-use rustrade_integration::protocol::network::NetworkOptions;
+use rustrade_integration::{error::message_with_causes, protocol::network::NetworkOptions};
 use serde::Deserialize;
 use smol_str::SmolStr;
 use std::{env, fmt, time::Duration};
@@ -721,7 +721,10 @@ fn parse_send_request_response(xml: &str) -> Result<SendRequestOk, IbkrFlexError
     }
 
     let resp: FlexStatementResponse = quick_xml::de::from_str(xml).map_err(|e| {
-        IbkrFlexError::Parse(format!("failed to parse Flex SendRequest response: {e}"))
+        IbkrFlexError::Parse(format!(
+            "failed to parse Flex SendRequest response: {}",
+            message_with_causes(&e)
+        ))
     })?;
 
     if resp.status.eq_ignore_ascii_case("Success") {
@@ -758,7 +761,8 @@ fn classify_get_statement(xml: &str) -> Result<GetStatementOutcome, IbkrFlexErro
         Some("FlexStatementResponse") => {
             let resp: FlexStatementResponse = quick_xml::de::from_str(xml).map_err(|e| {
                 IbkrFlexError::Parse(format!(
-                    "failed to parse Flex GetStatement status response: {e}"
+                    "failed to parse Flex GetStatement status response: {}",
+                    message_with_causes(&e)
                 ))
             })?;
             // "Generation in progress" always arrives as ErrorCode 1019 *with* Status=Warn per the
@@ -862,7 +866,8 @@ fn interpret_poll_response(
 /// scope, then bound the result to [`MAX_ERROR_BODY_BYTES`].
 ///
 /// A parse failure message embeds the deserialiser's own rendering of the offending input —
-/// quick-xml's `DeError::UnexpectedStart`, for instance, carries the raw tag bytes it choked on. A
+/// quick-xml's mismatched end tag, for instance, names both tags, one level down in the error's
+/// causes, which the parsers write into the message. A
 /// body that reflected the request line (a misconfigured proxy echoing `?t=<TOKEN>`) could
 /// therefore carry the credential into the stored error, which [`IbkrFlexError::HttpStatus`] is
 /// already protected against but this variant was not.
@@ -1036,7 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_request_is_the_source_and_no_message_in_the_chain_holds_the_token() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let request = reqwest::Client::new().get(format!("{url}/SendRequest?t=SECRET"));
         let error = request.send().await.unwrap_err();
         assert!(error.to_string().contains("SECRET"), "{error}");
@@ -1618,6 +1623,34 @@ mod tests {
                 assert!(message.contains("[REDACTED]"));
             }
             other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_message_says_what_is_wrong_with_the_xml_and_is_token_scrubbed() {
+        // The deserialiser's own message names only the kind of failure ("ill-formed XML"); the
+        // tags are in its cause. Every parser must report them, and scrub the token from them.
+        let token = "super-secret-token";
+        let status = format!("<FlexStatementResponse><{token}></FlexStatementResponse>");
+        let statement = format!("<FlexQueryResponse><{token}></FlexQueryResponse>");
+
+        let send = interpret_send_response(reqwest::StatusCode::OK, &status, token).err();
+        let poll = interpret_poll_response(reqwest::StatusCode::OK, &status, token).err();
+        let actions =
+            corporate_action::parse_corporate_actions_scrubbed(&statement, Some(token)).err();
+
+        for (error, found) in [
+            (send, "</FlexStatementResponse>"),
+            (poll, "</FlexStatementResponse>"),
+            (actions, "</FlexQueryResponse>"),
+        ] {
+            let Some(IbkrFlexError::Parse(message)) = error else {
+                panic!("expected Parse, got {error:?}");
+            };
+            assert!(message.starts_with("failed to parse Flex"), "{message}");
+            assert!(message.contains("</[REDACTED]>"), "{message}");
+            assert!(message.contains(found), "{message}");
+            assert!(!message.contains(token), "{message}");
         }
     }
 

@@ -13,7 +13,12 @@ use rustrade_data::{
     earnings::{EarningsProvider, ReleaseStatus, ReleaseTiming},
     exchange::sec_edgar::{Cik, CompanyTicker, SecEdgarClient, SecEdgarError},
 };
+use rustrade_instrument::{
+    calendar::{CalendarError, DailySession, Session, SessionCalendar, SessionDates},
+    zone,
+};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path, path_regex},
@@ -224,6 +229,113 @@ async fn each_period_gets_its_latest_results_8k_dated_by_its_acceptance() {
         releases[2].source.record_id.as_deref(),
         Some("0000001234-26-000008")
     );
+}
+
+/// The US regular session in `zone`, closing at 11:00 on 2026-04-22 (a synthetic early close).
+fn calendar(zone: jiff::tz::TimeZone) -> DailySession {
+    let time = |h, m| jiff::civil::time(h, m, 0, 0);
+    DailySession::new(time(9, 30), time(16, 0), zone)
+        .unwrap()
+        .with_dates(
+            SessionDates::new([], [date(2026, 4, 22)]).unwrap(),
+            Some(time(11, 0)),
+        )
+        .unwrap()
+}
+
+/// April's release, at 12:00 New York time, comes after that day's early close.
+#[tokio::test]
+async fn a_session_calendar_times_each_release_against_its_own_day() {
+    let server = MockServer::start().await;
+    mount_submissions(&server, submissions(&YEAR, json!([]), YEAR_ACCEPTED)).await;
+
+    let releases = client(&server)
+        .await
+        .with_session_calendar(Arc::new(calendar(zone::new_york().clone())))
+        .unwrap()
+        .earnings_releases(&[CIK], "XYZ", date(2026, 1, 1), date(2026, 12, 31))
+        .await
+        .unwrap();
+
+    let timings: Vec<_> = releases.iter().map(|r| (r.date, r.timing)).collect();
+    assert_eq!(
+        timings,
+        vec![
+            (date(2026, 1, 28), ReleaseTiming::AfterClose),
+            (date(2026, 4, 22), ReleaseTiming::AfterClose),
+            (date(2026, 7, 14), ReleaseTiming::BeforeOpen),
+        ]
+    );
+}
+
+/// A calendar that knows no date after June 2026.
+#[derive(Debug)]
+struct UntilJune(DailySession);
+
+impl SessionCalendar for UntilJune {
+    fn zone(&self) -> &jiff::tz::TimeZone {
+        self.0.zone()
+    }
+
+    fn session_on(&self, day: Date) -> Result<Option<Session>, CalendarError> {
+        if day > date(2026, 6, 30) {
+            return Err(CalendarError::out_of_range(day));
+        }
+        self.0.session_on(day)
+    }
+}
+
+/// A release the calendar cannot time fails the read rather than being timed by another rule; one
+/// outside the range does not.
+#[tokio::test]
+async fn a_release_the_calendar_cannot_time_fails_the_read() {
+    for (to, fails) in [(date(2026, 7, 14), true), (date(2026, 7, 13), false)] {
+        let server = MockServer::start().await;
+        mount_submissions(&server, submissions(&YEAR, json!([]), YEAR_ACCEPTED)).await;
+        let result = client(&server)
+            .await
+            .with_session_calendar(Arc::new(UntilJune(calendar(zone::new_york().clone()))))
+            .unwrap()
+            .earnings_releases(&[CIK], "XYZ", date(2026, 1, 1), to)
+            .await;
+        if !fails {
+            assert_eq!(result.unwrap().len(), 2);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(
+            error,
+            SecEdgarError::SessionCalendar {
+                accession_number: "0000001234-26-000008".to_owned(),
+                released_at: "2026-07-14T10:30:38Z".parse().unwrap(),
+                source: CalendarError::out_of_range(date(2026, 7, 14)),
+            }
+        );
+        assert!(!error.is_transient());
+    }
+}
+
+/// Releases are dated in New York, so a calendar in another zone is refused, one that agrees with
+/// it for half the year included. Another name for the same time is not.
+#[test]
+fn a_calendar_off_new_york_time_is_refused() {
+    let with_zone = |zone| {
+        SecEdgarClient::new(USER_AGENT)
+            .unwrap()
+            .with_session_calendar(Arc::new(calendar(zone)))
+    };
+    let named = |name| jiff::tz::TimeZone::get(name).unwrap();
+    let fixed = |hours| jiff::tz::TimeZone::fixed(jiff::tz::offset(hours));
+    for zone in [named("Europe/London"), fixed(-5), fixed(-4)] {
+        let refused = with_zone(zone.clone());
+        assert!(
+            matches!(refused, Err(SecEdgarError::InvalidInput { .. })),
+            "{zone:?}: {refused:?}"
+        );
+    }
+    for zone in [named("America/New_York"), named("US/Eastern")] {
+        assert!(with_zone(zone.clone()).is_ok(), "{zone:?}");
+    }
 }
 
 #[tokio::test]

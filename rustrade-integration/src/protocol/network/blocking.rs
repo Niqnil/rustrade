@@ -214,12 +214,8 @@ mod tests {
 
     #[test]
     fn a_refused_connection_names_the_address_and_the_local_address() {
-        // A port nothing listens on: bind one, note it, and close it.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_socket, address) = crate::test_refusing::refusing_addr();
+        let port = address.port();
         let options = NetworkOptions::default().with_local_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
         let error = options.connect_tcp_blocking("127.0.0.1", port).unwrap_err();

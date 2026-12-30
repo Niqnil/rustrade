@@ -40,7 +40,7 @@ use crate::exchange::lse::client::LseClient;
 use crate::exchange::lse::error::LseError;
 use crate::exchange::lse::market::{LseMarketCode, candle_interval_str};
 use crate::subscription::candle::{
-    Candle, CandleInterval, IntervalStep, close_time_from_open, open_time_from_close,
+    Candle, CandleInterval, IntervalStep, candle_period, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
@@ -602,6 +602,7 @@ impl CandleSeries {
             volume: row.volume,
             trade_count: row.trades,
             spread: None,
+            period: candle_period(row.open_time, close_time),
         })
     }
 }
@@ -623,6 +624,13 @@ impl LseClient {
     /// on the evening before the session date; crypto: midnight), so `close_time` lands a period
     /// after that first trade. Sessions are shorter than a day, so this is never before the session
     /// ends: a backtest sees a daily bar no earlier than its session's close, and sometimes later.
+    ///
+    /// If the day before a stock split traded, its daily bar therefore closes on the split's own
+    /// date, at [`split_event_instant`] or later, and a weekly or monthly bar can too, or later
+    /// still. In a backtest of such bars with unadjusted prices, stamp the split as that function's
+    /// "When to override" says for them.
+    ///
+    /// [`split_event_instant`]: rustrade_instrument::corporate_action::split_event_instant
     ///
     /// # Windows are aligned to whole periods
     /// The provider aggregates whatever window it is asked for, so a window cut mid-period would
@@ -1103,6 +1111,29 @@ mod tests {
             Err(LseError::UnexpectedCandleRange { .. }) => false,
             Err(other) => panic!("a range verdict expected, got {other}"),
         }
+    }
+
+    #[test]
+    fn an_accepted_row_is_a_candle_of_its_interval() {
+        let period_of = |interval, row: &CandleRow| {
+            CandleSeries::new("TEST", interval)
+                .accept(row, None)
+                .unwrap()
+                .period
+        };
+
+        assert_eq!(
+            period_of(CandleInterval::Min5, &bar(t("2026-11-20 15:00:00"), None)),
+            Some(std::time::Duration::from_secs(300))
+        );
+        // A day from its first trade, not from midnight.
+        assert_eq!(
+            period_of(
+                CandleInterval::Day1,
+                &bar(t("2026-11-17 22:04:00"), Some(d("2026-11-18")))
+            ),
+            Some(std::time::Duration::from_secs(86_400))
+        );
     }
 
     #[test]

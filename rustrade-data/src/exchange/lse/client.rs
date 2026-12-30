@@ -301,7 +301,7 @@ mod tests {
     /// A refused connection's error still says why once it is a `DataError`.
     #[tokio::test]
     async fn a_refused_connection_keeps_its_cause_in_the_message() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let client = LseClient::new("super-secret-key")
             .unwrap()
             .with_base_url(url);

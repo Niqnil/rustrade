@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     fee::{CompositeFeeModel, FeeBasis, FeeComponent},
-    fill::{BarShare, BarShareError, RestingFill, RestingLiquidity},
+    fill::{BarShare, BarShareError, QueueModel, RestingFill, RestingLiquidity},
     market::MarketTrade,
     market::VenuePriceBand,
     order::state::Filled,
@@ -1124,4 +1124,266 @@ fn an_amend_of_a_part_filled_order_applies_to_what_is_left_of_it() {
         (d("9240"), d("9240"))
     );
     assert_eq!(total(&venue, base()), d("18"));
+}
+
+/// A bar like [`bar`], of `seconds`.
+fn bar_of(seconds: u64, low: &str, volume: &str) -> MarketObservation {
+    MarketObservation::new(traded("100")).with_bar(Some(
+        MarketBar::new(d("100"), d("100"), d(low), d("100"))
+            .with_period(Duration::from_secs(seconds))
+            .with_volume(Some(d(volume))),
+    ))
+}
+
+/// A venue whose resting orders may take the whole of a bar's volume, with a buy of 50 at 98
+/// resting since `time(0)`.
+fn whole_volume_venue() -> SimulatedVenue {
+    let mut venue = venue_under(RestingFill::TradeThrough, capped("1"));
+    let _ = rest(&mut venue, "buy", Side::Buy, "50", "98");
+    venue
+}
+
+#[test]
+fn a_bar_that_repeats_prints_already_matched_fills_nothing() {
+    let mut venue = whole_volume_venue();
+    let prints = observe(&mut venue, print("97", "3"), time(10));
+    assert_eq!(fills(&prints), [fill("buy", "3", "98")]);
+
+    let repeat = observe(&mut venue, bar_of(60, "97", "3"), time(60));
+    assert_eq!(fills(&repeat), [], "the bar holds the print's own 3");
+
+    // The next bar with no print in it is the only record of its minute.
+    let alone = observe(&mut venue, bar_of(60, "97", "4"), time(120));
+    assert_eq!(fills(&alone), [fill("buy", "4", "98")]);
+}
+
+#[test]
+fn an_order_is_not_filled_by_a_bar_low_that_printed_before_it_arrived() {
+    for liquidity in [RestingLiquidity::Unlimited, capped("1")] {
+        let mut venue = venue_under(RestingFill::TradeThrough, liquidity);
+        let _ = observe(&mut venue, print("95", "3"), time(10));
+        let _ = observe(&mut venue, print("100", "1"), time(15));
+        advance(&mut venue, time(20));
+        let _ = rest(&mut venue, "late", Side::Buy, "1", "98");
+        let _ = observe(&mut venue, print("100", "1"), time(59));
+
+        let events = observe(&mut venue, bar_of(60, "95", "5"), time(60));
+        assert_eq!(fills(&events), []);
+    }
+}
+
+/// Whichever of the two closes is delivered first, the second's own trading is matched, once.
+#[test]
+fn a_coarse_bar_repeats_the_finer_bars_before_it_in_either_order_at_one_instant() {
+    for coarse_first in [false, true] {
+        let mut venue = whole_volume_venue();
+        let first = observe(&mut venue, bar_of(30, "97", "2"), time(30));
+        assert_eq!(fills(&first), [fill("buy", "2", "98")]);
+
+        let mut pair = [bar_of(30, "97", "5"), bar_of(60, "97", "7")];
+        if coarse_first {
+            pair.reverse();
+        }
+        let events = pair
+            .into_iter()
+            .flat_map(|bar| observe(&mut venue, bar, time(60)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fills(&events),
+            [fill("buy", "5", "98")],
+            "coarse first: {coarse_first}"
+        );
+    }
+}
+
+/// A coarse bar stands in for finer ones that are missing, and the finer ones after it count again.
+#[test]
+fn a_coarse_bar_is_matched_where_the_finer_data_has_a_hole() {
+    let mut venue = whole_volume_venue();
+    let _ = observe(&mut venue, bar_of(1, "99", "1"), time(60));
+    let hole = observe(&mut venue, bar_of(60, "97", "2"), time(120));
+    assert_eq!(fills(&hole), [fill("buy", "2", "98")]);
+
+    let resumed = observe(&mut venue, bar_of(1, "97", "4"), time(121));
+    assert_eq!(fills(&resumed), [fill("buy", "4", "98")]);
+}
+
+/// A bar cut short by its session keeps its nominal period, so the next one begins inside it.
+#[test]
+fn bars_of_one_period_that_overlap_by_label_are_all_matched() {
+    let mut venue = whole_volume_venue();
+    let _ = observe(&mut venue, bar_of(60, "97", "2"), time(60));
+    let next = observe(&mut venue, bar_of(60, "97", "3"), time(90));
+    assert_eq!(fills(&next), [fill("buy", "3", "98")]);
+
+    // An order placed as one bar closes is tested against the low of the next, though the next is
+    // labelled as beginning before it was placed.
+    let _ = rest(&mut venue, "at-close", Side::Buy, "1", "99");
+    let after = observe(&mut venue, bar_of(60, "98.5", "9"), time(120));
+    assert_eq!(fills(&after), [fill("at-close", "1", "99")]);
+}
+
+/// A bar of `days`, as [`bar_of`].
+fn bar_of_days(days: u64, low: &str, volume: &str) -> MarketObservation {
+    bar_of(days * 86_400, low, volume)
+}
+
+/// Months, quarters and years vary in length, so bars of one such feed are not told apart by it.
+/// Labelled from its first trade, each begins inside the one before.
+#[test]
+fn calendar_bars_of_one_feed_that_overlap_by_label_are_all_matched() {
+    const DAY: i64 = 86_400;
+    for (first, second) in [(31, 28), (28, 31), (92, 90), (366, 365)] {
+        let mut venue = whole_volume_venue();
+        let _ = observe(&mut venue, bar_of_days(first, "97", "2"), time(400 * DAY));
+        let closes = time((400 + i64::try_from(second).unwrap() - 1) * DAY);
+        let next = observe(&mut venue, bar_of_days(second, "97", "3"), closes);
+        assert_eq!(
+            fills(&next),
+            [fill("buy", "3", "98")],
+            "{first} then {second} days"
+        );
+
+        // An order placed as the first closed counts the second's low.
+        let mut venue = venue_under(RestingFill::TradeThrough, capped("1"));
+        let _ = observe(&mut venue, bar_of_days(first, "99", "2"), time(400 * DAY));
+        let _ = rest(&mut venue, "at-close", Side::Buy, "1", "98");
+        let next = observe(&mut venue, bar_of_days(second, "97", "3"), closes);
+        assert_eq!(fills(&next), [fill("at-close", "1", "98")]);
+    }
+}
+
+#[test]
+fn periods_are_of_one_timeframe_if_equal_or_as_far_apart_as_months_are() {
+    let days = |days: u64| Duration::from_secs(days * 86_400);
+    let same = |a, b| {
+        assert_eq!(same_timeframe(a, b), same_timeframe(b, a), "{a:?}, {b:?}");
+        same_timeframe(a, b)
+    };
+    assert!(same(MINUTE, MINUTE));
+    assert!(!same(MINUTE, Duration::from_secs(59)));
+    assert!(same(days(28), days(31)));
+    assert!(!same(days(27), days(28)), "no month is so short");
+    assert!(!same(days(28), days(32)), "no two months differ so much");
+    assert!(!same(days(31), days(90)));
+}
+
+/// A bar holds its opening instant, so the print stamped there is one of its own, while the bar
+/// that ended there is not.
+#[test]
+fn a_print_at_a_bars_opening_instant_is_in_that_bar() {
+    let mut venue = whole_volume_venue();
+    let prints = observe(&mut venue, print("97", "3"), time(60));
+    assert_eq!(fills(&prints), [fill("buy", "3", "98")]);
+    let repeat = observe(&mut venue, bar_of(60, "97", "3"), time(120));
+    assert_eq!(fills(&repeat), []);
+}
+
+/// A bar delivered again is known by its instant as its caller gave it, whatever instant the
+/// venue has reached since.
+#[test]
+fn a_bar_delivered_twice_is_matched_once() {
+    let mut venue = whole_volume_venue();
+    let _ = observe(&mut venue, bar_of(1, "99", "1"), time(59));
+    let _ = observe(&mut venue, bar_of(60, "97", "7"), time(60));
+    let first = observe(&mut venue, bar_of(1, "97", "3"), time(60));
+    assert_eq!(fills(&first), [fill("buy", "3", "98")]);
+    let again = observe(&mut venue, bar_of(1, "97", "3"), time(60));
+    assert_eq!(fills(&again), []);
+}
+
+#[test]
+fn a_bar_delivered_again_after_the_venue_moved_on_is_matched_once() {
+    let mut venue = whole_volume_venue();
+    let first = observe(&mut venue, bar_of(60, "97", "3"), time(60));
+    assert_eq!(fills(&first), [fill("buy", "3", "98")]);
+    advance(&mut venue, time(61));
+    let again = observe(&mut venue, bar_of(60, "97", "3"), time(60));
+    assert_eq!(fills(&again), []);
+
+    // The next bar trades just the same, and is not the last one again.
+    let next = observe(&mut venue, bar_of(60, "97", "3"), time(120));
+    assert_eq!(fills(&next), [fill("buy", "3", "98")]);
+}
+
+/// Bars that arrive after the venue has moved past them are all taken at the instant it reached,
+/// which does not make the second a repeat of the first.
+#[test]
+fn late_bars_taken_at_one_instant_are_all_matched() {
+    // By their own instants, then by what they hold, as a stopped clock would stamp them.
+    for closes in [[60, 120], [120, 120]] {
+        let mut venue = whole_volume_venue();
+        advance(&mut venue, time(200));
+        let _ = observe(&mut venue, bar_of(60, "99", "1"), time(closes[0]));
+        let second = observe(&mut venue, bar_of(60, "97", "3"), time(closes[1]));
+        assert_eq!(fills(&second), [fill("buy", "3", "98")], "{closes:?}");
+    }
+}
+
+/// The close of a bar left out is still the last price traded, which an order at rest is judged
+/// against on a feed with no book, unless a cap needs to know how much traded there.
+#[test]
+fn a_bar_left_out_still_fills_an_order_its_close_reached() {
+    let left_out = |close: &str| {
+        MarketObservation::new(traded(close)).with_bar(Some(
+            MarketBar::new(d("100"), d("100"), d("95"), d(close)).with_period(MINUTE),
+        ))
+    };
+    for (liquidity, close, expected) in [
+        (
+            RestingLiquidity::Unlimited,
+            "95",
+            vec![fill("buy", "1", "98")],
+        ),
+        (RestingLiquidity::Unlimited, "100", vec![]),
+        (capped("1"), "95", vec![]),
+    ] {
+        let mut venue = venue_under(RestingFill::TradeThrough, liquidity);
+        let _ = rest(&mut venue, "buy", Side::Buy, "1", "98");
+        let _ = observe(&mut venue, print("100", "1"), time(10));
+        let events = observe(&mut venue, left_out(close), time(60));
+        assert_eq!(fills(&events), expected, "{liquidity:?}, close {close}");
+    }
+}
+
+/// With no period there is no telling what the bar repeats, so it is matched as before.
+#[test]
+fn a_bar_with_no_period_is_matched_beside_prints() {
+    let mut venue = whole_volume_venue();
+    let _ = observe(&mut venue, print("97", "3"), time(10));
+    let unsaid = MarketObservation::new(traded("100")).with_bar(Some(
+        MarketBar::new(d("100"), d("100"), d("97"), d("100")).with_volume(Some(d("3"))),
+    ));
+    assert_eq!(
+        fills(&observe(&mut venue, unsaid, time(60))),
+        [fill("buy", "3", "98")]
+    );
+}
+
+/// Beside a book a print reaches no order unless the queue is modelled, so there a bar repeats
+/// nothing that was matched.
+#[test]
+fn a_print_beside_a_book_is_matched_trading_only_where_the_queue_is_modelled() {
+    let beside_a_book = |observation: MarketObservation| MarketObservation {
+        snapshot: MarketSnapshot {
+            best_bid: Some(d("99")),
+            best_ask: Some(d("101")),
+            last_price: Some(d("100")),
+        },
+        ..observation
+    };
+    for (queue, expected) in [
+        (QueueModel::Ignored, vec![fill("buy", "3", "98")]),
+        (QueueModel::Displayed, vec![]),
+    ] {
+        let mut venue = venue_with(
+            spot_config("10", "10000", FeeModelConfig::default()).with_resting_queue(queue),
+            RestingFill::TradeThrough,
+            capped("1"),
+        );
+        let _ = rest(&mut venue, "buy", Side::Buy, "50", "98");
+        let _ = observe(&mut venue, beside_a_book(print("97", "3")), time(10));
+        let events = observe(&mut venue, beside_a_book(bar_of(60, "97", "3")), time(60));
+        assert_eq!(fills(&events), expected, "{queue:?}");
+    }
 }

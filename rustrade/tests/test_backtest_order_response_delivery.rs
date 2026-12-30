@@ -337,10 +337,9 @@ fn args_constant()
     .trading_state(TradingState::Enabled)
     .build();
 
-    Arc::new(BacktestArgsConstant {
+    Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
-        executions: vec![ExecutionConfig::Mock(MockExecutionConfig::new(
+        vec![ExecutionConfig::Mock(MockExecutionConfig::new(
             EXCHANGE,
             AccountSnapshot {
                 exchange: EXCHANGE,
@@ -350,11 +349,10 @@ fn args_constant()
             // Zero: nothing here depends on the mock exchange's wall-clock latency model.
             rustrade_execution::client::mock::VenueLatency::ZERO,
         ))],
-        market_data: MarketDataInMemory::new(Arc::new(market_events)),
-        summary_interval: Daily,
+        MarketDataInMemory::new(Arc::new(market_events)),
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    })
+    ))
 }
 
 fn args_dynamic<S>(

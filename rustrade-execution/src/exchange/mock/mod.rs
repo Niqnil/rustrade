@@ -529,6 +529,7 @@ impl MockExchange {
                 instrument,
                 kind,
                 policy,
+                on_applied,
             } => {
                 // At the instant the request is booked, which the caller times as the action's
                 // effective instant: a time of its own could move the venue's clock past it.
@@ -536,6 +537,11 @@ impl MockExchange {
                 let outcome =
                     self.venue
                         .apply_corporate_action(&id, &instrument, &kind, policy, now);
+                if outcome.response == CorporateActionResponse::Applied
+                    && let Some(on_applied) = on_applied
+                {
+                    on_applied.call();
+                }
                 emit.respond(outcome.events, response_tx, outcome.response);
             }
             MockExchangeRequestKind::OpenOrder {
@@ -2410,6 +2416,7 @@ mod tests {
                 instrument_name(),
                 split,
                 SplitRoundingPolicy::Fractional,
+                None,
             )
             .await
         }
@@ -2432,6 +2439,56 @@ mod tests {
         assert_eq!(
             send(&paper.request_tx).await.unwrap(),
             CorporateActionResponse::AlreadyApplied
+        );
+        paper.stop().await;
+    }
+
+    /// The hook of a corporate action is called as the venue books it, a `from_venue` leg ahead of
+    /// the answer, and not at all for one the venue does not apply.
+    #[tokio::test(start_paused = true)]
+    async fn a_corporate_action_s_hook_is_called_as_the_venue_applies_it() {
+        use crate::exchange::mock::request::OnApplied;
+        use rustrade_instrument::corporate_action::{
+            CorporateActionKind, SplitRatio, SplitRoundingPolicy,
+        };
+
+        let mut config = spot_config("0", "100000", FeeModelConfig::default());
+        config.latency = VenueLatency {
+            to_venue: Duration::from_millis(100),
+            from_venue: Duration::from_millis(1_000),
+        };
+        let paper = Paper::start(config);
+        let send = async || {
+            let sent = tokio::time::Instant::now();
+            let (response_tx, response_rx) = oneshot::channel();
+            let (called_tx, called_rx) = oneshot::channel();
+            paper
+                .request_tx
+                .send(MockExchangeRequest::corporate_action(
+                    paper.start,
+                    response_tx,
+                    "split".into(),
+                    instrument_name(),
+                    CorporateActionKind::StockSplit {
+                        ratio: SplitRatio::new(d("2")).unwrap(),
+                    },
+                    SplitRoundingPolicy::Fractional,
+                    Some(OnApplied::new(move || {
+                        let _ = called_tx.send(sent.elapsed().as_millis());
+                    })),
+                ))
+                .unwrap();
+            let response = response_rx.await.unwrap();
+            (response, called_rx.await.ok(), sent.elapsed().as_millis())
+        };
+
+        assert_eq!(
+            send().await,
+            (CorporateActionResponse::Applied, Some(100), 1_100)
+        );
+        assert_eq!(
+            send().await,
+            (CorporateActionResponse::AlreadyApplied, None, 1_100)
         );
         paper.stop().await;
     }

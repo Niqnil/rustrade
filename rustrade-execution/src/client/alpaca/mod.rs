@@ -8582,9 +8582,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_refused_account_stream_connection_says_so() {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            drop(listener);
+            let (_socket, address) = crate::client::test_refusing::refusing_addr();
             let refusal = std::net::TcpStream::connect(address).unwrap_err();
             let mut config = config_with(NetworkOptions::default());
             config.ws_url_override = Some(format!("ws://{address}"));

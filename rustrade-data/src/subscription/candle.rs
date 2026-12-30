@@ -1,8 +1,9 @@
 use super::SubscriptionKind;
 use jiff::{SignedDuration, Span, Timestamp, tz::Offset};
 use rust_decimal::Decimal;
+use rustrade_instrument::corporate_action::SplitRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 use thiserror::Error;
 
 /// [`Subscription`](super::Subscription) [`SubscriptionKind`] that yields [`Candle`]
@@ -66,7 +67,91 @@ mod tests {
             volume: Some(volume),
             trade_count: Some(trade_count),
             spread: None,
+            period: None,
         }
+    }
+
+    #[test]
+    fn a_candle_after_a_split_divides_its_prices_and_multiplies_its_volume() {
+        let ratio = |ratio| SplitRatio::new(ratio).unwrap();
+        let before = bar(
+            "2026-01-05T14:31:00Z",
+            dec!(100),
+            dec!(104),
+            dec!(98),
+            dec!(102),
+            dec!(50),
+            7,
+        )
+        .with_spread(Some(dec!(1)))
+        .with_period(Some(Duration::from_secs(60)));
+
+        let after = bar(
+            "2026-01-05T14:31:00Z",
+            dec!(50),
+            dec!(52),
+            dec!(49),
+            dec!(51),
+            dec!(100),
+            7,
+        )
+        .with_spread(Some(dec!(0.5)))
+        .with_period(Some(Duration::from_secs(60)));
+        assert_eq!(before.after_split(ratio(dec!(2))), Some(after));
+
+        let unknown = before.with_volume(None).with_spread(None);
+        assert_eq!(
+            unknown.after_split(ratio(dec!(2))),
+            Some(after.with_volume(None).with_spread(None))
+        );
+
+        // The prices overflow, then only the volume does.
+        assert_eq!(before.after_split(ratio(Decimal::new(1, 28))), None);
+        assert_eq!(before.after_split(ratio(Decimal::MAX)), None);
+    }
+
+    /// `candles`, each of `seconds`.
+    fn lasting(seconds: u64, candles: Vec<Candle>) -> Vec<Candle> {
+        candles
+            .into_iter()
+            .map(|candle| Candle {
+                period: Some(Duration::from_secs(seconds)),
+                ..candle
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_candle_period_runs_from_open_to_close_and_is_none_unless_the_close_is_later() {
+        let (open, close) = (dt("2024-01-15T12:00:00Z"), dt("2024-01-15T12:01:00Z"));
+        assert_eq!(candle_period(open, close), Some(Duration::from_secs(60)));
+        assert_eq!(candle_period(open, open), None);
+        assert_eq!(candle_period(close, open), None);
+    }
+
+    /// A candle stored before the field existed has no `period` key.
+    #[test]
+    fn a_stored_candle_with_no_period_loads_as_unknown_and_a_known_one_round_trips() {
+        let mut candle = bar(
+            "2024-01-15T12:01:00Z",
+            dec!(10),
+            dec!(12),
+            dec!(9),
+            dec!(11),
+            dec!(1),
+            5,
+        );
+        candle.period = Some(Duration::from_secs(60));
+        let mut stored = serde_json::to_value(candle).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Candle>(stored.clone()).unwrap(),
+            candle
+        );
+        stored.as_object_mut().unwrap().remove("period").unwrap();
+        assert_eq!(
+            serde_json::from_value::<Candle>(stored).unwrap().period,
+            None
+        );
     }
 
     /// A spread is measured at the close, so a bucket takes its last candle's, unknown included.
@@ -424,15 +509,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![bar(
-                "2024-01-15T12:00:03Z",
-                dec!(10),
-                dec!(16),
-                dec!(9),
-                dec!(15),
-                dec!(6),
-                10
-            )]
+            lasting(
+                3,
+                vec![bar(
+                    "2024-01-15T12:00:03Z",
+                    dec!(10),
+                    dec!(16),
+                    dec!(9),
+                    dec!(15),
+                    dec!(6),
+                    10
+                )]
+            )
         );
     }
 
@@ -502,26 +590,29 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![
-                bar(
-                    "2024-01-15T12:00:03Z",
-                    dec!(10),
-                    dec!(16),
-                    dec!(9),
-                    dec!(15),
-                    dec!(6),
-                    6
-                ),
-                bar(
-                    "2024-01-15T12:00:06Z",
-                    dec!(15),
-                    dec!(19),
-                    dec!(12),
-                    dec!(13),
-                    dec!(15),
-                    15
-                ),
-            ]
+            lasting(
+                3,
+                vec![
+                    bar(
+                        "2024-01-15T12:00:03Z",
+                        dec!(10),
+                        dec!(16),
+                        dec!(9),
+                        dec!(15),
+                        dec!(6),
+                        6
+                    ),
+                    bar(
+                        "2024-01-15T12:00:06Z",
+                        dec!(15),
+                        dec!(19),
+                        dec!(12),
+                        dec!(13),
+                        dec!(15),
+                        15
+                    ),
+                ]
+            )
         );
     }
 
@@ -597,15 +688,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![bar(
-                "2024-01-15T12:00:03Z",
-                dec!(10),
-                dec!(12),
-                dec!(9),
-                dec!(11),
-                dec!(5),
-                4
-            )]
+            lasting(
+                3,
+                vec![bar(
+                    "2024-01-15T12:00:03Z",
+                    dec!(10),
+                    dec!(12),
+                    dec!(9),
+                    dec!(11),
+                    dec!(5),
+                    4
+                )]
+            )
         );
     }
 
@@ -641,26 +735,29 @@ mod tests {
         // No synthetic bars for the empty buckets: gap policy is the caller's.
         assert_eq!(
             out,
-            vec![
-                bar(
-                    "2024-01-15T12:00:03Z",
-                    dec!(10),
-                    dec!(12),
-                    dec!(9),
-                    dec!(11),
-                    dec!(1),
-                    1
-                ),
-                bar(
-                    "2024-01-15T12:00:12Z",
-                    dec!(20),
-                    dec!(22),
-                    dec!(19),
-                    dec!(21),
-                    dec!(2),
-                    2
-                ),
-            ]
+            lasting(
+                3,
+                vec![
+                    bar(
+                        "2024-01-15T12:00:03Z",
+                        dec!(10),
+                        dec!(12),
+                        dec!(9),
+                        dec!(11),
+                        dec!(1),
+                        1
+                    ),
+                    bar(
+                        "2024-01-15T12:00:12Z",
+                        dec!(20),
+                        dec!(22),
+                        dec!(19),
+                        dec!(21),
+                        dec!(2),
+                        2
+                    ),
+                ]
+            )
         );
     }
 
@@ -773,6 +870,7 @@ mod tests {
             volume: Some(dec!(1)),
             trade_count: Some(1),
             spread: None,
+            period: None,
         }];
         assert_eq!(
             aggregate_candles(&bars, SignedDuration::from_millis(1), target).unwrap_err(),
@@ -793,6 +891,7 @@ mod tests {
                 volume: Some(Decimal::from(2)),
                 trade_count: Some(3),
                 spread: None,
+                period: None,
             })
             .collect::<Vec<_>>();
         let out = aggregate_candles(
@@ -804,16 +903,20 @@ mod tests {
         // Exactly the fields a native 1m candle over the same trades carries.
         assert_eq!(
             out,
-            vec![Candle {
-                close_time: dt("2024-01-15T12:01:00Z"),
-                open: Decimal::from(100),
-                high: Decimal::from(164),
-                low: Decimal::from(95),
-                close: Decimal::from(160),
-                volume: Some(Decimal::from(120)),
-                trade_count: Some(180),
-                spread: None,
-            }]
+            lasting(
+                60,
+                vec![Candle {
+                    close_time: dt("2024-01-15T12:01:00Z"),
+                    open: Decimal::from(100),
+                    high: Decimal::from(164),
+                    low: Decimal::from(95),
+                    close: Decimal::from(160),
+                    volume: Some(Decimal::from(120)),
+                    trade_count: Some(180),
+                    spread: None,
+                    period: None,
+                }]
+            )
         );
     }
 
@@ -832,6 +935,7 @@ mod tests {
             volume: v,
             trade_count: n,
             spread: None,
+            period: None,
         };
         let bars = [
             cell("2024-01-15T12:00:01Z", Some(dec!(1)), Some(1)),
@@ -932,15 +1036,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![bar(
-                "2024-01-15T12:00:03Z",
-                dec!(90),
-                dec!(101),
-                dec!(90),
-                dec!(100.5),
-                dec!(10),
-                7
-            )]
+            lasting(
+                3,
+                vec![bar(
+                    "2024-01-15T12:00:03Z",
+                    dec!(90),
+                    dec!(101),
+                    dec!(90),
+                    dec!(100.5),
+                    dec!(10),
+                    7
+                )]
+            )
         );
     }
 
@@ -984,15 +1091,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![bar(
-                "2024-01-15T12:00:03Z",
-                dec!(50),
-                dec!(50),
-                dec!(50),
-                dec!(50),
-                dec!(0),
-                0
-            )]
+            lasting(
+                3,
+                vec![bar(
+                    "2024-01-15T12:00:03Z",
+                    dec!(50),
+                    dec!(50),
+                    dec!(50),
+                    dec!(50),
+                    dec!(0),
+                    0
+                )]
+            )
         );
     }
 
@@ -1051,6 +1161,7 @@ mod tests {
             volume: Some(dec!(1)),
             trade_count: Some(1),
             spread: None,
+            period: None,
         }];
         assert_eq!(
             aggregate_candles(
@@ -1079,6 +1190,7 @@ mod tests {
             volume: Some(dec!(1)),
             trade_count: Some(1),
             spread: None,
+            period: None,
         }];
         assert_eq!(
             aggregate_candles(&bars, base, SignedDuration::from_hours(72)).unwrap_err(),
@@ -1108,15 +1220,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![bar(
-                "1970-01-01T00:00:00Z",
-                dec!(10),
-                dec!(12),
-                dec!(9),
-                dec!(11),
-                dec!(1),
-                1
-            )]
+            lasting(
+                3,
+                vec![bar(
+                    "1970-01-01T00:00:00Z",
+                    dec!(10),
+                    dec!(12),
+                    dec!(9),
+                    dec!(11),
+                    dec!(1),
+                    1
+                )]
+            )
         );
     }
 
@@ -1175,7 +1290,7 @@ mod tests {
             SignedDuration::from_secs(1),
         )
         .unwrap();
-        assert_eq!(out, bars.to_vec());
+        assert_eq!(out, lasting(1, bars.to_vec()));
     }
 
     /// Pins the serde contract documented on [`Candle::volume`].
@@ -1214,11 +1329,60 @@ mod tests {
             volume: None,
             trade_count: None,
             spread: None,
+            period: None,
         };
         let encoded = serde_json::to_value(unknown).unwrap();
         assert_eq!(encoded["volume"], serde_json::Value::Null);
         assert_eq!(encoded["trade_count"], serde_json::Value::Null);
         assert_eq!(serde_json::from_value::<Candle>(encoded).unwrap(), unknown);
+    }
+
+    /// Each value lands in its own field, and `new` leaves the rest unknown.
+    #[test]
+    fn a_candle_is_built_from_its_prices_and_the_facts_given() {
+        let candle = Candle::new(
+            dt("2024-01-15T12:00:00Z"),
+            dec!(10),
+            dec!(12),
+            dec!(9),
+            dec!(11),
+        );
+        let bare = Candle {
+            close_time: dt("2024-01-15T12:00:00Z"),
+            open: dec!(10),
+            high: dec!(12),
+            low: dec!(9),
+            close: dec!(11),
+            volume: None,
+            trade_count: None,
+            spread: None,
+            period: None,
+        };
+        assert_eq!(candle, bare);
+
+        let period = Some(Duration::from_secs(60));
+        let full = candle
+            .with_volume(Some(dec!(5)))
+            .with_trade_count(Some(3))
+            .with_spread(Some(dec!(0.5)))
+            .with_period(period);
+        assert_eq!(
+            full,
+            Candle {
+                volume: Some(dec!(5)),
+                trade_count: Some(3),
+                spread: Some(dec!(0.5)),
+                period,
+                ..bare
+            }
+        );
+        assert_eq!(
+            full.with_volume(None)
+                .with_trade_count(None)
+                .with_spread(None)
+                .with_period(None),
+            bare
+        );
     }
 }
 
@@ -1253,9 +1417,8 @@ mod tests {
 ///   aligned, so clamping never arises in practice, but it is part of the
 ///   contract for callers computing boundaries from arbitrary instants.
 ///
-/// `Candle` deliberately carries **neither `open_time` nor `interval`** — recover
-/// them from the originating fetch request / subscription resolution
-/// (`open_time ≡ close_time − interval`). Range-computing producers derive
+/// `Candle` carries no `open_time`: where its [`period`](Candle::period) is known,
+/// `open_time ≡ close_time − period`. Range-computing producers derive
 /// `close_time` through [`close_time_from_open`] so the boundary is defined in
 /// exactly one place (the Massive WS path uses the venue-supplied boundary
 /// directly — see [`close_time_from_open`] for the full producer list).
@@ -1269,6 +1432,27 @@ mod tests {
 /// lookahead (see that field's contract). The library's own candle producers
 /// already do this.
 ///
+/// # Building one
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new) and the `with_*` methods, and end a
+/// pattern that names its fields with `..`. The fields stay public to read and assign.
+///
+/// ```
+/// use rust_decimal::Decimal;
+/// use rustrade_data::subscription::candle::{Candle, candle_period};
+///
+/// let open_time = "2026-01-05T14:30:00Z".parse().unwrap();
+/// let close_time = "2026-01-05T14:31:00Z".parse().unwrap();
+/// let [open, high, low, close] = [100, 103, 99, 102].map(Decimal::from);
+///
+/// let candle = Candle::new(close_time, open, high, low, close)
+///     .with_volume(Some(Decimal::from(250)))
+///     .with_period(candle_period(open_time, close_time));
+///
+/// assert_eq!(candle.high, high);
+/// assert_eq!(candle.trade_count, None);
+/// ```
+#[non_exhaustive]
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Deserialize, Serialize)]
 pub struct Candle {
     pub close_time: Timestamp,
@@ -1336,6 +1520,120 @@ pub struct Candle {
     /// existed still loads. `None` serialises as `"spread": null`, as for
     /// [`volume`](Self::volume).
     pub spread: Option<Decimal>,
+    /// How long the candle's nominal period lasted, ending at
+    /// [`close_time`](Self::close_time), or `None` when neither the feed nor the caller says.
+    ///
+    /// It says when the candle began, and so lets a consumer fed several timeframes of one
+    /// instrument tell them apart. A timeframe of whole months has no single period, since months
+    /// last 28 to 31 days. Every producer in this library sets it,
+    /// and [`aggregate_candles`] sets it to its target. Build it with [`candle_period`] from the
+    /// open and close instants.
+    ///
+    /// It is nominal: the interval asked for, from the candle's open. A venue that cuts a candle
+    /// short, as an hourly candle that opens at 09:30 and is followed by one that opens at 10:00,
+    /// still gives it the whole interval, so two consecutive candles of one feed can overlap by
+    /// this measure.
+    ///
+    /// # Serde contract
+    ///
+    /// An absent `period` key deserialises to `None`, so a candle written before this field
+    /// existed still loads from a self-describing format, such as JSON. A positional one, such as
+    /// bincode, reads only the fields it wrote. `None` serialises as `"period": null`, as for
+    /// [`volume`](Self::volume).
+    pub period: Option<Duration>,
+}
+
+impl Candle {
+    /// A candle that closed at `close_time`, from its four prices. Its volume, trade count, spread
+    /// and period are unknown (`None`) until the `with_*` methods give them.
+    ///
+    /// The prices are in the order open, high, low, close. They are not checked against each
+    /// other, so two that are swapped go unnoticed.
+    pub fn new(
+        close_time: Timestamp,
+        open: Decimal,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+    ) -> Self {
+        Self {
+            close_time,
+            open,
+            high,
+            low,
+            close,
+            volume: None,
+            trade_count: None,
+            spread: None,
+            period: None,
+        }
+    }
+
+    /// This candle restated for a stock split of `ratio`: its prices and
+    /// [`spread`](Self::spread) divided by it, its [`volume`](Self::volume) multiplied by it, so
+    /// it reads beside candles from after the split. The times and the trade count stay.
+    ///
+    /// `None` if a value overflows. The caller decides whether the candle is from before the
+    /// split: this does not look at [`close_time`](Self::close_time).
+    #[must_use]
+    pub fn after_split(self, ratio: SplitRatio) -> Option<Self> {
+        let ratio = ratio.get();
+        Some(Self {
+            open: self.open.checked_div(ratio)?,
+            high: self.high.checked_div(ratio)?,
+            low: self.low.checked_div(ratio)?,
+            close: self.close.checked_div(ratio)?,
+            volume: match self.volume {
+                Some(volume) => Some(volume.checked_mul(ratio)?),
+                None => None,
+            },
+            spread: match self.spread {
+                Some(spread) => Some(spread.checked_div(ratio)?),
+                None => None,
+            },
+            ..self
+        })
+    }
+
+    /// This candle, in which `volume` traded, or whose volume is unknown for `None`. See
+    /// [`volume`](Self::volume).
+    #[must_use]
+    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
+        Self { volume, ..self }
+    }
+
+    /// This candle, made of `trade_count` trades, or of an unknown number for `None`. See
+    /// [`trade_count`](Self::trade_count).
+    #[must_use]
+    pub fn with_trade_count(self, trade_count: Option<u64>) -> Self {
+        Self {
+            trade_count,
+            ..self
+        }
+    }
+
+    /// This candle, whose full bid/ask spread at the close was `spread`, or unknown for `None`.
+    /// See [`spread`](Self::spread).
+    #[must_use]
+    pub fn with_spread(self, spread: Option<Decimal>) -> Self {
+        Self { spread, ..self }
+    }
+
+    /// This candle, which lasted `period` up to its close, or an unknown time for `None`:
+    /// [`candle_period`] gives it from the open and close instants. See [`period`](Self::period).
+    #[must_use]
+    pub fn with_period(self, period: Option<Duration>) -> Self {
+        Self { period, ..self }
+    }
+}
+
+/// The [`Candle::period`] of a candle from `open` to `close`, or `None` if `close` is not after
+/// `open`, which is no period.
+#[must_use]
+pub fn candle_period(open: Timestamp, close: Timestamp) -> Option<Duration> {
+    Duration::try_from(close.duration_since(open))
+        .ok()
+        .filter(|period| !period.is_zero())
 }
 
 /// One step from a candle's open instant to its exclusive close boundary.
@@ -1516,6 +1814,7 @@ pub enum AggregateCandlesError {
 /// - `high` / `low`: the maximum / minimum across the bucket
 /// - `volume` / `trade_count`: sums across the bucket
 /// - `spread`: the latest sub-bar's `spread`, since a spread is measured at the close
+/// - `period`: `target`, whatever the sub-bars say theirs is
 /// - `close_time`: the bucket's exclusive close boundary
 ///   (`bucket_open + target`), computed via [`close_time_from_open`] so the
 ///   [`Candle::close_time`] contract stays single-sourced
@@ -1542,9 +1841,8 @@ pub enum AggregateCandlesError {
 ///   [`AggregateCandlesError::NonMonotonicInput`] — input is never silently
 ///   reordered or deduplicated.
 /// - **Uniform resolution**: every input candle must span exactly
-///   `base_interval` (its open is `close_time − base_interval`). This cannot
-///   be validated from a [`Candle`] alone (candles carry no interval field)
-///   and is trusted.
+///   `base_interval` (its open is `close_time − base_interval`). This is
+///   trusted, not checked: a [`Candle::period`] is optional, and is not read.
 /// - **Grid alignment is _not_ validated**: sub-bar opens are floored onto the
 ///   epoch grid wherever they fall, so legitimately non-epoch-anchored input
 ///   (e.g. venue-native Monday-anchored weekly bars) is accepted — but its
@@ -1670,6 +1968,7 @@ pub fn aggregate_candles(
         let close_time =
             close_time_from_open(bucket_open, IntervalStep::Fixed(target)).ok_or(out_of_range)?;
         Ok(Candle {
+            period: candle_period(bucket_open, close_time),
             close_time,
             open: bucket.open,
             high: bucket.high,

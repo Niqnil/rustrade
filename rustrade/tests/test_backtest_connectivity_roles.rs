@@ -19,8 +19,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic, aux_events::NoAuxEvents, backtest,
-        market_data::MarketDataInMemory,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest, market_data::MarketDataInMemory,
     },
     engine::state::{
         EngineState,
@@ -156,15 +155,13 @@ async fn backtest_derives_venue_roles_from_the_execution_clients_it_builds() {
 
     let market_data = MarketDataInMemory::new(Arc::new(market_events(&instruments)));
 
-    let args_constant = Arc::new(BacktestArgsConstant {
+    let args_constant = Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
-        executions: vec![ExecutionConfig::Mock(mock_config())],
+        vec![ExecutionConfig::Mock(mock_config())],
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    });
+    ));
 
     let result = backtest(Arc::clone(&args_constant), args_dynamic("venue-roles"))
         .await

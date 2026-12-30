@@ -349,12 +349,8 @@ mod tests {
 
     #[test]
     fn a_dial_that_fails_is_a_connect_error_naming_the_address() {
-        // A port nothing listens on: bind one, note it, and close it.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_socket, address) = crate::client::test_refusing::refusing_addr();
+        let port = address.port();
         let config = IbkrConfig::new("127.0.0.1", port, 1, "")
             .with_network(
                 NetworkOptions::default().with_local_address(IpAddr::V4(Ipv4Addr::LOCALHOST)),

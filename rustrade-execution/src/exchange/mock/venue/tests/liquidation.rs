@@ -409,6 +409,62 @@ fn a_restored_venue_carries_on_a_liquidation_under_way_without_a_second_notice()
     );
 }
 
+/// Without a liquidation in the restored configuration, nothing would ever end the one under way,
+/// which stops the venue lending.
+#[test]
+fn a_restore_without_a_liquidation_ends_the_one_under_way() {
+    let mut venue = short_one_btc(liquidation("1.1", "0.02"));
+    // 0.6 of the 1 BTC owed bought back at 18,200, leaving 8,861.6 USDT free.
+    let offered = MarketObservation::new(traded("18200"))
+        .with_depth(MarketDepth::new(Some(d("1")), Some(d("0.6"))));
+    let events = venue.apply_market(&instrument_name(), offered, time(2));
+    assert_eq!(notices(&events), [NoticeKind::Liquidation]);
+    assert!(venue.liquidation.under_way());
+
+    let config = config_from_balances(
+        vec![funded(base(), Decimal::ZERO), funded(quote(), d("10000"))],
+        FeeModelConfig::default(),
+    )
+    .with_spot_margin(SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow).unwrap());
+    let mut restored =
+        SimulatedVenue::from_snapshot(&config, spot_instruments(), venue.snapshot()).unwrap();
+    assert!(tick(&mut restored, "10000", 3).is_empty());
+
+    // 9,000 needs a loan of 138.4, which the leverage limit allows.
+    rested_open(&restored.open_order(gtc_limit("borrows", Side::Buy, "1", "9000")));
+    assert!(!restored.liquidation.under_way());
+}
+
+/// Nor would anything restore a margin call, so a later restore that liquidates again starts with
+/// none outstanding, and sends its own.
+#[test]
+fn a_restore_without_a_liquidation_drops_the_margin_call() {
+    let called = || {
+        liquidation("1.1", "0.02")
+            .with_margin_call(d("1.3"))
+            .unwrap()
+    };
+    let mut venue = short_one_btc(called());
+    assert_eq!(
+        notices(&tick(&mut venue, "15500", 2)),
+        [NoticeKind::MarginCall]
+    );
+
+    let config = config_from_balances(
+        vec![funded(base(), Decimal::ZERO), funded(quote(), d("10000"))],
+        FeeModelConfig::default(),
+    )
+    .with_spot_margin(SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow).unwrap());
+    let unliquidated =
+        SimulatedVenue::from_snapshot(&config, spot_instruments(), venue.snapshot()).unwrap();
+
+    let mut again = restore_short(&unliquidated, called());
+    assert_eq!(
+        notices(&tick(&mut again, "15600", 3)),
+        [NoticeKind::MarginCall]
+    );
+}
+
 #[test]
 fn a_debt_the_account_cannot_cover_is_left_owed_and_the_liquidation_continues_without_a_notice() {
     let mut venue = short_one_btc(liquidation("1.1", "0.02"));

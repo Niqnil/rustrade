@@ -37,7 +37,9 @@ use std::fmt::{Display, Formatter};
 ///   The caller drops what it has already read.
 /// - The simulated venue: whatever its configured
 ///   [`HoldingCostModel`](crate::holding_cost::HoldingCostModel)s and
-///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, and the
+///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, the
+///   [`BorrowFee`](CashFlowKind::BorrowFee)s and [`LocateFee`](CashFlowKind::LocateFee)s of its
+///   [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel), and the
 ///   [`LiquidationFee`](CashFlowKind::LiquidationFee) of a configured
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation), each flow once, with an id
 ///   from its own sequence.
@@ -231,14 +233,26 @@ pub enum CashFlowKind {
     BorrowFee {
         /// The fee rate charged, as the venue quotes it: usually annualised.
         rate: Option<Decimal>,
-        /// The quantity borrowed that the fee was charged on.
+        /// The quantity the fee was charged on, in units of what was borrowed. A venue may charge
+        /// for more than was borrowed, such as whole lots.
+        quantity: Option<Decimal>,
+    },
+    /// A one-off fee for locating shares to borrow before selling them short, due whether or not
+    /// they are then sold.
+    ///
+    /// Separate from the [`BorrowFee`](Self::BorrowFee) charged for as long as the short is held.
+    LocateFee {
+        /// The fee per share.
+        price: Option<Decimal>,
+        /// The shares located. A venue may locate more than the short needs, such as whole lots.
         quantity: Option<Decimal>,
     },
     /// Interest on borrowed cash or assets.
     MarginInterest {
         /// The interest rate charged, as its source quotes it: per the venue's own period from a
         /// live venue (daily from Binance), annualised from the simulated venue's
-        /// [`PeriodicMarginInterest`](crate::margin::PeriodicMarginInterest).
+        /// [`PeriodicMarginInterest`](crate::margin::PeriodicMarginInterest) and
+        /// [`DailyMarginInterest`](crate::margin::DailyMarginInterest).
         rate: Option<Decimal>,
         /// The amount borrowed that the interest was charged on.
         principal: Option<Decimal>,
@@ -277,8 +291,8 @@ pub enum CashFlowKind {
 
 /// When in a loan's life a [`CashFlowKind::MarginInterest`] charge falls.
 ///
-/// A venue charges the interest on a new loan when it is taken and again at each of its charging
-/// boundaries. A charge on a new loan can carry a time before the position it belongs to opened,
+/// A venue may charge the interest on a loan when it is taken, at each of its charging boundaries,
+/// or both. A charge on a new loan can carry a time before the position it belongs to opened,
 /// since a venue may stamp it at the start of the period the loan was taken in. Such a producer
 /// gives the flow that period as its [`CashFlow::period`], which lets the `rustrade` engine still
 /// give the charge to that position.

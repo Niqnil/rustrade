@@ -38,11 +38,11 @@ use rustrade_execution::{
     indexer::{AccountEventIndexer, AccountIndexError, PartitionedSnapshot},
     map::ExecutionInstrumentMap,
     order::{
-        Order, OrderEvent, OrderKey, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, OrderKind, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::Amended,
         deadline::OrderDeadline,
-        id::ClientOrderId,
-        report::OrderReport,
+        id::{ClientOrderId, VenueOrderId},
+        report::{OrderReport, Replaces, ReportedTerms},
         request::{
             CancelReplaceAnswer, CancelThenOpen, OrderRequestAmend, OrderRequestCancel,
             OrderRequestOpen, OrderResponseAmend, OrderResponseCancel, UnindexedOrderResponseAmend,
@@ -1554,7 +1554,10 @@ where
     /// - ended: the order's end, as an order snapshot. The cancel succeeded if the venue lists it
     ///   cancelled, whoever cancelled it, and failed if it filled, expired or was rejected;
     /// - still live: the order as the venue lists it, then the cancel refused as
-    ///   [`CancelRefusal::NotApplied`]. The cancel failed;
+    ///   [`CancelRefusal::NotApplied`]. The cancel failed. An order listed under another venue
+    ///   order id than the cancel named was replaced at the venue, by an amend whose answer had
+    ///   not arrived, so its report links the id named and states the terms listed: the engine
+    ///   follows it to the new id, on the terms it now has;
     /// - unresolved: nothing, and the order stays in flight for the engine's in-flight deadline
     ///   to flag. The cancel failed, since the order may be working.
     fn process_cancel_settlement(
@@ -1562,7 +1565,7 @@ where
         request: OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
         found: CancelLookup,
     ) -> (Vec<AccountStreamEvent>, bool) {
-        let OrderRequestCancel { key, state: _ } = request;
+        let OrderRequestCancel { key, state: cancel } = request;
         let (instrument, cid) = (key.instrument, key.cid.clone());
         let (events, failed) = match found {
             CancelLookup::Ended(order) => {
@@ -1577,7 +1580,11 @@ where
                         state: Err(OrderError::CancelRefused(CancelRefusal::NotApplied)),
                     }),
                 });
-                (vec![Self::live_snapshot(key, *order), refused], true)
+                let replaced = cancel.id.filter(|id| id.contradicts(&order.state.id));
+                (
+                    vec![Self::live_snapshot(key, *order, replaced), refused],
+                    true,
+                )
             }
             // `Unresolved`, and anything a lookup finds later: nothing is known of the order.
             _ => {
@@ -1601,10 +1608,13 @@ where
         (events, failed)
     }
 
-    /// The order snapshot reporting `order`, live at the venue, under `key`.
+    /// The order snapshot reporting `order`, live at the venue, under `key`. When it replaces the
+    /// order `replaced`, the report links that one and states the terms listed, which the replace
+    /// may have changed. Otherwise it reports the order's state alone.
     fn live_snapshot(
         key: OrderKey<ExchangeIndex, InstrumentIndex>,
         order: Order<ExchangeId, InstrumentNameExchange, Open>,
+        replaced: Option<VenueOrderId>,
     ) -> AccountStreamEvent {
         let Order {
             side,
@@ -1615,17 +1625,27 @@ where
             state: open,
             ..
         } = order;
+        let exchange = key.exchange;
+        // A replace keeps the kind, and a listing may give `Limit` as a stand-in for one it does not
+        // name, such as that of a trigger order that has triggered.
+        let terms =
+            ReportedTerms::from_read(&kind, price, quantity).with_kind(kind != OrderKind::Limit);
+        let order = Order {
+            key,
+            side,
+            price,
+            quantity,
+            kind,
+            time_in_force,
+            state: OrderState::active(open),
+        };
+        let report = match replaced.as_ref().and_then(VenueOrderId::assigned) {
+            Some(id) => OrderReport::new(order, terms).with_replaces(Replaces::new(id.clone())),
+            None => OrderReport::state_only(order),
+        };
         AccountStreamEvent::Item(AccountEvent {
-            exchange: key.exchange,
-            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
-                key,
-                side,
-                price,
-                quantity,
-                kind,
-                time_in_force,
-                state: OrderState::active(open),
-            }))),
+            exchange,
+            kind: AccountEventKind::OrderSnapshot(Snapshot(report)),
         })
     }
 
@@ -4944,12 +4964,20 @@ mod tests {
                         kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
                         ..
                     }) => format!(
-                        "snapshot {} {}",
+                        "snapshot {} {}{}{}",
                         order.order.key.cid,
                         match order.order.state {
                             OrderState::Active(_) => "active".to_string(),
                             OrderState::Inactive(state) => format!("{state:?}"),
-                        }
+                        },
+                        order.replaces.map_or_else(String::new, |replaced| {
+                            format!(" replacing {}", replaced.id)
+                        }),
+                        if order.reported.is_none() {
+                            String::new()
+                        } else {
+                            format!(" stating {:?}", order.reported)
+                        },
                     ),
                     other => panic!("unexpected event: {other:?}"),
                 })
@@ -5096,6 +5124,70 @@ mod tests {
                     format!("snapshot exit {}", dropped("stop")),
                 ]
             );
+        }
+
+        /// The order a cancel left unknown was for, listed live under another venue order id than
+        /// the cancel named, was replaced at the venue: its report links the id named and states
+        /// the terms listed, so the engine follows the order to its new id and terms.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancelled_order_found_live_under_another_id_is_reported_as_a_replacement() {
+            let client = ScriptedClient::new(vec![("stop", 0, Answer::NotLive)]);
+            let mut request = cancel("stop");
+            request.state.id = Some(VenueOrderId::Assigned(OrderId::new("old-venue-id")));
+
+            let events = run(&client, vec![ExecutionRequest::Cancel(request)]).await;
+
+            assert_eq!(
+                events[1..],
+                [
+                    // The scripted venue lists a market order.
+                    format!(
+                        "snapshot stop active replacing old-venue-id stating {:?}",
+                        ReportedTerms::ALL
+                    ),
+                    not_applied("stop"),
+                ]
+            );
+        }
+
+        /// A replacement listed as `Limit` states no kind, which may be a stand-in for a trigger
+        /// kind the listing no longer names. One listed with a trigger states it, as an amend may
+        /// have moved it.
+        #[test]
+        fn a_replacement_listed_as_limit_does_not_state_its_kind() {
+            type Manager =
+                ExecutionManager<futures::stream::Empty<ExecutionRequest>, ScriptedClient>;
+            let trigger_price = dec!(90);
+            for (kind, stated) in [
+                (OrderKind::Limit, false),
+                (OrderKind::StopLimit { trigger_price }, true),
+            ] {
+                let unindexed = UnindexedOrderKey {
+                    exchange: EXCHANGE,
+                    instrument: InstrumentNameExchange::new("btc_usdt"),
+                    strategy: StrategyId::new("test"),
+                    cid: ClientOrderId::new("stop"),
+                };
+                let mut listed = venue_order(&unindexed, resting());
+                listed.kind = kind;
+                listed.price = Some(dec!(100));
+                let replaced = Some(VenueOrderId::Assigned(OrderId::new("old-venue-id")));
+
+                let event = Manager::live_snapshot(key("stop"), listed, replaced);
+
+                let AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::OrderSnapshot(Snapshot(report)),
+                    ..
+                }) = event
+                else {
+                    panic!("expected an order snapshot, got {event:?}");
+                };
+                assert_eq!(
+                    report.reported,
+                    ReportedTerms::ALL.with_kind(stated),
+                    "{kind}"
+                );
+            }
         }
 
         /// A cancel left unknown that the lookup finds cancelled succeeded, so the group's opens

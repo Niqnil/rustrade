@@ -4,7 +4,6 @@ use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
         BacktestArgsConstant, BacktestArgsDynamic,
-        aux_events::NoAuxEvents,
         market_data::{BacktestMarketData, MarketDataInMemory},
         run_backtests,
     },
@@ -68,15 +67,13 @@ async fn main() {
     .build();
 
     // Construct constant backtest arguments
-    let args_constant = Arc::new(BacktestArgsConstant {
+    let args_constant = Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    });
+    ));
 
     // Define dummy dynamic backtest arguments
     let dynamic_arg = BacktestArgsDynamic {

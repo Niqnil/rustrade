@@ -5,7 +5,7 @@ use crate::{
     books::Level,
     subscription::{
         book::OrderBookL1,
-        candle::{Candle, IntervalStep, close_time_from_open},
+        candle::{Candle, IntervalStep, candle_period, close_time_from_open},
         trade::PublicTrade,
     },
 };
@@ -276,6 +276,7 @@ impl AggregateBar {
             volume: provenance.volume(self.volume),
             trade_count: provenance.trade_count(self.trade_count),
             spread: None,
+            period: candle_period(start_time, close_time),
         })
     }
 }
@@ -640,6 +641,7 @@ mod tests {
         let expected_close =
             Timestamp::from_millisecond(1704067200000).unwrap() + SignedDuration::from_mins(1);
         assert_eq!(candle.close_time, expected_close);
+        assert_eq!(candle.period, Some(std::time::Duration::from_secs(60)));
     }
 
     #[test]

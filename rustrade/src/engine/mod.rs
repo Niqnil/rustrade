@@ -18,12 +18,12 @@ use crate::{
             connectivity::UntrackedExchange,
             fee::FeeConversion,
             instrument::{
-                AccountEventApplied, CashFlowRouted, ExpiryHandling, LongOptionExpiry,
+                AccountEventApplied, CashFlowRouted, ExpiryHandling, FillBooked, LongOptionExpiry,
                 OptionSplitPlan, ReduceOnlyCapped, data::InstrumentDataState,
                 filter::InstrumentFilter,
             },
             order::{
-                applied::{OrderAdopted, OrderNotAdopted, OrderReplaced, OrderReportsApplied},
+                applied::{OrderAdopted, OrderNotAdopted, OrderReplaced},
                 in_flight_recorder::InFlightRequestRecorder,
                 manager::OrderManager,
                 terms::{OrderTerms, OrderTermsChanged, OrderTermsDiverged},
@@ -256,8 +256,9 @@ where
             }
             EngineEvent::ContractExpiry(key) => {
                 let outputs = self.process_contract_expiry(key);
-                // Fold each output into the audit: one PositionExit per closed position (0 or 1 in
-                // Netting mode, up to N in Hedging mode), or a single ContractExpiryNotSettled.
+                // Fold each output into the audit: a FillBooked and a PositionExit per closed
+                // position (0 or 1 in Netting mode, up to N in Hedging mode), or a single
+                // ContractExpiryNotSettled.
                 let mut audit = ProcessAudit::with_event(event);
                 for output in outputs {
                     audit = audit.add_output(output);
@@ -272,9 +273,10 @@ where
                 instrument,
                 kind,
                 policy,
-                effective_time: _,
+                effective_time,
             } => {
-                let outputs = self.process_corporate_action(id, instrument, kind, *policy);
+                let outputs =
+                    self.process_corporate_action(id, instrument, kind, *policy, *effective_time);
                 // Fold each observable output (SplitRemainder / OpenOrdersAtSplit /
                 // OptionPositionAdjustedForSplit / OptionPositionsRequireIdentityChange /
                 // PositionExit / UnsupportedCorporateAction) into the audit. Like ContractExpiry, a
@@ -576,10 +578,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                         "venue account snapshot reports a different position than the engine holds"
                     );
                 }
-                UpdateFromAccountOutput::AccountSnapshot {
-                    drift,
-                    orders: applied.orders,
-                }
+                UpdateFromAccountOutput::AccountSnapshot { drift, applied }
             }
         }
     }
@@ -658,7 +657,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     ///      the money or not, with no underlying price needed. Short options settle as above.
     ///    - future: the contract's own last price
     /// 5. Synthesises a closing `Trade` at the settlement price for every open position, and emits
-    ///    an [`EngineOutput::PositionExit`] for each.
+    ///    an [`EngineOutput::FillBooked`] and an [`EngineOutput::PositionExit`] for each.
     /// 6. Sets `instrument_state.expiration_processed = true`.
     ///
     /// If no position is open for the instrument, steps 4–5 are skipped.
@@ -905,7 +904,8 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         // Using self.time() (not Timestamp::now()) keeps backtests deterministic.
         let engine_time = self.time();
 
-        let mut exited = Vec::with_capacity(settlements.len());
+        // Each settlement's fill, then the position it closed.
+        let mut outputs = Vec::with_capacity(settlements.len() * 2);
 
         for (pos_id, settlement_price) in settlements {
             let instrument_state = self.state.instruments.instrument_index_mut(key);
@@ -967,6 +967,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 "settlement trade must carry zero fees before update_from_trade_with_id"
             );
             let contract_size = instrument_state.instrument.kind.contract_size();
+            let quantity_before = instrument_state.position.quantity_signed(&pos_id);
             // A settlement closes an open position and carries no fee, so nothing here is left
             // unapplied with a fee to book.
             if let TradeOutcome::Applied { exited: Some(exit) } = instrument_state
@@ -974,7 +975,13 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 .update_from_trade_with_id(&settlement_trade, &pos_id, contract_size)
             {
                 instrument_state.tear_sheet.update_from_position(&exit);
-                exited.push(EngineOutput::PositionExit(Box::new(exit)));
+                outputs.push(EngineOutput::FillBooked(Box::new(FillBooked {
+                    trade: settlement_trade,
+                    quantity_before,
+                    quantity_after: instrument_state.position.quantity_signed(&pos_id),
+                    position_id: pos_id,
+                })));
+                outputs.push(EngineOutput::PositionExit(Box::new(exit)));
             }
         }
 
@@ -993,7 +1000,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         // in a long-running engine with persisted state.
         instrument_state.clear_order_routing();
 
-        exited
+        outputs
     }
 
     /// Processes a `CorporateAction` (stock split / reverse split) for the given instrument,
@@ -1079,26 +1086,31 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// zero with a warning and corrected on the next market tick. This is **not** retryable —
     /// contrast `process_contract_expiry`, which bails and is retryable.
     ///
-    /// # Approximate `pnl_unrealised` immediately after the split
-    /// Even *with* a last price, the eagerly recomputed `pnl_unrealised` is approximate until the
-    /// next market tick: in live the split arrives before the first post-split print, so a pre-split
-    /// price is valued against the post-split basis (overstated for forward splits, understated for
-    /// reverse). Do not drive hard risk checks off the immediate post-split snapshot — see
-    /// [`Position::apply_split`](crate::engine::state::position::Position::apply_split).
+    /// # The price after the split
+    /// Before marking anything, the handler has the instrument's data state restate the prices it
+    /// holds from before `effective_time`, with [`InstrumentDataState::apply_split`], and does the
+    /// same for each option it adjusts. So a position held through the split keeps its unrealised
+    /// PnL (less the share of any fraction `Floor` disposes) until another price arrives. That
+    /// price is the one the split implies, not one the market has traded at yet.
+    ///
+    /// The next price is taken as it comes. One from before the split that arrives after it, such
+    /// as a bar closing at `effective_time` itself, marks the position on the old scale: see
+    /// [`InstrumentDataState::apply_split`].
     pub fn process_corporate_action<OnTradingDisabled, OnDisconnect>(
         &mut self,
         id: &SmolStr,
         key: &InstrumentIndex,
         kind: &CorporateActionKind,
         policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
     ) -> Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>
     where
         Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
         let mut outputs = Vec::new();
-        // Engine clock time for deterministic stamping (the clock was already advanced to the
-        // event's `effective_time` before this handler runs).
+        // Engine clock time for deterministic stamping. Not `effective_time`, which the clock may
+        // already be past: a split can arrive late.
         let engine_time = self.time();
 
         // Step 0: reject an index this engine was not built with. The event is built by the
@@ -1249,6 +1261,13 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             .orders
             .commit_split(split_plan.equity_orders);
 
+        // Bring the held market onto the post-split scale before reading a price from it: the
+        // next event may carry no price, or one the held input outranks, so a pre-split price left
+        // here would keep marking the position.
+        instrument_state
+            .data
+            .apply_split(ratio, policy, effective_time);
+
         // Last price for the eager `pnl_unrealised` recompute. None ⇒ 0 (+ warn); the split is
         // still applied and the `id` recorded (NOT retryable).
         let last_price = instrument_state.data.price();
@@ -1389,7 +1408,13 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                     },
                 ));
             }
-            self.commit_standard_option_split(id, ratio, split_plan.options, &mut outputs);
+            self.commit_standard_option_split(
+                id,
+                ratio,
+                effective_time,
+                split_plan.options,
+                &mut outputs,
+            );
         } else {
             self.emit_option_identity_change(id, key, ratio, &mut outputs);
         }
@@ -1431,6 +1456,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         &mut self,
         id: &SmolStr,
         ratio: SplitRatio,
+        effective_time: Timestamp,
         options: Vec<OptionSplitPlan>,
         outputs: &mut Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>,
     ) where
@@ -1468,6 +1494,12 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             // carry a resting order to *open* a position, so it must be rescaled and surfaced just
             // the same.
             let option_orders = option_state.orders.commit_split(opt_plan.orders);
+
+            // The option's own held market, held or unheld for the same reason: an order sent on it
+            // next is priced from this. `Fractional`, as Step 2c pre-computed its positions with.
+            option_state
+                .data
+                .apply_split(ratio, SplitRoundingPolicy::Fractional, effective_time);
 
             // Unheld option: the strike correction + resting-order snapshot above are the whole
             // job — no positions to split (`opt_plan.positions` is empty). Still surface any
@@ -2072,14 +2104,14 @@ pub enum EngineOutput<
     /// which says what happens to a request in flight under the old client order id.
     ///
     /// Emitted for the account event carrying the report, an order snapshot or an account
-    /// snapshot, before any other output of that event. Not emitted for the engine's own amends.
+    /// snapshot, before any other output of that event. Not emitted for the answer to the engine's own amend.
     ///
     /// **Boxed**, as [`OrderTermsChanged`](Self::OrderTermsChanged).
     OrderReplaced(Box<OrderReplaced<ExchangeKey, InstrumentKey>>),
 
     /// A venue reported terms for an order the engine tracks that differ from those it tracked,
     /// and the engine adopted them: the order changed at the venue, other than by an amend the
-    /// engine sent. See [`OrderTermsChanged`] and
+    /// engine sent and has the answer to. See [`OrderTermsChanged`] and
     /// [`OrderManager::update_from_order_snapshot`] for what is adopted.
     ///
     /// Only terms the report says the venue stated
@@ -2140,9 +2172,9 @@ pub enum EngineOutput<
     /// reduces, or applied none of. See the reduce-only section of
     /// [`InstrumentState::update_from_trade`](crate::engine::state::instrument::InstrumentState::update_from_trade).
     ///
-    /// Emitted for the account event whose fill it was, before any
-    /// [`PositionExit`](Self::PositionExit) that fill caused, and only when the cut acted: a
-    /// reduce-only fill its position took whole emits nothing.
+    /// Emitted for the account event that booked the fill, before the fill's
+    /// [`FillBooked`](Self::FillBooked) and any [`PositionExit`](Self::PositionExit) it caused,
+    /// and only when the cut acted: a reduce-only fill its position took whole emits none.
     ///
     /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) reads it
     /// to cut the same fill, since a replica cannot know an order was reduce-only.
@@ -2178,6 +2210,22 @@ pub enum EngineOutput<
     /// [`AccountEventKind::OrderDeadline`], emitted for that event, and one more on the event that acknowledged an order the deadline
     /// found unacknowledged.
     OrderDeadline(OrderDeadlineOutput<ExchangeKey, InstrumentKey>),
+
+    /// A fill, as the engine booked it to a position: its quantity and fees as PnL counts them,
+    /// which can differ from the trade the venue reported, and the position's size before and
+    /// after. See [`FillBooked`].
+    ///
+    /// One per fill booked, in the order booked, for the event that booked it:
+    /// - the account event that reported the fill;
+    /// - a later account event, when the fill had to wait for the report that names its order;
+    /// - an [`EngineEvent::ContractExpiry`] the engine settled.
+    ///
+    /// Emitted before the [`PositionExit`](Self::PositionExit) of a position the fill closed. A
+    /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) does not
+    /// read it: it books the fill itself.
+    ///
+    /// **Boxed**, because it carries a whole trade.
+    FillBooked(Box<FillBooked<AssetIndex, InstrumentKey>>),
 }
 
 /// One order an instrument tracked when a split was applied, carried by an
@@ -2400,10 +2448,10 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     None,
     OnDisconnect(OnDisconnect),
 
-    /// The event's fills closed a position, the engine cut a reduce-only fill, it valued a
-    /// third-asset fee, the event's order report followed a replace, changed an order's terms,
-    /// left them diverged, or reported an untracked order the engine adopted or refused, or the
-    /// event was a cash flow, routed to an instrument or left on the account. Never empty, and
+    /// The event booked a fill, one closed a position, the engine cut a reduce-only fill, it
+    /// valued a third-asset fee, the event's order report followed a replace, changed an order's
+    /// terms, left them diverged, or reported an untracked order the engine adopted or refused, or
+    /// the event was a cash flow, routed to an instrument or left on the account. Never empty, and
     /// never for an account snapshot, which is [`AccountSnapshot`](Self::AccountSnapshot). Each
     /// becomes an [`EngineOutput`]:
     /// [`OrderReplaced`](EngineOutput::OrderReplaced),
@@ -2414,6 +2462,7 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     /// [`CashFlowRouted`](EngineOutput::CashFlowRouted), then
     /// [`FeeConversion`](EngineOutput::FeeConversion), then
     /// [`ReduceOnlyCapped`](EngineOutput::ReduceOnlyCapped) for each cut, then
+    /// [`FillBooked`](EngineOutput::FillBooked) for each fill, then
     /// [`PositionExit`](EngineOutput::PositionExit). A cash flow carries only its
     /// [`CashFlowRouted`](EngineOutput::CashFlowRouted).
     ///
@@ -2429,23 +2478,23 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
 
     /// An account snapshot reported positions that differ from the engine's, orders it followed
     /// across a replace, orders whose terms the engine adopted or left diverged, or untracked
-    /// orders it adopted or refused. Never both empty.
+    /// orders it adopted or refused, or let the engine book fills that were waiting for a report
+    /// naming their order. Never both empty.
     ///
-    /// A position a replayed fill closed while the snapshot was applied is not reported. Each
-    /// becomes an [`EngineOutput`]:
-    /// [`OrderReplaced`](EngineOutput::OrderReplaced),
-    /// [`OrderTermsChanged`](EngineOutput::OrderTermsChanged),
-    /// [`OrderTermsDiverged`](EngineOutput::OrderTermsDiverged),
-    /// [`OrderAdopted`](EngineOutput::OrderAdopted) and
-    /// [`OrderNotAdopted`](EngineOutput::OrderNotAdopted) for each order, then
+    /// Each becomes an [`EngineOutput`]: those of `applied`, in the order
+    /// [`Applied`](Self::Applied) gives, then
     /// [`PositionDrift`](EngineOutput::PositionDrift) for each instrument.
     AccountSnapshot {
         /// The positions that differ from the engine's, one per instrument. See
         /// [`EngineOutput::PositionDrift`].
         drift: Vec<PositionDrift<InstrumentKey>>,
         /// What the snapshot's order reports did: the replaces followed, the terms they changed
-        /// or left diverged, and the untracked orders adopted or refused.
-        orders: OrderReportsApplied<ExchangeIndex, InstrumentKey>,
+        /// or left diverged, the untracked orders adopted or refused, and what the waiting fills
+        /// they let the engine book did.
+        ///
+        /// When those fills closed several positions, only the last is in
+        /// [`AccountEventApplied::exited`], and a warning says so.
+        applied: AccountEventApplied<AssetIndex, InstrumentKey>,
     },
 
     /// A simulated venue's checkpoint, answered with the engine's positions. See

@@ -28,9 +28,9 @@ impl CapturedLog {
 
 /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs on one
 /// thread, so this sees every event of code it awaits inline.
-// Only the Alpaca and Hyperliquid tests capture warnings; an IBKR-only build has none.
+// No Binance test captures warnings, so a Binance-only build has no use of this.
 #[cfg_attr(
-    not(any(feature = "alpaca", feature = "hyperliquid")),
+    not(any(feature = "alpaca", feature = "hyperliquid", feature = "ibkr")),
     allow(dead_code)
 )]
 pub(crate) fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {

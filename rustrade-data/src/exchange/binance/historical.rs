@@ -69,7 +69,7 @@ use crate::exchange::http::{
     HttpClientSource, MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str,
 };
 use crate::subscription::candle::{
-    Candle, CandleInterval, close_time_from_open, open_time_from_close,
+    Candle, CandleInterval, candle_period, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
@@ -722,6 +722,7 @@ impl BinanceKlineRow {
             volume: Some(self.volume),
             trade_count: Some(self.trade_count),
             spread: None,
+            period: candle_period(open_time, close_time),
         })
     }
 }
@@ -859,7 +860,7 @@ mod tests {
     /// A refused connection's error says why, not only that sending the request failed.
     #[tokio::test]
     async fn a_refused_connection_keeps_its_cause_in_the_message() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let client = BinanceHistoricalClient::spot().with_base_url(url);
 
         let error = client
@@ -1197,6 +1198,7 @@ mod tests {
 
         assert_eq!(candles.len(), 1);
         assert_eq!(candles[0].close_time, ms(BASE_MS + 2 * MIN_MS));
+        assert_eq!(candles[0].period, Some(std::time::Duration::from_secs(60)));
         server.join().expect("mock server panicked");
     }
 

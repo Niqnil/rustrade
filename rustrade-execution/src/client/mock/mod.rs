@@ -7,7 +7,10 @@ use crate::{
         ClientError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
         UnindexedClientError, UnindexedOrderError,
     },
-    exchange::mock::{CorporateActionResponse, request::MockExchangeRequest},
+    exchange::mock::{
+        CorporateActionResponse,
+        request::{MockExchangeRequest, OnApplied},
+    },
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
@@ -15,7 +18,7 @@ use crate::{
         BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
         QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
-    margin::SpotMarginConfig,
+    margin::SpotMarginRegime,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::{AmendAllowed, AmendPriority, AmendSupport},
@@ -126,6 +129,26 @@ pub struct MockExecutionConfig {
     /// driver that feeds the venue bars, as `SimRunner` does on a candle feed.
     #[serde(default)]
     pub market_order_timing: MarketOrderTiming,
+    /// How long after a bar began an order held for it may arrive and still trade at the bar's
+    /// open, under [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open). An order that arrives
+    /// later trades at the bar's close.
+    ///
+    /// Defaults to `None`: two round trips of [`latency`](Self::latency). An order sent on a bar's
+    /// close then trades at the next bar's open, though it arrives `to_venue` after that bar began.
+    /// So does one sent in answer to a fill at that close, and an open that waits for the answer to
+    /// a cancel sent at either moment, such as the `rustrade` crate's cancel-then-open group.
+    ///
+    /// Set it longer for a sender that takes time of its own to decide. A grace of zero gives the
+    /// open only to an order there by the time the bar began. Without effect under any other
+    /// [`market_order_timing`](Self::market_order_timing).
+    ///
+    /// Written as an ISO 8601 duration (`"PT0.25S"`), and left out when it is `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "jiff::fmt::serde::unsigned_duration::optional"
+    )]
+    pub next_bar_grace: Option<Duration>,
     /// What the mock exchange does with an order when the instrument's market is stale.
     ///
     /// Defaults to [`StaleMarketPolicy::Off`]: it fills against the market it holds, however old.
@@ -224,11 +247,11 @@ pub struct MockExecutionConfig {
     /// does.
     ///
     /// Defaults to `None`: a cash account, whose spot orders are paid for with what it holds, and
-    /// whose balances report no loans. A [`SpotMarginConfig`] makes it a cross margin account that
-    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), up to a
-    /// leverage limit.
+    /// whose balances report no loans. A [`SpotMarginRegime`] makes it a margin account that
+    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), as far as that
+    /// regime allows: under [`SpotMarginRegime::Cross`], up to a leverage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot_margin: Option<SpotMarginConfig>,
+    pub spot_margin: Option<SpotMarginRegime>,
     /// A third asset the mock exchange charges spot fees in, at a discount, while the account
     /// holds enough of it, as Binance's "pay fees with BNB" does.
     ///
@@ -536,6 +559,7 @@ impl MockExecutionConfig {
             spot_fee_asset: SpotFeeAsset::default(),
             slippage: SlippageConfig::default(),
             market_order_timing: MarketOrderTiming::default(),
+            next_bar_grace: None,
             stale_market: StaleMarketPolicy::default(),
             halt_policy: HaltPolicy::default(),
             band_policy: BandPolicy::default(),
@@ -595,6 +619,15 @@ impl MockExecutionConfig {
     pub fn with_market_order_timing(self, market_order_timing: MarketOrderTiming) -> Self {
         Self {
             market_order_timing,
+            ..self
+        }
+    }
+
+    /// This config with its [`next_bar_grace`](Self::next_bar_grace) set to `next_bar_grace`.
+    #[must_use]
+    pub fn with_next_bar_grace(self, next_bar_grace: Duration) -> Self {
+        Self {
+            next_bar_grace: Some(next_bar_grace),
             ..self
         }
     }
@@ -684,12 +717,13 @@ impl MockExecutionConfig {
         }
     }
 
-    /// This config as a cross margin account that lends spot orders what the account lacks, under
-    /// `spot_margin`: see [`spot_margin`](Self::spot_margin).
+    /// This config as a margin account that lends spot orders what the account lacks, under
+    /// `spot_margin`, a [`SpotMarginConfig`](crate::margin::SpotMarginConfig) or a regime: see
+    /// [`spot_margin`](Self::spot_margin).
     #[must_use]
-    pub fn with_spot_margin(self, spot_margin: SpotMarginConfig) -> Self {
+    pub fn with_spot_margin(self, spot_margin: impl Into<SpotMarginRegime>) -> Self {
         Self {
-            spot_margin: Some(spot_margin),
+            spot_margin: Some(spot_margin.into()),
             ..self
         }
     }
@@ -1024,8 +1058,9 @@ impl SessionCalendarConfig {
 /// A venue that cannot place the session for an instant (its calendar answers an error) trades as
 /// if open, and logs a warning the first time for each instrument.
 ///
-/// Margin liquidation is not held: it trades at the market the venue holds, whatever the hour, as
-/// during a halt.
+/// A cross margin account's liquidation is not held: it trades at the market the venue holds,
+/// whatever the hour, as during a halt. A US stock margin account's waits for the stock to trade:
+/// see [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig).
 #[non_exhaustive]
 #[derive(
     Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
@@ -1853,7 +1888,7 @@ where
 /// Answered by the simulated venue from its own ledger and the markets it holds: see
 /// [`SimulatedVenue::borrow_capacity`](crate::exchange::mock::venue::SimulatedVenue::borrow_capacity)
 /// for how it values the account, and when it answers `None` or an error. A venue without a
-/// [`SpotMarginConfig`] lends against no instrument, so answers
+/// [`SpotMarginRegime`] lends against no instrument, so answers
 /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for every one.
 impl<FnTime> BorrowCapacityClient for MockExecution<FnTime>
 where
@@ -2017,11 +2052,13 @@ pub async fn request_checkpoint(
 /// The exchange applies it when the request reaches it, as
 /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::venue::SimulatedVenue::apply_corporate_action)
 /// says, sends what it caused on its account stream, and answers with what it did. It applies it
-/// whether or not this call is still awaited.
+/// whether or not this call is still awaited. `on_applied` is called as it applies it: see
+/// [`OnApplied`].
 ///
 /// # Errors
 /// [`ConnectivityError::ExchangeOffline`] for `mocked_exchange` when the exchange is not running:
 /// it never started, or it has stopped.
+#[allow(clippy::too_many_arguments)] // The channel, its exchange, and the request's own fields.
 pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
@@ -2030,6 +2067,7 @@ pub async fn request_corporate_action(
     instrument: InstrumentNameExchange,
     kind: CorporateActionKind,
     policy: SplitRoundingPolicy,
+    on_applied: Option<OnApplied>,
 ) -> Result<CorporateActionResponse, UnindexedClientError> {
     let offline =
         || UnindexedClientError::Connectivity(ConnectivityError::ExchangeOffline(mocked_exchange));
@@ -2042,6 +2080,7 @@ pub async fn request_corporate_action(
             instrument,
             kind,
             policy,
+            on_applied,
         ))
         .map_err(|_| offline())?;
     response_rx.await.map_err(|_| offline())
@@ -2401,7 +2440,7 @@ mod tests {
         let stale_market = StaleMarketPolicy::Wait {
             max_age: Duration::from_secs(5),
         };
-        let spot_margin = SpotMarginConfig::new(
+        let spot_margin = crate::margin::SpotMarginConfig::new(
             AssetNameExchange::new("usdt"),
             dec!(3),
             MarginEffect::Borrow,
@@ -2450,6 +2489,7 @@ mod tests {
         .with_spot_fee_asset(SpotFeeAsset::Received)
         .with_slippage(slippage)
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_next_bar_grace(Duration::from_millis(250))
         .with_stale_market(stale_market)
         .with_halt_policy(HaltPolicy::Reject)
         .with_immediate_remainder(ImmediateRemainder::Expired)
@@ -2478,14 +2518,17 @@ mod tests {
         assert_eq!(config.spot_fee_asset, SpotFeeAsset::Received);
         assert_eq!(config.slippage, slippage);
         assert_eq!(
-            config.market_order_timing,
-            MarketOrderTiming::NextBar(NextBarPrice::Open)
+            (config.market_order_timing, config.next_bar_grace),
+            (
+                MarketOrderTiming::NextBar(NextBarPrice::Open),
+                Some(Duration::from_millis(250))
+            )
         );
         assert_eq!(config.stale_market, stale_market);
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);
         assert_eq!(config.post_only_crossing, PostOnlyCrossing::Cancelled);
-        assert_eq!(config.spot_margin, Some(spot_margin));
+        assert_eq!(config.spot_margin, Some(spot_margin.into()));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);
         assert_eq!(

@@ -4,7 +4,9 @@
 //! `oid`, on the account stream or from a lookup, counts only what filled since the modify. A
 //! client reports an order's quantities as totals, so it adds back what filled before, which it
 //! learns when it reads the modify on the account stream (see
-//! [`order_updates_to_account_events`](super::common::order_updates_to_account_events)).
+//! [`order_updates_to_account_events`](super::common::order_updates_to_account_events)). Where the
+//! stream has not said, it takes what an amend was sized from, or what a lookup read of the
+//! replaced order.
 
 use crate::order::{
     Order,
@@ -32,11 +34,13 @@ const CARRIED_ORDERS: NonZeroUsize = match NonZeroUsize::new(65_536) {
 /// What filled of each order before the modifies that replaced it, by the `oid` that replaced
 /// it, shared by a client's account stream and its lookups.
 ///
-/// Learned only from the account stream, and held in memory: an order modified while no stream
-/// of this client was reading, or before the process started, has its earlier fill left out of
-/// every report of it. An entry outlives the order's end, so a late lookup of it still adds the
-/// fill back, until it is the least recently used of more than [`CARRIED_ORDERS`] (logged at
-/// `warn`, as the order's reports then leave its earlier fill out).
+/// Held in memory. An order modified while no stream of this client was reading, or before the
+/// process started, has its earlier fill left out of its reports until a lookup by client order id
+/// reads the order it replaced ([`find_orders`](super::order_recovery::find_orders)). That adds
+/// only what the last order replaced had filled, with what was already carried into it: what
+/// filled before a modify nothing read stays left out. An entry outlives the order's end, so a
+/// late lookup of it still adds the fill back, until it is the least recently used of more than
+/// [`CARRIED_ORDERS`] (logged at `warn`, as the order's reports then leave its earlier fill out).
 #[derive(Debug, Clone)]
 pub(super) struct CarriedFills(Arc<Mutex<Carried>>);
 
@@ -52,9 +56,20 @@ struct Carried {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Carry {
     filled: Decimal,
-    /// Reported by the venue (the account stream, or a lookup of the replaced order), not taken
-    /// from what an amend was sized from.
+    /// The whole of it, as the account stream, or an amend's own lookup of the replaced order,
+    /// reported it. Otherwise at least this much filled (see
+    /// [`carry_at_least`](CarriedFills::carry_at_least)).
     learnt: bool,
+}
+
+impl Carried {
+    /// Record `carry` under `oid`, and give the entry of another order forgotten to make room.
+    fn put(&mut self, oid: u64, carry: Carry) -> Option<(u64, Carry)> {
+        self.cache
+            .get_or_insert_with(|| LruCache::new(self.capacity))
+            .push(oid, carry)
+            .filter(|(forgotten, _)| *forgotten != oid)
+    }
 }
 
 impl Default for CarriedFills {
@@ -69,17 +84,6 @@ impl CarriedFills {
             capacity,
             cache: None,
         })))
-    }
-
-    /// Record `carry` under `oid`, and give the entry of another order forgotten to make room.
-    fn put(&self, oid: u64, carry: Carry) -> Option<(u64, Carry)> {
-        let mut carried = self.0.lock();
-        let capacity = carried.capacity;
-        carried
-            .cache
-            .get_or_insert_with(|| LruCache::new(capacity))
-            .push(oid, carry)
-            .filter(|(forgotten, _)| *forgotten != oid)
     }
 
     /// What is recorded under `oid`, if anything.
@@ -100,35 +104,34 @@ impl CarriedFills {
     }
 
     /// What the venue reported as filled before the modify that gave the order its `oid` (the
-    /// account stream when it reads the modify, or a lookup of the replaced order), or `None`
-    /// when nothing is recorded, or only what an amend was sized from
-    /// ([`carry_if_absent`](Self::carry_if_absent)).
+    /// account stream when it reads the modify, or an amend's own lookup of the replaced order),
+    /// or `None` when nothing is recorded, or only a least amount
+    /// ([`carry_at_least`](Self::carry_at_least)).
     pub(super) fn learnt(&self, oid: u64) -> Option<Decimal> {
         self.entry(oid)
             .filter(|carry| carry.learnt)
             .map(|carry| carry.filled)
     }
 
-    /// Record that `filled`, what an amend was sized from, filled before the modify that gave the
-    /// order its `oid`, unless something is already recorded under it: the account stream, which
-    /// may have seen a fill that raced the modify, knows better. Checked and recorded under one
-    /// lock, so a record the stream makes meanwhile is not overwritten. Not
-    /// [`learnt`](Self::learnt).
-    pub(super) fn carry_if_absent(&self, oid: u64, filled: Decimal) {
+    /// Record that at least `filled` had filled before the modify that gave the order its `oid`:
+    /// what an amend was sized from, which leaves out a fill that raced the modify, or what a
+    /// lookup read of the replaced order, which leaves out what filled before an earlier modify
+    /// nothing read. So the larger of two such amounts stands, and a [`learnt`](Self::learnt) one
+    /// over both. Checked and recorded under one lock, so a record the stream makes meanwhile is
+    /// not overwritten.
+    pub(super) fn carry_at_least(&self, oid: u64, filled: Decimal) {
+        // As good as no entry, which would take room from another order.
+        if filled.is_zero() {
+            return;
+        }
         let forgotten = {
             let mut carried = self.0.lock();
-            let capacity = carried.capacity;
-            let cache = carried.cache.get_or_insert_with(|| LruCache::new(capacity));
-            if cache.contains(&oid) {
+            let held = carried.cache.as_ref().and_then(|cache| cache.peek(&oid));
+            if held.is_some_and(|held| held.learnt || held.filled >= filled) {
                 return;
             }
-            cache.push(
-                oid,
-                Carry {
-                    filled,
-                    learnt: false,
-                },
-            )
+            let learnt = false;
+            carried.put(oid, Carry { filled, learnt })
         };
         if let Some((forgotten, carry)) = forgotten {
             warn_forgotten(forgotten, carry.filled);
@@ -142,7 +145,8 @@ impl CarriedFills {
             filled,
             learnt: true,
         };
-        if let Some((forgotten, carry)) = self.put(oid, learnt) {
+        let forgotten = self.0.lock().put(oid, learnt);
+        if let Some((forgotten, carry)) = forgotten {
             warn_forgotten(forgotten, carry.filled);
         }
     }
@@ -321,26 +325,55 @@ mod tests {
     fn only_a_fill_the_venue_reported_is_learnt() {
         let carried = CarriedFills::default();
         assert_eq!(carried.learnt(1), None);
-        carried.carry_if_absent(1, dec!(0.1));
+        carried.carry_at_least(1, dec!(0.1));
         assert_eq!((carried.get(1), carried.learnt(1)), (dec!(0.1), None));
         carried.carry(1, dec!(0.3));
         assert_eq!(
             (carried.get(1), carried.learnt(1)),
             (dec!(0.3), Some(dec!(0.3)))
         );
-        carried.carry_if_absent(1, dec!(0.1));
-        assert_eq!(carried.learnt(1), Some(dec!(0.3)));
+        for filled in [dec!(0.1), dec!(0.4)] {
+            carried.carry_at_least(1, filled);
+            assert_eq!(carried.learnt(1), Some(dec!(0.3)));
+        }
+    }
+
+    /// Two amounts known to be at least what filled: the larger stands, in either order. Zero is
+    /// no entry, so it neither takes room nor stands in the way.
+    #[test]
+    fn the_larger_of_two_least_fills_stands() {
+        for amounts in [[dec!(0.1), dec!(0.3)], [dec!(0.3), dec!(0.1)]] {
+            let carried = CarriedFills::default();
+            for filled in amounts {
+                carried.carry_at_least(1, filled);
+            }
+            assert_eq!((carried.get(1), carried.learnt(1)), (dec!(0.3), None));
+        }
+
+        let carried = CarriedFills::default();
+        carried.carry_at_least(1, Decimal::ZERO);
+        assert_eq!(carried.entry(1), None);
+    }
+
+    /// Raising an order's own entry forgets no other, so nothing is logged.
+    #[test]
+    fn raising_a_least_fill_is_not_logged_as_forgetting() {
+        let (log, _guard) = crate::test_log::capture_warnings();
+        let carried = CarriedFills::default();
+        carried.carry_at_least(1, dec!(0.1));
+        carried.carry_at_least(1, dec!(0.3));
+        assert_eq!(log.text(), "");
     }
 
     #[test]
     fn the_least_recently_read_order_is_forgotten_past_the_bound() {
         let carried = CarriedFills::with_capacity(NonZeroUsize::new(2).unwrap());
-        assert_eq!(carried.put(1, reported(dec!(0.1))), None);
-        assert_eq!(carried.put(2, reported(dec!(0.2))), None);
+        assert_eq!(carried.0.lock().put(1, reported(dec!(0.1))), None);
+        assert_eq!(carried.0.lock().put(2, reported(dec!(0.2))), None);
         // A report of 1 refreshes it, so 2 is the one forgotten.
         assert_eq!(carried.get(1), dec!(0.1));
         assert_eq!(
-            carried.put(3, reported(dec!(0.3))),
+            carried.0.lock().put(3, reported(dec!(0.3))),
             Some((2, reported(dec!(0.2))))
         );
 
@@ -348,7 +381,7 @@ mod tests {
         assert_eq!(carried.get(2), Decimal::ZERO);
         assert_eq!(carried.get(3), dec!(0.3));
         // Recording an order again replaces its entry and forgets none.
-        assert_eq!(carried.put(3, reported(dec!(0.4))), None);
+        assert_eq!(carried.0.lock().put(3, reported(dec!(0.4))), None);
         carried.carry(1, dec!(0.5));
         assert_eq!(carried.get(1), dec!(0.5));
         assert_eq!(carried.get(3), dec!(0.4));
@@ -363,7 +396,7 @@ mod tests {
         carried.carry(1, dec!(0.1));
         assert_eq!(log.text(), "", "nothing is forgotten below the bound");
 
-        carried.carry_if_absent(2, dec!(0.2));
+        carried.carry_at_least(2, dec!(0.2));
         let text = log.text();
         assert!(
             text.contains("oid=1") && text.contains("filled=0.1") && text.contains("forgotten"),

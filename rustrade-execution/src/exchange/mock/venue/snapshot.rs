@@ -3,13 +3,21 @@
 use super::price_window::PriceWindow;
 use super::{
     NetPosition, SimulatedVenue, VenueRegime,
-    config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules},
+    config::{
+        self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules, NotQuotedInCash,
+        StockFeesInShares,
+    },
     liquidation::LiquidationState,
+    margin_call::StockCalls,
 };
 use crate::{
     balance::MarginDetails,
     client::mock::MockExecutionConfig,
-    exchange::mock::account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+    exchange::mock::{
+        account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+        orders::LocatedShares,
+    },
+    margin::{SpotMarginKind, SpotMarginRegime},
     short_option::Collateral,
     slippage::Slippage,
     stored::FormatVersion,
@@ -48,23 +56,34 @@ use thiserror::Error;
 /// # What it holds
 /// - The account: every balance with its loan and unpaid interest, every open and held order with
 ///   what is held against it and its place in the queue, the orders that ended, and the trades.
+/// - Which kind of margin account it is, if it is one. A restore into another kind is refused, but
+///   for some snapshots of an earlier release: see [`VenueRestoreError::MarginKindMismatch`].
 /// - The net position of each cash-settled instrument, with its entry price.
 /// - The order, trade and cash-flow id sequences, so no id the venue mints after a restore repeats
 ///   one minted before it.
 /// - The venue's clock: the latest instant it reached and the instant up to which it has charged
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
-///   the prices over the borrow price window, and how far the slippage stream has drawn.
+///   the prices over the borrow price window, and how far the slippage stream has drawn. A
+///   restore whose cross margin configuration has no
+///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) ends the liquidation and
+///   drops the call.
+/// - A US stock margin account's calls, when each falls due, and its positions at the last daily
+///   cutoff. A restore whose configuration has no
+///   [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) drops them, and ends a
+///   liquidation under way.
+/// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
 /// - The id of every corporate action the venue applied, so a restored venue applies none of them
 ///   again, and the strike each option a split restated took, which the restore gives the option
 ///   in place of the strike it is constructed with.
 ///
 /// # What it does not hold
 /// - **The configuration**, and the models set by builder methods (holding costs, margin interest,
-///   a fill model, shortability, a session calendar): code, not data. Restore with the
-///   configuration and models the venue ran with. A changed fee model or interest model applies
-///   from the restore on. A changed session calendar applies to day orders accepted after the
-///   restore: one the snapshot holds keeps the deadline it was given, which the snapshot records.
+///   a stock borrow model, a fill model, shortability, a session calendar): code, not data. Restore
+///   with the configuration and models the venue ran with. A changed fee model or interest model
+///   applies from the restore on. A changed session calendar applies to day orders accepted after
+///   the restore: one the snapshot holds keeps the deadline it was given, which the snapshot
+///   records.
 /// - **The market**: what the venue last observed is stale by the time it is restored. A restored
 ///   venue holds no market until its driver feeds one, so it values and matches nothing before
 ///   then, as a fresh venue does not.
@@ -130,6 +149,20 @@ pub struct SimulatedVenueSnapshot {
     /// field ignores it, so it restores such a snapshot with every instruction dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lapse_instructed: Vec<InstrumentNameExchange>,
+    /// Sorted by asset. The shares of each stock located and not yet borrowed. Left out when
+    /// empty, and read as empty when absent, as `corporate_actions_applied` is. A release from
+    /// before the field ignores it, so it charges the next short for a locate the account has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    located: Vec<(AssetNameExchange, LocatedShares)>,
+    /// A US stock margin account's calls, and its positions at the last daily cutoff. Left out
+    /// when there are none, and read as none when absent, as `corporate_actions_applied` is.
+    #[serde(default, skip_serializing_if = "StockCalls::is_empty")]
+    stock_calls: StockCalls,
+    /// Which margin rules the account followed. Left out for a cash account. Absent too from a
+    /// margin account's snapshot written before the field existed, which does not say. A release
+    /// from before the field ignores it, so it restores a snapshot that has it into either kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    margin_kind: Option<SpotMarginKind>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -224,6 +257,21 @@ pub enum VenueRestoreError {
     )]
     MarginMismatch { snapshot_margin: bool },
 
+    /// The snapshot was of a margin account of another kind than the configuration sets, whose
+    /// liquidation and margin calls mean nothing under the configured rules.
+    ///
+    /// A snapshot written by 0.26.0 or earlier does not record its kind. One that holds the calls or
+    /// positions a US stock margin account with a
+    /// [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) records, usually from when its
+    /// clock first moves, is taken to be of that kind; any other is restored unchecked.
+    #[error(
+        "venue snapshot is of a {snapshot} account, but the configuration sets a {config} account"
+    )]
+    MarginKindMismatch {
+        snapshot: SpotMarginKind,
+        config: SpotMarginKind,
+    },
+
     /// The snapshot lists one order id twice.
     #[error(transparent)]
     DuplicateOrder(#[from] DuplicateSeededOrder),
@@ -293,6 +341,16 @@ pub enum VenueRestoreError {
     /// be enforced as given, as [`try_new`](SimulatedVenue::try_new) refuses.
     #[error(transparent)]
     OrderRules(#[from] InvalidOrderRules),
+
+    /// An instrument is not quoted in the cash of the configuration's US stock margin account, as
+    /// [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    NotQuotedInCash(#[from] NotQuotedInCash),
+
+    /// The configuration's US stock margin account would be charged fees in shares, as
+    /// [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    StockFeesInShares(#[from] StockFeesInShares),
 }
 
 impl FormatVersion for SimulatedVenueSnapshot {
@@ -358,6 +416,8 @@ impl SimulatedVenue {
                 .collect(),
             liquidation_under_way: self.liquidation.under_way(),
             margin_called: self.liquidation.margin_called(),
+            stock_calls: self.stock_calls.clone(),
+            margin_kind: self.spot_margin.as_ref().map(SpotMarginRegime::kind),
             borrow_prices: self
                 .borrow_prices
                 .iter()
@@ -383,6 +443,14 @@ impl SimulatedVenue {
                 .iter()
                 .cloned()
                 .sorted_unstable()
+                .collect(),
+            located: self
+                .located
+                .iter()
+                .filter_map(|(asset, unused)| {
+                    let unused = LocatedShares::live(Some(*unused), self.time_exchange_latest)?;
+                    Some((asset.clone(), unused))
+                })
                 .collect(),
         }
     }
@@ -467,6 +535,8 @@ impl SimulatedVenue {
     ///   list.
     /// - [`VenueRestoreError::MarginMismatch`] if the snapshot is of a margin account and `config`
     ///   sets no `spot_margin`, or the other way round.
+    /// - [`VenueRestoreError::MarginKindMismatch`] if `config` sets another kind of margin account
+    ///   than the snapshot is of, where the snapshot shows its kind.
     /// - [`VenueRestoreError::DuplicateOrder`] if the snapshot lists one order id twice among its
     ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
@@ -485,6 +555,10 @@ impl SimulatedVenue {
     ///   cannot be placed for an option, as [`try_new`](Self::try_new) refuses.
     /// - [`VenueRestoreError::OrderRules`] if `config`'s order rules cannot be enforced, as
     ///   [`try_new`](Self::try_new) refuses.
+    /// - [`VenueRestoreError::NotQuotedInCash`] if `config` sets a US stock margin account and an
+    ///   instrument is not quoted in its cash.
+    /// - [`VenueRestoreError::StockFeesInShares`] if `config` sets a US stock margin account that
+    ///   would be charged fees in shares.
     ///
     /// # Cost
     /// The slippage stream is resumed by drawing again every value the snapshot's venue drew, one
@@ -569,6 +643,7 @@ impl SimulatedVenue {
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))
+            .or_else(|| first_repeat(snapshot.located.iter().map(|(asset, _)| asset)))
         {
             return Err(VenueRestoreError::DuplicateAsset(repeat.clone()));
         }
@@ -581,6 +656,8 @@ impl SimulatedVenue {
                 .chain(snapshot.reported_debt.iter().map(|(asset, _)| asset)),
         ))?;
         config::check_order_rules(&config.order_rules, &instruments)?;
+        config::check_stocks_quoted_in_cash(config, &instruments)?;
+        config::check_stock_fees_in_cash(config)?;
         if let Some((short, _)) = snapshot.positions.iter().find(|(name, position)| {
             matches!(
                 &instruments[name].kind,
@@ -606,6 +683,17 @@ impl SimulatedVenue {
                 snapshot_margin: snapshot.account.margin(),
             });
         }
+        if let Some(config) = config.spot_margin.as_ref().map(SpotMarginRegime::kind) {
+            // Only a US stock margin account records calls, or positions to measure trades from.
+            let recorded = snapshot
+                .margin_kind
+                .or((!snapshot.stock_calls.is_empty()).then_some(SpotMarginKind::UsEquity));
+            if let Some(snapshot) = recorded
+                && snapshot != config
+            {
+                return Err(VenueRestoreError::MarginKindMismatch { snapshot, config });
+            }
+        }
 
         let SimulatedVenueSnapshot {
             version: _,
@@ -629,6 +717,9 @@ impl SimulatedVenue {
             corporate_actions_applied,
             restated_strikes,
             lapse_instructed,
+            located,
+            stock_calls,
+            margin_kind: _,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -648,11 +739,21 @@ impl SimulatedVenue {
         venue.time_exchange_latest =
             accrued_through.map_or(time_exchange, |reached| reached.max(time_exchange));
         venue.accrued_through = accrued_through;
-        venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
+        // Nothing would ever end a liquidation, or restore a call, the configuration no longer has.
+        let enforced = match &config.spot_margin {
+            Some(SpotMarginRegime::Cross(margin)) => margin.liquidation().is_some(),
+            Some(SpotMarginRegime::UsEquity(margin)) => margin.enforcement().is_some(),
+            None => false,
+        };
+        if enforced {
+            venue.liquidation = LiquidationState::restored(liquidation_under_way, margin_called);
+            venue.stock_calls = stock_calls;
+        }
         // A window the configuration no longer sets would never be read or trimmed.
         if config
             .spot_margin
             .as_ref()
+            .and_then(SpotMarginRegime::cross)
             .is_some_and(|margin| margin.borrow_price_window().is_some())
         {
             venue.borrow_prices = borrow_prices.into_iter().collect();
@@ -674,10 +775,12 @@ impl SimulatedVenue {
         venue.corporate_actions_applied = corporate_actions_applied.into_iter().collect();
         venue.restated_strikes = restated_strikes.into_iter().collect();
         venue.lapse_instructed = lapse_instructed.into_iter().collect();
+        venue.located = located.into_iter().collect();
         venue.refresh_next_charge();
-        venue.refresh_next_interest();
+        venue.refresh_next_loan_charge();
         venue.refresh_next_option_expiry();
         venue.refresh_next_sell_out();
+        venue.refresh_next_margin_cutoff();
         // An option the snapshot still holds past its expiry was waiting for a price to settle at,
         // so it waits again. Rebuilt rather than stored: it is exactly those positions.
         venue.expiry_pending = venue

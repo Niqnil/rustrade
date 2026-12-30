@@ -16,7 +16,7 @@ use rustrade_integration::collection::none_one_or_many::NoneOneOrMany;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{AccountEvent, order::request::ReduceOnly, trade::TradeId};
 use rustrade_instrument::{
-    corporate_action::CorporateActionKind,
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     instrument::{InstrumentIndex, kind::InstrumentKind},
 };
 use rustrade_integration::Terminal;
@@ -204,8 +204,8 @@ where
     /// - **`OrderSnapshot`** (via `Account` arm): replays the event directly on the replica
     ///   state. This is correct because the replica can independently compute the same state
     ///   transition as the live engine (order state machine is deterministic given the event).
-    ///   Deferred fill replay (`update_from_order_snapshot`) also runs here, keeping the
-    ///   replica's `pending_fills` in sync without needing the live engine's outputs.
+    ///   Deferred fill replay also runs here, as it does for an account snapshot and a cancel
+    ///   answer, with the one input from `outputs` that `Trade` takes (below).
     ///
     /// - **`Trade`** (via `Account` arm): replayed like `OrderSnapshot`, with one input taken
     ///   from `outputs`: the fills the live engine cut as reduce-only, which its
@@ -222,16 +222,15 @@ where
     /// - **`CorporateAction`**: a *hybrid*. `Position::apply_split` is deterministic, so the
     ///   adjustment (quantity / basis / unrealised PnL) is **event-replayed** for every position
     ///   from the payload — after re-running the same guards (unknown instrument / idempotency /
-    ///   non-`Spot` /
-    ///   unsupported-kind, plus the ambiguous-target and pre-validation guards inside the shared
-    ///   prepare pass, all of which skip without mutating). The Floor-to-zero **close** is
-    ///   **output-mirrored** (like `ContractExpiry`): the live handler stamps the closing
-    ///   `PositionExit.time_exit` with `self.time()`, which is wall-clock-derived on
-    ///   `HistoricalClock` and therefore cannot be reproduced from the payload, so the replica
-    ///   removes the slot and folds the *live* `PositionExit` into the tear sheet. Parity (incl.
-    ///   tear sheets) is asserted by the replica-parity integration test, which guards against the
-    ///   live handler and this arm drifting apart. The rescale of every tracked order is
-    ///   event-replayed too, from the same prepare pass.
+    ///   non-`Spot` / unsupported-kind, plus the ambiguous-target and pre-validation guards inside
+    ///   the shared prepare pass, all of which skip without mutating). The Floor-to-zero **close**
+    ///   is **output-mirrored** (like `ContractExpiry`): the live handler stamps the closing
+    ///   `PositionExit.time_exit` with the engine clock's time, which the replica, having no clock,
+    ///   cannot reproduce from the payload, so the replica removes the slot and folds the *live*
+    ///   `PositionExit` into the tear sheet. Parity (incl. tear sheets) is asserted by the
+    ///   replica-parity integration test, which guards against the live handler and this arm
+    ///   drifting apart. The rescale of every tracked order is event-replayed too, from the same
+    ///   prepare pass.
     ///
     /// Adding a new event type: choose event replay (deterministic transition) or output
     /// mirroring (conditional/non-deterministic) based on whether the replica can reproduce
@@ -274,12 +273,14 @@ where
                 // as: the replica records no request in flight, so it cannot find either itself
                 // (see `replay_account`).
                 AccountStreamEvent::Item(event) => {
-                    let reduce_only_fills: Vec<(TradeId, ReduceOnly)> = outputs
+                    let reduce_only_fills: Vec<(InstrumentIndex, TradeId, ReduceOnly)> = outputs
                         .iter()
                         .filter_map(|output| match output {
-                            EngineOutput::ReduceOnlyCapped(capped) => {
-                                Some((capped.trade_id.clone(), capped.reduce_only))
-                            }
+                            EngineOutput::ReduceOnlyCapped(capped) => Some((
+                                capped.instrument,
+                                capped.trade_id.clone(),
+                                capped.reduce_only,
+                            )),
                             _ => None,
                         })
                         .collect();
@@ -379,7 +380,7 @@ where
                 instrument,
                 kind,
                 policy,
-                effective_time: _,
+                effective_time,
             } => {
                 // Hybrid replay (mirrors the live `process_corporate_action`):
                 //  - the split rescale is deterministic ⇒ event-replay it for every position
@@ -387,8 +388,8 @@ where
                 //    to reproduce the quantity / basis / unrealised-PnL adjustment exactly.
                 //  - the Floor-to-zero close is OUTPUT-MIRRORED (like the `ContractExpiry` arm),
                 //    because the live handler stamps the closing `PositionExit.time_exit` with
-                //    `self.time()`, which is wall-clock-derived on `HistoricalClock` and cannot be
-                //    reproduced from the payload. Folding the *live* exit keeps tear-sheet parity
+                //    the engine clock's time, which the replica, having no clock, cannot reproduce
+                //    from the payload. Folding the *live* exit keeps tear-sheet parity
                 //    exact. Keep this branch structurally symmetric with the live handler — the
                 //    replica-parity test fails if they drift. Warnings are intentionally omitted
                 //    (the live engine already logged them for this event).
@@ -455,21 +456,21 @@ where
                 // replica tracks the same orders from the same reports, so the shared prepare pass
                 // rescaled exactly the orders it holds. The before/after terms feed only the live
                 // observable.
-                let _ = self
+                let instrument_state = self
                     .replica_engine_state_mut()
                     .instruments
-                    .instrument_index_mut(&instrument)
+                    .instrument_index_mut(&instrument);
+                let _ = instrument_state
                     .orders
                     .commit_split(split_plan.equity_orders);
 
-                // Last price for the eager `pnl_unrealised` recompute — same source the live
-                // handler reads. Identical here because the replica replayed the same market data.
-                let last_price = self
-                    .replica_engine_state()
-                    .instruments
-                    .instrument_index(&instrument)
+                // Restate the held market, then read the last price for the eager `pnl_unrealised`
+                // recompute, as the live handler does. Identical here because the replica replayed
+                // the same market data.
+                instrument_state
                     .data
-                    .price();
+                    .apply_split(ratio, policy, effective_time);
+                let last_price = instrument_state.data.price();
 
                 // Commit the split to ALL positions (N in Hedging), driving from the plan's
                 // pre-computed rescales (mirrors the live handler). The plan already carries owned
@@ -571,6 +572,14 @@ where
                         // Rescale the option's tracked orders, held or unheld (mirrors the live
                         // handler, which does so before its unheld early-out).
                         let _ = option_state.orders.commit_split(opt_plan.orders);
+
+                        // Restate the option's held market, held or unheld (mirrors the live
+                        // handler).
+                        option_state.data.apply_split(
+                            ratio,
+                            SplitRoundingPolicy::Fractional,
+                            effective_time,
+                        );
 
                         // Unheld option: strike correction and order rescale are the whole job,
                         // mirroring the live handler.

@@ -16,6 +16,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     asset::AssetIndex,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     instrument::InstrumentIndex,
 };
@@ -84,6 +85,67 @@ pub trait InstrumentDataState<
     fn market_snapshot(&self) -> MarketSnapshot {
         MarketSnapshot::from_last_price(self.price())
     }
+
+    /// Restate what this state holds from before a stock split of `ratio`, so that
+    /// [`price`](Self::price) and [`market_snapshot`](Self::market_snapshot) answer on the scale
+    /// the instrument trades at from `effective_time`.
+    ///
+    /// The `Engine` calls this once for each split it applies: on the split equity, and on every
+    /// option it adjusts in place, held or not. It then marks the instrument's open positions at
+    /// [`price`](Self::price). A state left on the old scale marks a position held through a
+    /// 10-for-1 split at ten times its value until a newer price arrives. It does not call this for
+    /// an action it rejects, nor on the options of a split that is not a whole-number forward one,
+    /// which it leaves as they are. An audit
+    /// [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager) makes the
+    /// same calls on its own copy, so the result must depend only on the state and the arguments.
+    ///
+    /// # What to restate
+    ///
+    /// Divide by `ratio` every held price observed **before** `effective_time`, and multiply every
+    /// held size by it. Leave alone anything observed at `effective_time` or later: a split can
+    /// reach the `Engine` after the first prices on the new scale, and dividing those would break
+    /// a price that is right. Decide by the time each value was observed, not by when it was
+    /// processed. A [`Candle`] counts by its [`close_time`](Candle::close_time), when its close was
+    /// the price. That is the end of its period, which the period does not include, so one closing
+    /// at `effective_time` is from before the split.
+    ///
+    /// The same applies to anything else the state derives from prices or sizes. Scale it as its
+    /// own units do: an average price divides by `ratio`, a price variance by its square, and a
+    /// return or a traded value does not change. Reset one that cannot be restated, such as an
+    /// average already holding prices from both sides of the split.
+    ///
+    /// [`Candle::after_split`], [`OrderBookL1::after_split`] and [`OptionGreeks::after_split`]
+    /// restate those three types. The first two give `None` where a value overflows: drop the
+    /// candle or book then, and log it, as keeping it would leave it on the old scale. The third
+    /// always gives a value. A state that wraps [`DefaultInstrumentMarketData`] or
+    /// [`OptionInstrumentMarketData`] delegates to it.
+    ///
+    /// `policy` is how the `Engine` rounds this instrument's own positions for the split, and
+    /// matters only to a state that keeps positions itself, such as one for each of several
+    /// strategies: restate those with
+    /// [`Position::apply_split`](crate::engine::state::position::Position::apply_split) under it.
+    /// It is the action's policy for the split equity, and
+    /// [`Fractional`](SplitRoundingPolicy::Fractional) for an option, whatever the action's, since
+    /// whole contracts times a whole ratio leave nothing to round. Prices and sizes in the market
+    /// are not rounded by it.
+    ///
+    /// # What it does not cover
+    ///
+    /// An observation from before the split that arrives after this call. The library's states hold
+    /// one as it came, on the old scale, until a newer one replaces it. A state that must not do so
+    /// remembers the split and restates such an observation when it processes it.
+    ///
+    /// # Why there is no default body
+    ///
+    /// A default could only do nothing, and a state that keeps a price would then mark positions
+    /// wrongly with no error. A state that holds nothing in the instrument's prices or sizes
+    /// implements it empty.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    );
 }
 
 /// Basic [`InstrumentDataState`] implementation that tracks the [`OrderBookL1`], last traded price,
@@ -145,6 +207,30 @@ impl DefaultInstrumentMarketData {
             && self
                 .candle
                 .is_none_or(|current| current.close_time < candle.close_time)
+    }
+
+    /// Whether `candle`, on an event stamped `time_exchange`, is a bar to count: one
+    /// [`takes_candle`](Self::takes_candle) keeps, or one it drops only because a candle of another
+    /// timeframe closing at the same instant came first.
+    ///
+    /// Both describe trading, and a simulated venue tells for itself what one repeats of the other.
+    /// The candle held counts once however often it is delivered. The other is not held, so it
+    /// counts each time, and the venue leaves out the repeat.
+    pub(crate) fn counts_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
+        self.takes_candle(candle, time_exchange) || self.shadows_candle(candle, time_exchange)
+    }
+
+    /// Whether the candle held keeps `candle` out by closing at the same instant, though the two
+    /// are of different timeframes. A candle that does not say its period is not told apart.
+    fn shadows_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
+        candle.close_time <= time_exchange
+            && self.candle.is_some_and(|current| {
+                current.close_time == candle.close_time
+                    && current
+                        .period
+                        .zip(candle.period)
+                        .is_some_and(|(current, candle)| current != candle)
+            })
     }
 
     /// Whether processing a trade on an event stamped `time_exchange` keeps it as this
@@ -302,6 +388,67 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
             Sides::Dropped => MarketSnapshot::from_last_price(last_price),
         }
     }
+
+    /// Restates each input held from before the split, prices divided by `ratio` and sizes
+    /// multiplied by it: the last trade and the L1 book where stamped before `effective_time`, and
+    /// the candle where it closed at `effective_time` or before.
+    ///
+    /// An input the restatement would overflow is dropped with a warning, leaving
+    /// [`price`](Self::price) to the others: no price is better than one on the wrong scale.
+    ///
+    /// # Known limitation
+    /// The split itself is not remembered. An observation from before the split that is processed
+    /// *after* it (a trade delivered late, or a bar closing at `effective_time` itself, which a
+    /// backtest shows the engine after the split) is held as it came, on the old scale, until a
+    /// newer one replaces it.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        _: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        if let Some(last) = &mut self.last_traded_price
+            && last.time < effective_time
+        {
+            match last.value.checked_div(ratio.get()) {
+                Some(price) => last.value = price,
+                None => {
+                    warn_dropped_at_split("last trade", ratio);
+                    self.last_traded_price = None;
+                }
+            }
+        }
+        if self.l1.last_update_time < effective_time {
+            match self.l1.after_split(ratio) {
+                Some(l1) => self.l1 = l1,
+                None => {
+                    warn_dropped_at_split("L1 book", ratio);
+                    // The time stays, so an older book still cannot replace this one.
+                    self.l1.best_bid = None;
+                    self.l1.best_ask = None;
+                }
+            }
+        }
+        if let Some(candle) = self.candle
+            && candle.close_time <= effective_time
+        {
+            self.candle = candle.after_split(ratio);
+            if self.candle.is_none() {
+                warn_dropped_at_split("candle", ratio);
+            }
+        }
+    }
+}
+
+/// Log that [`DefaultInstrumentMarketData`] dropped `input` at a split, because it overflowed
+/// [`Decimal`] on the new scale. Not rate-limited: a split is rare, and this rarer.
+fn warn_dropped_at_split(input: &'static str, ratio: SplitRatio) {
+    tracing::warn!(
+        input,
+        %ratio,
+        "dropping a market input held from before a stock split: restating it overflows Decimal. \
+         The instrument is priced from its other inputs, if any, until a newer one arrives"
+    );
 }
 
 /// Lookahead candles dropped by [`DefaultInstrumentMarketData`] in this process.
@@ -321,6 +468,11 @@ static LOOKAHEAD_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// or too wide to quote around the close, in this process. Rate-limits their warning, as
 /// [`LOOKAHEAD_CANDLES_DROPPED`] does.
 static INVALID_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Candles [`DefaultInstrumentMarketData`] dropped because one of another timeframe closing at the
+/// same instant came first, in this process. Rate-limits their warning, as
+/// [`LOOKAHEAD_CANDLES_DROPPED`] does.
+static SHADOWED_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Candles or books after which [`DefaultInstrumentMarketData`] dropped an older L1 book's sides
 /// from its market snapshot, because the candle gave no usable spread and its close fell outside
@@ -632,6 +784,23 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                     }
                     self.candle = Some(*candle);
                     self.warn_if_book_sides_dropped(&event.exchange);
+                } else if self.shadows_candle(candle, event.time_exchange)
+                    && let Some(dropped) = crate::logging::rate_limited(&SHADOWED_CANDLES_DROPPED)
+                {
+                    tracing::warn!(
+                        exchange = %event.exchange,
+                        close_time = %candle.close_time,
+                        period = ?candle.period,
+                        kept = ?self.candle.and_then(|current| current.period),
+                        dropped,
+                        "dropping candle from the market state: one of another timeframe closing \
+                         at the same instant is already held, and this state holds one candle. A \
+                         strategy that needs both must keep them in its own instrument state. A \
+                         simulated venue keeps a state of this kind too, so it also logs this, \
+                         though the venue is still given both and leaves out what one repeats of \
+                         the other. This warning is rate-limited; `dropped` is the running total \
+                         for the process"
+                    );
                 }
             }
             // L2 depth is excluded, not overlooked. Deriving a mid-price from a full book is a real
@@ -741,6 +910,23 @@ impl InstrumentDataState for OptionInstrumentMarketData {
     fn market_snapshot(&self) -> MarketSnapshot {
         self.market.market_snapshot()
     }
+
+    /// Restates [`market`](Self::market) as [`DefaultInstrumentMarketData`] does, and the greeks
+    /// where stamped before `effective_time`, with [`OptionGreeks::after_split`]. They keep their
+    /// stamp.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        self.market.apply_split(ratio, policy, effective_time);
+        if let Some(greeks) = &mut self.greeks
+            && greeks.time < effective_time
+        {
+            greeks.value = greeks.value.after_split(ratio);
+        }
+    }
 }
 
 impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
@@ -842,16 +1028,11 @@ mod tests {
 
     /// A candle closing at `close_time` with `close` as its close price.
     fn candle(close_time: Timestamp, close: Decimal) -> DataKind {
-        DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-        })
+        DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1)),
+        )
     }
 
     /// An L1 with a symmetric book, so the volume-weighted mid-price is exactly `price`.
@@ -881,10 +1062,7 @@ mod tests {
         let DataKind::Candle(candle) = candle(close_time, close) else {
             unreachable!("`candle` builds a candle")
         };
-        DataKind::Candle(Candle {
-            spread: Some(spread),
-            ..candle
-        })
+        DataKind::Candle(candle.with_spread(Some(spread)))
     }
 
     #[test]
@@ -1623,5 +1801,107 @@ mod tests {
             assert_eq!(held.value.delta, Some(0.5));
             assert_eq!(held.time, at(10));
         }
+
+        /// Greeks stamped at the split are from after it, as a trade is.
+        #[test]
+        fn a_split_restates_the_market_and_the_greeks_from_before_it() {
+            let stamped = |time| {
+                let mut state = OptionInstrumentMarketData::default();
+                state.process(&event(at(5), trade(dec!(12))));
+                state.process(&event(
+                    at(time),
+                    DataKind::OptionGreeks({
+                        let mut greeks = OptionGreeks::default();
+                        greeks.gamma = Some(0.5);
+                        greeks
+                    }),
+                ));
+                state.apply_split(ratio(dec!(4)), SplitRoundingPolicy::Fractional, at(10));
+                assert_eq!(state.price(), Some(dec!(3)));
+                let held = state.greeks().unwrap().clone();
+                assert_eq!(held.time, at(time), "the stamp stays");
+                held.value.gamma
+            };
+            assert_eq!(stamped(9), Some(2.0));
+            assert_eq!(stamped(10), Some(0.5));
+        }
+    }
+
+    fn ratio(ratio: Decimal) -> SplitRatio {
+        SplitRatio::new(ratio).unwrap()
+    }
+
+    /// Each input is restated by its own stamp. A trade or a book at the split instant is the
+    /// first of the new scale; a candle closing at it covers the period before.
+    #[test]
+    fn a_split_restates_each_input_from_before_it() {
+        for (time, trade_price, bid, close) in [
+            (9, dec!(10), dec!(9), dec!(12)),
+            (10, dec!(100), dec!(90), dec!(12)),
+            (11, dec!(100), dec!(90), dec!(120)),
+        ] {
+            let mut data = DefaultInstrumentMarketData::default();
+            data.process(&event(at(time), trade(dec!(100))));
+            data.process(&event(
+                at(time),
+                l1_without_sizes(at(time), dec!(90), dec!(110)),
+            ));
+            data.process(&event(at(time), candle(at(time), dec!(120))));
+
+            data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
+
+            assert_eq!(
+                data.last_traded_price,
+                Some(Timed::new(trade_price, at(time))),
+                "{time}"
+            );
+            assert_eq!(data.l1.best_bid.unwrap().price, bid, "{time}");
+            assert_eq!(data.l1.last_update_time, at(time), "{time}");
+            assert_eq!(data.candle.unwrap().close, close, "{time}");
+            assert_eq!(data.candle.unwrap().close_time, at(time), "{time}");
+        }
+    }
+
+    #[test]
+    fn a_split_leaves_a_state_that_holds_nothing_empty() {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
+        assert_eq!(data, DefaultInstrumentMarketData::default());
+    }
+
+    /// The documented limit: a bar closing at the split instant that arrives after the split is
+    /// held on the old scale until a newer price.
+    #[test]
+    fn a_bar_from_before_a_split_that_arrives_after_it_is_held_as_it_came() {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(5), candle(at(5), dec!(100))));
+        data.apply_split(ratio(dec!(10)), SplitRoundingPolicy::Fractional, at(10));
+        assert_eq!(data.price(), Some(dec!(10)));
+
+        data.process(&event(at(10), candle(at(10), dec!(103))));
+        assert_eq!(data.price(), Some(dec!(103)));
+    }
+
+    /// An input that overflows on the new scale is dropped and said so, rather than kept on the
+    /// old one. The book keeps its time, so an older one still cannot replace it.
+    #[test]
+    fn a_split_drops_an_input_it_would_overflow() {
+        // Divides by 1e-28.
+        let tiny = ratio(Decimal::new(1, 28));
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(5), trade(dec!(100))));
+        data.process(&event(at(6), l1(at(6), dec!(100))));
+        data.process(&event(at(7), candle(at(7), dec!(100))));
+
+        let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+            data.apply_split(tiny, SplitRoundingPolicy::Fractional, at(10));
+        });
+
+        assert_eq!(data.price(), None);
+        assert_eq!(data.last_traded_price, None);
+        assert_eq!(data.candle, None);
+        assert_eq!((data.l1.best_bid, data.l1.best_ask), (None, None));
+        assert_eq!(data.l1.last_update_time, at(6));
+        assert_eq!(logs.len(), 3, "{logs:?}");
     }
 }

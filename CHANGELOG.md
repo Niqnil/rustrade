@@ -9,6 +9,253 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
+  stamp an `EngineEvent::CorporateAction` with, 08:00 UTC on a US split's effective date. Use it in
+  place of `split_effective_instant` (midnight UTC), at which a daily bar commonly closes. A backtest
+  applied the split before the previous day's bar, whose old price then marked the split position,
+  so after a 10-for-1 split a strategy selling on that bar sold ten times what it had held, at the
+  old price. Daily bars that close 24 hours after their day's first trade, as London Strategic
+  Edge's do, need a later instant: its rustdoc says which. `split_effective_instant` is unchanged,
+  for bars keyed by their open, as `SplitHistory` compares.
+- **A simulated run can be recorded** (`rustrade`, #1389): its fills, closed positions, cash flows
+  and balances, and its PnL over time with open positions included, which the summary's closed
+  positions leave out. `BacktestArgsConstant::with_recording` asks a backtest for one, returned in
+  `BacktestSummary::recording`, for each run of a sweep too. A `SimStepper` loop hands each call's
+  audits to a `Recorder`, and a `SimRunner` driven directly takes a `RecordingEngine` in the
+  `Engine`'s place. The PnL is per instrument and per quote asset, sampled at every instant it
+  changes or thinned to an interval that keeps its high, low and worst drawdown.
+  `Recording::max_drawdown` gives the drawdown as an amount and as a fraction of the capital. A
+  `Recording` is plain data that serialises, and a run that does not ask for one is unchanged. It
+  holds prices, so check a data provider's terms before sharing one. Live and paper runs are not
+  recorded yet.
+  - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
+    it can no longer be built outside the crate, nor matched without `..`.
+
+### Changed
+
+- **`quick-xml` 0.42 → 0.43** (`rustrade-data`, `ibkr` feature). Its errors now name only the kind of
+  failure and keep the detail in their cause, so the IBKR Flex parsers write the causes into
+  `IbkrFlexError::Parse`: "ill-formed XML: expected `</a>`, but `</b>` was found". The message is
+  still token-scrubbed and bounded to 1 KiB. 0.43 also refuses some invalid XML that 0.42 read, such
+  as a namespace prefix declared twice on one element.
+- **Breaking: a split restates the market an instrument's state holds** (`rustrade`,
+  `rustrade-data`, #1392). After a stock split the engine marked the position at the last price from
+  before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's
+  value. It lasted until the next price, or, where the state held an L1 book, until the next book,
+  however many trades came first. `InstrumentDataState` has a new required method,
+  `apply_split(ratio, policy, effective_time)`, which the engine calls on the split instrument and on
+  each option it adjusts, before it marks their positions. `DefaultInstrumentMarketData` divides the
+  prices it holds from before `effective_time` by the ratio and multiplies the sizes, and
+  `OptionInstrumentMarketData` does so for the greeks too. A price from `effective_time` or later is
+  left alone, so a split that arrives late marks right too. A position's unrealised PnL now stays as
+  it was at a split, until the next price, and the price a fee is valued at and the market an order
+  request carries are restated with it. A price from before the split that arrives after it is still
+  held as it came.
+  To migrate: a custom state that wraps one of these two delegates to it. One that keeps prices
+  itself divides those from before `effective_time`, for which `Candle::after_split`,
+  `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
+  method empty. `Engine::process_corporate_action` takes the `effective_time`, and
+  `Position::apply_split` expects its `last_price` on the post-split scale.
+- **Breaking: a backtest's venue restates its market at a split, as the engine does** (`rustrade`,
+  #1418). `VenueMarketUpdate` has a new required method, `apply_split(state, ratio, effective_time)`,
+  which `SimRunner` and `SimStepper` call on the split equity and on each option the split adjusts.
+  Before, the first event of an option after a split handed the venue its old market back, so an
+  order filled at the old price while the engine held the new one. The equity's market was dropped
+  instead, and the venue then priced from the first new event alone where the engine still held a
+  restated book. To migrate: a custom kind divides the prices its state holds from before
+  `effective_time` by the ratio and multiplies the sizes, as for `InstrumentDataState::apply_split`.
+- **Breaking: a paper venue's market is restated at a split too** (`rustrade`, `rustrade-execution`,
+  #1418). `PaperVenue::apply_corporate_action` takes the split's `effective_time`, and as the venue
+  applies the split, the `PaperMarketFeed::tap` feeding it restates the market it holds from before
+  then, for the equity and for each option the split adjusts. Before, the next market event gave the
+  venue its old market back: with a book of 99 / 101 held, a buy after a 10-for-1 split filled at
+  100. To migrate, pass the `effective_time` given to `EngineEvent::CorporateAction`, and give
+  venues sharing a feed the split under one `id`. `request_corporate_action` and
+  `MockExchangeRequest::corporate_action` take an optional `OnApplied` hook, called as the venue
+  applies the action. A market event taken in at the very moment the venue books the split is
+  skipped, with a warning, as its price may be the old one.
+
+### Fixed
+
+- **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,
+  #1421): one of an equity listed beside another on the same pair, where nothing says which of the
+  two the pair's options are written on. The venue applied it, so its balances, orders, option
+  strikes and prices were restated while the engine kept the old ones. It now answers with the new
+  `CorporateActionRefusal::AmbiguousSplitTarget`.
+
+## [0.27.0] - 2026-12-29
+
+### Added
+
+- **`SpotMarginKind` and `SpotMarginRegime::kind`** (`rustrade-execution`, #1374): which rules a
+  simulated margin account follows, without their configuration.
+- **`Candle::period` and `candle_period`** (`rustrade-data`, #1384): how long a candle lasted, so
+  that candles of several timeframes can be told apart. Every historical client, stream and
+  `aggregate_candles` sets it. A candle stored without it still loads, as `None`, from a
+  self-describing format such as JSON.
+  `MassiveAggregate` gains `start_timestamp`, which the period of a streamed candle comes from.
+- **A backtest can match orders against finer data than its strategy sees** (`rustrade`, #1384).
+  `BacktestArgsConstant::with_venue_feed` takes market data for the simulated venues alone, such as
+  one-second bars or trades beside a strategy's hourly bars. Any `BacktestMarketData` serves. Orders
+  fill at the feed's instants, and the strategy is shown the fills but never the feed.
+  `SimRunner::with_venue_feed` and `SimStepper::step_with_venue_events` take it too. Where the feed
+  has nothing over a whole bar of the strategy's, the bar is matched itself, with a warning. So is
+  every bar beside a feed of quotes alone, or of quotes and trades unless the venue models the queue
+  (`QueueModel::Displayed`). A run fails with the new `RustradeError::VenueFeed`, which holds a
+  `VenueFeedError`, if the feed is out of order or reaches no venue, or if the strategy's data has a
+  bar with no period on an instrument the feed covers. `SimStepper` refuses a venue event stamped
+  outside its step with `SimStepError::VenueEventOffStep`. The feed is the new trait
+  `BacktestVenueFeed`, with `NoVenueFeed` for none, the default of `BacktestArgsConstant`'s new
+  type parameter.
+  - **Breaking:** `RustradeError` is not `#[non_exhaustive]`, so an exhaustive `match` on it needs
+    an arm for `VenueFeed`.
+  - `SimulatedVenue::takes_print` (`rustrade-execution`) says whether a venue's queue model takes a
+    trade print as evidence for resting orders.
+- **The engine reports each fill as it booked it** (`rustrade`, #1389). The new
+  `EngineOutput::FillBooked` carries the trade its position took and the position's size before and
+  after. The trade a venue reports can differ from it: the engine may add its own fee, value a fee
+  in a third asset, net a base-asset fee from the quantity, or cut a reduce-only fill. It is emitted
+  for the event that booked the fill, a contract expiry the engine settles included. For an account
+  event, `AccountEventApplied::fills` holds the same.
+- **`NoneOneOrMany::push`** (`rustrade-integration`, #1389) appends one item without the temporary
+  `Vec` that `extend` uses.
+
+### Changed
+
+- **Breaking: `Candle` and `MassiveAggregate` have a new public field, and are now
+  `#[non_exhaustive]`** (`rustrade-data`, #1384, #1387), so that the next new field breaks no code
+  that builds or matches one. Build a `Candle` with the new
+  `Candle::new(close_time, open, high, low, close)` and `with_volume`, `with_trade_count`,
+  `with_spread` and `with_period`, in place of a struct literal (`..candle` included). A pattern
+  that names the fields of either ends with `..`. Reading and assigning the fields still works. A
+  serialised `Candle` gains the `period` key.
+- **Breaking: `BacktestArgsConstant` is `#[non_exhaustive]`** (`rustrade`, #1384), so that the next
+  optional input breaks no caller. Build one with the new
+  `BacktestArgsConstant::new(instruments, executions, market_data, summary_interval, engine_state)`
+  and `with_venue_options`, `with_aux_events` and `with_venue_feed`, in place of a struct literal.
+  `backtest` and `run_backtests` have one more type parameter, which matters only to a call that
+  names them.
+- **Breaking: an account event that books a fill always says so** (`rustrade`, #1389). A fill that
+  closed no position used to give `UpdateFromAccountOutput::None` and an audit with no output. It
+  now gives `Applied` and an `EngineOutput::FillBooked`, so code that takes an output as a sign of
+  something unusual, or expects a `PositionExit` first, must look for the variant it wants.
+  `UpdateFromAccountOutput::AccountSnapshot` holds `applied` in place of `orders`
+  (`applied.orders`), so one serialised earlier does not load, and
+  `InstrumentState::update_from_account_snapshot` returns an `AccountEventApplied`.
+  `EngineState::replay_account` takes `(InstrumentIndex, TradeId, ReduceOnly)`, naming the
+  instrument of each fill, since trade IDs can repeat between instruments.
+- **A simulated venue knows when a candle began** (`rustrade`, `rustrade-execution`, #1384), which
+  changes the results of some candle backtests:
+  - Under a session calendar with a `ClosedSessionPolicy` other than `Off`, a candle outside its
+    instrument's session fills no resting or held order. Every candle used to count as in the
+    session.
+  - Under a session calendar, a daily candle stamped after its session is taken as that session's
+    first. A resting order it opens beyond fills at the open, which used to fill at its limit.
+  - After a gap in the candles, an order placed during the gap is tested against the next candle's
+    low and high, as is an order that rested before the instrument's first candle. Both used to be
+    tested against its close alone.
+
+### Fixed
+
+- **What a resting option order holds on the simulated venue follows the position**
+  (`rustrade-execution`, #1370). It was set when the order rested, so a sale resting to close a long
+  held nothing after another sale had closed it, and the free balance was overstated until the
+  order was cancelled at its price for want of funds. A sale behind one that was cancelled or
+  expired kept holding a strike it no longer needed. Each fill, cancel and expiry on the option
+  now restates the holds of the orders left, with a balance event for each that moves, and an
+  order the account can no longer cover is cancelled at once as `EndReason::InsufficientFunds`.
+- **An option order that trades on arrival or at its release, and would leave another resting
+  uncovered, is refused by the simulated venue** (`rustrade-execution`, #1370). A sale already was
+  on arrival, unless `ShortPutCollateral::StrikeLessPremium` was set, where a put sale that closed
+  the long another rests to close was accepted without the collateral that one then needs. So was a
+  buy that bought back the short put another rests to buy back, without the premium that one then
+  pays. An order held for a bar or a fresh market is checked at its release, and cancelled as
+  `EndReason::InsufficientFunds`. To close a position that an order already rests to close, cancel
+  that order first.
+- **The simulated venue reports the shares a call sale gives back when it closes a long instead**
+  (`rustrade-execution`, #1370). A sale resting, or held for a bar or a fresh market, to open a
+  covered call holds its shares. If an order filled just before it left it a long to close, the
+  shares became free again with no balance event, so a client kept counting them as held.
+- **A simulated venue fed trades and candles, or candles of two timeframes, no longer fills a
+  resting order from the same trading twice** (`rustrade-execution`, `rustrade`, #1384). A candle
+  that repeats trades or finer candles already matched is left out for resting orders. Before, a
+  candle beside a feed of trades could fill an order from a low that traded before the order
+  arrived, and under `RestingLiquidity::Capped` its volume was given out again. When two candles of
+  different timeframes close at one instant, `DefaultInstrumentMarketData` still holds only the
+  first, but now warns, and the venue is given both. Of an instrument's bars at one instant, only
+  the first now releases a market order held under `MarketOrderTiming::NextBar`.
+- **A candle that repeats trading already matched no longer makes a stale market fresh on a
+  simulated venue** (`rustrade-execution`, `rustrade`, #1384). Beside trades or finer candles, an
+  hourly candle reset the market's age at its close, however long before the last trade was. The
+  market is now as old as the trading the candle repeats:
+  - Under `StaleMarketPolicy::Wait`, an order sent on that close waits if the last trade is older
+    than `max_age`, where it filled at once. The candle no longer releases orders that arrived since
+    the last trade the venue saw, or ends a feed reported down. An immediate-or-cancel or
+    fill-or-kill order does not wait: it is refused on that close, and one already held for the next
+    bar is ended by the candle if the venue has seen nothing trade since it arrived.
+  - Under any `StaleMarketPolicy`, it no longer counts as the first market seen after a halt.
+  - A candle is still fresh with nothing finer over it, beside quotes alone, and beside quotes and
+    trades unless the queue is modelled (`QueueModel::Displayed`).
+- **A market order that arrives partway through a bar no longer fills at that bar's open**
+  (`rustrade-execution`, #1385). Under `MarketOrderTiming::NextBar(NextBarPrice::Open)` it filled at
+  a price from before it was sent, by up to a whole bar. It now fills at the bar's close, unless it
+  arrived within a grace period of the bar's beginning. The new
+  `MockExecutionConfig::next_bar_grace` sets that period, and defaults to two round trips of the
+  venue's latency, so an order sent on a bar's close still fills at the next bar's open, one in a
+  cancel-then-open group included. The same goes for a limit order that `StaleMarketPolicy::Wait`
+  holds for the next bar.
+  - Give bars their `period`: without it, an order sent in a gap between bars of one session, or of
+    a venue with no session calendar, fills at the close.
+  - An order sent on daily bars between one trading day and the next, later than the grace period
+    after the close, fills at the open only if the venue has a session calendar.
+- **A simulated margin account's snapshot is refused by a restore into the other kind of margin
+  account** (`rustrade-execution`, #1374). A US stock margin account being liquidated, restored as a
+  cross margin account, had its stock sold whatever its margin level, with no notice, and the
+  margin calls of either kind outlived a restore into the other. `SimulatedVenue::from_snapshot`
+  now fails with the new `VenueRestoreError::MarginKindMismatch`. The snapshot records its kind to
+  tell. One written by an earlier release does not: it still loads, and is refused only if it
+  holds the calls or positions a US stock margin account with a `MarginEnforcement` records, and is
+  restored as a cross margin account.
+- **What a fill booked by an account snapshot did is reported** (`rustrade`, #1389). In
+  `OmsMode::Hedging`, a fill that arrives before its order is acknowledged waits for the report that
+  names the order. When an account snapshot was that report, the position the fill closed and its
+  reduce-only cut were applied but reported nowhere, and a `StateReplicaManager` did not make the
+  cut. When one snapshot closes several positions, only the last `PositionExit` is emitted, with a
+  warning.
+- **A fill on an amended order's new venue order id reaches the order's position**
+  (`rustrade`, #1394). A venue that amends by replacing the order, as Hyperliquid does, can report a
+  fill of the replacement before it answers the amend. In `OmsMode::Hedging`, such a fill opened a
+  position of its own or, while another order awaited its venue order id, waited for a report of the
+  new id, and was never booked if the answer came first. A fill that names its client order id is
+  now booked to the order's position at once, and one that waited is booked by the amend's answer.
+  - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
+    what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
+  - Still open: a fill that names no client order id, when no other order awaits an id, and one
+    of an order cancelled before its amend was answered.
+- **An amended Hyperliquid order is no longer looked up as ended while it rests**
+  (`rustrade-execution`, feature `hyperliquid`, #1399). While the replacement of an amended order
+  rests, Hyperliquid answers a lookup by client order id with the order it replaced, as cancelled.
+  So `fetch_order_status` and `fetch_ended_orders` reported a live order ended, and after an amend
+  whose answer was lost, or a cancel refused because the order had been replaced, the engine could
+  stop tracking it. An order found cancelled is now looked for among the open orders, and asked
+  about once more if it is not there. That costs one `frontendOpenOrders` (weight 20) per DEX and
+  up to one more `orderStatus` for each such order, and nothing where none is found cancelled.
+- **A cancel refused because an amend had replaced the order moves the engine to the new venue
+  order id** (`rustrade`, #1399). The `ExecutionManager` looks the order up, and when it found it
+  live under a new venue order id, the engine went on holding the old one, so the next cancel named
+  an order the venue no longer had. The report now links the id replaced, and states the order's
+  price, quantity and kind, which the amend may have changed.
+- **Some fills of an order with no `PositionId` are no longer lost while another order awaits its
+  venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
+  never came: one that had waited for the report that retired its order, one on an id its order was
+  replaced from, and one of an order with an amend in flight. It is now booked under its order id
+  and counted on `TearSheet::fills_routed_by_fallback`. A fill that first arrives after such an
+  order has retired can still be lost this way.
+
+## [0.26.0] - 2026-12-26
+
+### Added
+
 - **The IBKR live tests run on CI against the paper account** (CI, #1299). A new `IBKR Paper`
   workflow logs an IB Gateway container in to the paper account for each run, weekly in the US
   regular session and on demand, then runs the execution and market data live tests. The image is
@@ -42,8 +289,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   except that they follow the environment's proxy variables and the socket does not.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
-  SEC EDGAR reader does for its releases, so releases from another source can be timed the same
-  way before they are merged with those. Early closes are not known to it.
+  SEC EDGAR reader does by default for its releases, so releases from another source can be timed
+  the same way before they are merged with those. Early closes are not known to it.
+- **Earnings releases timed against the day's actual session** (`rustrade-data`, #1312).
+  `ReleaseTiming::from_session_calendar` places a release's instant against the session a
+  `SessionCalendar` gives for its day, so a release after an early close is `AfterClose`, where the
+  fixed 09:30 to 16:00 said `DuringSession`. So is one on a day with no session, whatever the time.
+  `SecEdgarClient::with_session_calendar` times the client's releases that way; without a calendar
+  it keeps the fixed hours. A calendar that cannot answer for a release's day fails the read with
+  the new `SecEdgarError::SessionCalendar`, and one that does not keep New York time is refused.
 - **Network options: a local address, a caller's TLS and a connect timeout**
   (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local
   address to connect from, for a venue that accepts an API key only from listed addresses; a
@@ -174,6 +428,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
   fills the order as if it carried no options, so its fills can differ from the live venue's: an
   algo such as Adaptive works the order over time, inside the spread.
+- **Daily margin interest on a stock margin account's debit balance, on a simulated venue**
+  (`rustrade-execution`, #909). The new `DailyMarginInterest` charges a loan once a day in arrears,
+  at a cutoff in the venue's time zone, for the days its `DailyAccrual` says the cutoff covers.
+  With `AccrualDays::Settlement`, and a cutoff where the market's trade date ends (20:00 New York
+  time for US stocks), it charges the settled debit for every calendar day, as US stock brokers
+  do. A loan repaid before the cutoff costs nothing. `PeriodicMarginInterest` stays the model for a
+  crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, netting the loan
+  against free cash, and short sale proceeds held as collateral.
+- **A daily borrow fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowModel` trait says what a short in a
+  stock is charged, and when. The one provided, `StockBorrowFee`, charges cash at a daily cutoff
+  for the shares the account is short, rounded up to whole lots, at a marked-up close times the
+  stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
+  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
+  each of which refuses an empty history. Set a model with `SimVenueOptions::with_stock_borrow` or
+  `SimulatedVenue::with_stock_borrow`. Shares borrowed for a sell that has not filled cost
+  nothing. Not modelled: monthly posting and recalls. The new `AccountState::short` gives
+  how much of an asset the account is short.
+- **A locate fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, #910). A short in a stock whose `StockBorrowTerms` have prices from the new
+  `with_locate_prices` pays, when the order that borrows the shares is accepted, a fee per share
+  for whole lots of them, reported as the new `CashFlowKind::LocateFee`. What a lot leaves over
+  covers the next short until the day's cutoff. Buying a short back returns no locate, no fee is
+  refunded, and an order whose fee the free balance cannot pay is refused. A caller's own model
+  answers `StockBorrowModel::locate`, which charges nothing unless implemented. A venue with a
+  shortability provider now refuses a short in a stock charged a borrow fee where the provider does
+  not say how much there is to borrow. Not modelled: the separate request for a locate that some
+  brokers require before the order. **Breaking:** `Reservation` has a new public field, `located`:
+  give `None` when building one.
+- **A US stock margin account on a simulated venue** (`rustrade-execution`, `rustrade`, #911). Give
+  the new `UsEquityMarginConfig` to `MockExecutionConfig::with_spot_margin`. An order that opens or
+  increases a position is refused, with `BalanceInsufficient`, if it would leave the account's
+  equity below its maintenance requirement, with every resting order counted as if filled: up to
+  four times the equity in long stock at FINRA's 25%. A held order is checked again when it is
+  released, and cancelled if the account can no longer support it. An order that only reduces a
+  position is never refused for margin. Below an equity of $2,000, which can be set, the account
+  borrows nothing to open a position. The requirements are FINRA Rule 4210's minimums
+  (`StockMarginRequirement::finra_minimum`) unless given a broker's own, by price band, side and
+  stock. Every instrument must be quoted in the account's cash. A `SimStart` below its requirement
+  is refused with the new `SimStartError::BelowMaintenance`, and so is `SpotFeeAsset::Received` at
+  build, since a US broker charges no fee in shares. Not modelled: concentration and options
+  requirements.
+- **Margin calls and liquidation of a US stock margin account** (`rustrade-execution`, #911). Off
+  unless set with `UsEquityMarginConfig::with_enforcement`. The venue then checks the account's
+  maintenance requirement after every input, and Regulation T's 50% (`with_initial` sets another) at
+  a daily cutoff before each session's close, for what the day's trades opened. So an account may
+  hold four times its equity during the day and twice overnight, and a fall in price alone does not
+  fail the daily check. `MarginEnforcement::Liquidate` liquidates at once. `MarginEnforcement::Call`
+  sends a `NoticeKind::MarginCall`, whose status is `maintenance` or `initial`, and liquidates what
+  is left of the shortfall a set number of business days later. A liquidation cancels the open
+  orders and closes only as much as ends the shortfall, the position that frees the most first, and
+  waits for a stock that is halted or whose session is closed. Nothing is checked while a stock held
+  or owed has no price yet, as after a restore. The cutoff needs a session calendar
+  on the venue: without one it panics when its clock first moves.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
@@ -309,9 +617,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
     underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
     `ibapi` 5 returned an empty chain.
-- **A simulated venue gives no price to a taker on the side a one-sided book lacks**
-  (`rustrade-execution`, #1294). A book that quotes offers and no bids has no one to sell to, and the last price says
-  only what traded before. Until now a market sell against it filled at the last price under
+- **BREAKING: A simulated venue gives no price to a taker on the side a one-sided book lacks**
+  (`rustrade-execution`, #1294). Backtest results can change where a book quotes one side only. A
+  book that quotes offers and no bids has no one to sell to, and the last price says only what
+  traded before. Until now a market sell against it filled at the last price under
   `SimFillConfig::BidAsk`, and under `Midpoint` and `LastPrice`, and a sell limit at or below the
   last price counted as marketable and filled. The venue now decides that before asking any fill
   model, custom ones included:
@@ -332,11 +641,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MarketSnapshot::lacks_counterparty` state the rule.
 
 - **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
-  WebSocket opened through `protocol::websocket::connect` or `connect_with_timeout` now sets
-  `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca trade-updates
-  and Binance margin user-data streams. Before, Nagle's
-  algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
-  peer acknowledged the previous one.
+  WebSocket opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with`
+  now sets `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca
+  trade-updates and Binance margin user-data streams. Before, Nagle's algorithm could hold a small
+  frame (a subscription, a pong, an authentication message) until the peer acknowledged the
+  previous one.
 - **WebSocket connections race IPv6 and IPv4** (`rustrade-integration`, #1291). Every WebSocket
   opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with` now
   dials as the REST clients do: when the host has addresses of both families, the other family
@@ -356,9 +665,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
   as its REST requests already did: install the system's CA bundle, or pass a TLS configuration
   with `NetworkOptions::with_tls`.
-- **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
+- **BREAKING: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
+- **A simulated venue asks its shortability provider about a margin account's shorts**
+  (`rustrade-execution`, #910). `SimulatedVenue::with_shortability` covered CFD shorts only, so a
+  spot sell that borrowed its base was always lent it. Such a sell is now refused with
+  `BorrowRejected` when the instrument is not shortable, when it would borrow past what is
+  available, or when a short-sale restriction is in effect and it is marketable, as a CFD short is.
+  `SimulatedVenue::borrow_capacity` counts what the provider leaves for a sell. The new
+  `AccountState::borrowed` gives the principal owed of an asset, without interest.
+- **`BorrowReject::available` on a refused amend is what is left beyond what the order already
+  takes** (`rustrade-execution`, #910). For a CFD sell it used to include the order's own quantity.
+- **BREAKING: `MockExecutionConfig::spot_margin` holds a `SpotMarginRegime`** (`rustrade-execution`,
+  #911), so that a simulated margin account can follow rules other than a crypto venue's.
+  `SpotMarginRegime::Cross` holds today's `SpotMarginConfig`, whose behaviour is unchanged.
+  `SpotMarginRegime::UsEquity` holds a `UsEquityMarginConfig` (see Added). `with_spot_margin` takes
+  a regime or either configuration. Code that sets the field wraps the configuration with `.into()`,
+  and code that reads it calls `cross` or `into_cross`. Serialised, the configuration now sits under
+  its regime's name: `"spot_margin": {"cross": {..}}`.
+- **BREAKING: `ShortabilityTable::new` takes how to describe an instrument it has no entry for**
+  (`rustrade-execution`, #910), and the table no longer implements `Default`. A gap in the data used
+  to allow every short. Pass `Shortability::new().with_shortable(false)` to refuse one, or
+  `Shortability::new()` to allow it as before.
 - **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
   `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
   `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every
@@ -380,8 +709,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
   digit was copied. The name produced is unchanged for every input.
 
-- **BREAKING:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
-  algo as IB names it), so a struct literal of it needs one.
+- **BREAKING: `client::ibkr::order::OrderContext` has a new `algo` field** (`rustrade-execution`,
+  feature `ibkr`, #882), an `IbAlgoFields`: the algo as IB names it. A struct literal of it needs
+  one.
 
 - **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP
   ban from a throttle** (`rustrade-data`, #1260). `BinanceHistoricalClient` now keeps a
@@ -409,14 +739,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
-- **`binance-sdk` 81.2.0 → 83.0.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
+- **`binance-sdk` 81.2.0 → 83.1.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
   corrects the type of a margin order's borrowed amount, which the clients already read for
   themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
   are unchanged, so the requests the clients send are too. An application that depends on
-  `binance-sdk` directly must move to the same version.
+  `binance-sdk` directly should move to the same version, so that only one copy is built.
+- **A `HoldingCostModel`'s or `MarginInterestModel`'s boundaries must be a fixed schedule**
+  (`rustrade-execution`, #910), as their contracts now say. A simulated venue could already skip
+  every boundary of a model that counts them from the instant it is asked from, such as an hour
+  after it. The built-in models keep a fixed schedule.
 
 ### Fixed
 
+- **A simulated venue's clock that jumps past an option's expiry charges interest on the loan its
+  delivery took** (`rustrade-execution`, #910). A put exercised without the shares, or a call
+  without the cash, borrows at the expiry. Interest boundaries later in the same `advance_time` or
+  `apply_market` were not charged. A driver that stops at each `next_deadline`, as `SimRunner` does,
+  was not affected.
+- **Option orders a simulated venue holds and releases together are costed in turn**
+  (`rustrade-execution`, #1364). Under `StaleMarketPolicy::Wait`, the first of two held sells could
+  be cancelled for want of funds although it only closed a long, because it was costed as if the
+  second were ahead of it. Two buys held against a short went wrong the same way. An order is now
+  costed without those released after it.
 - **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
   #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
   bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
@@ -471,6 +815,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to return only the releases since the succession, which looked complete. Retry with the
   predecessor's CIK added, or with the range starting on the notice's filing date.
 
+- **Alpaca option snapshots hold their quote, trade and implied volatility** (`rustrade-data`,
+  #1376). `AlpacaOptionSnapshot`'s `latest_quote`, `latest_trade` and `implied_volatility`, and
+  `greeks().implied_volatility`, were always `None`: the fields were read under names Alpaca does
+  not send. A serialised snapshot now also keeps its Greeks, under a new `greeks` key, where they
+  were dropped. One stored without the key still loads.
+- **`AlpacaOptionsClient::fetch_chain_snapshots` returns the whole option chain** (`rustrade-data`,
+  #1373). It returned only the contracts that expire before the upcoming weekend, and nothing when
+  there were none, because it listed the contracts with no expiration range and Alpaca then applies
+  that one. It now reads Alpaca's option chain endpoint. Expect far more snapshots (over 12,000 for
+  SPY, in 13 requests), and an API error instead of an empty result for an underlying Alpaca does
+  not know. `fetch_contracts` still has Alpaca's default range, now documented.
 - **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
   Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
   messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
@@ -499,13 +854,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused after the client shut down reports `Closed` too, since ibapi answers it with the same
   error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
   `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+- **BREAKING: IBKR balances can be read more than twice on a connection** (`rustrade-execution`,
+  feature `ibkr`, #1353). `fetch_balances` and `account_snapshot` made an account summary request
+  for each read. IB allows two per connection and does not act on the cancel `ibapi` sends for one,
+  so the third read and every later one failed with IB error 322 until the client reconnected. The
+  balances now come from IB's account updates, two requests for each account the login manages. The
+  read fails with `UnindexedClientError::Internal` if IB lists no cash balance for any one of the
+  accounts, where it returned the balances it had, or none. `BalanceAggregator::process` is replaced by
+  `process_ledger` and `process_account`, which take `ibapi`'s `AccountMultiValue`.
 - **The IBKR client reads balances from a Gateway that prefixes its ledger tags**
   (`rustrade-execution`, feature `ibkr`, #1351). TWS and IB Gateway have an API setting, "Prepend
-  '$LEDGER-' prefix to per-currency account values", that renames the account summary's
-  per-currency rows. With it on, `fetch_balances` and `account_snapshot` recognised none of them and
-  answered with no balances, as if the account held no cash. Both forms are read now. A summary that
-  lists no cash balance at all fails the read with `UnindexedClientError::Internal`, where it
-  returned an empty set.
+  '$LEDGER-' prefix to per-currency account values", that renames an account's
+  per-currency values. With it on, `fetch_balances` and `account_snapshot` recognised none of them
+  and answered with no balances, as if the account held no cash. Both forms are read now.
 - **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
   (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
   IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
@@ -529,6 +890,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
   start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
   never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+- **A cross margin account restored without a liquidation setting borrows again**
+  (`rustrade-execution`, #1369). A `SimulatedVenue` snapshot taken during a liquidation, restored
+  with a `SpotMarginConfig` that sets none, stayed "being liquidated" for good and refused every
+  loan. The restore now ends the liquidation, and drops an outstanding margin call.
 - **A simulated venue no longer prices against an L1 book the market has moved past** (`rustrade`,
   #1285). On a feed that turns from quotes to bars, `DefaultInstrumentMarketData::market_snapshot`
   passed the last book's bid and ask through, however old, beside a newer candle's close. Under
@@ -546,8 +911,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
   only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
   lacked filled in from it. A book stamped at or after the close now gives the sides even with one
-  side or neither: a side it has stands, and a side it lacks stays missing. `BidAskFillModel` still falls back to
-  the last price for a missing side (#1294).
+  side or neither: a side it has stands, and a side it lacks stays missing. A simulated venue
+  gives a taker on the missing side no price (#1294).
 
 ## [0.25.0] - 2026-12-15
 

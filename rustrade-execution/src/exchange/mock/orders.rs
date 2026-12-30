@@ -22,6 +22,42 @@ use thiserror::Error;
 /// An open order held by a simulated venue.
 pub type OpenOrder = Order<ExchangeId, InstrumentNameExchange, Open>;
 
+/// Shares of a stock a venue located for an account to borrow, which count until their locate
+/// lapses. See [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel)'s `# Locates`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+pub struct LocatedShares {
+    /// How many.
+    pub shares: Decimal,
+    /// The first instant they no longer count.
+    pub until: Timestamp,
+}
+
+impl LocatedShares {
+    /// `located`, or `None` if it has lapsed at `now` or is of no shares.
+    pub(super) fn live(located: Option<Self>, now: Timestamp) -> Option<Self> {
+        located.filter(|located| now < located.until && located.shares > Decimal::ZERO)
+    }
+
+    /// Both, less what has lapsed at `now`, taken to lapse when the first of them does.
+    pub(super) fn join(a: Option<Self>, b: Option<Self>, now: Timestamp) -> Option<Self> {
+        match (Self::live(a, now), Self::live(b, now)) {
+            (Some(a), Some(b)) => Some(Self {
+                shares: a.shares + b.shares,
+                until: a.until.min(b.until),
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// No more than `shares` of them.
+    pub(super) fn at_most(self, shares: Decimal) -> Self {
+        Self {
+            shares: self.shares.min(shares),
+            ..self
+        }
+    }
+}
+
 /// The balance a venue is holding against one resting order.
 ///
 /// Recorded so the venue settles on a fill, and releases on a cancel, **exactly** what it took when
@@ -29,7 +65,8 @@ pub type OpenOrder = Order<ExchangeId, InstrumentNameExchange, Open>;
 /// could make disagree with the one the client was told about. A CFD fill is the exception: what
 /// it costs depends on the position it trades against, which can move while the order rests, so
 /// its hold is released and the fill costed afresh (see `SimulatedVenue`'s reserved balances). So
-/// is a fill under a dated fee model whose schedule changed while the order rested.
+/// is a fill under a dated fee model whose schedule changed while the order rested. A resting
+/// option order's hold is restated as the position and the orders before it change.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Reservation {
     /// The asset the order pays with: quote for a buy or a CFD, base for a spot sell.
@@ -54,9 +91,9 @@ pub struct Reservation {
     /// default at placement, so that a resting order's later fill borrows or repays as it
     /// was placed to.
     pub effect: MarginEffect,
-    /// The interest a margin account charged on [`borrowed`](Self::borrowed) when it lent it, not
-    /// yet reported. Empty unless the order borrowed when it rested or was held and has traded
-    /// nothing since: the interest on a loan a fill takes is reported after that fill.
+    /// What a margin account charged for [`borrowed`](Self::borrowed) when it lent it, interest and
+    /// any locate fee, not yet reported. Empty unless the order borrowed when it rested or was held
+    /// and has traded nothing since: the charge on a loan a fill takes is reported after that fill.
     ///
     /// The balance restated when the order rested already includes the charge. Its cash flow is
     /// held back because nothing has traded: no position exists yet for it to belong to. The
@@ -67,6 +104,11 @@ pub struct Reservation {
     /// An order still open when a run stops has reported neither. Its balance includes the charge,
     /// but no cash flow reports it until the order is cancelled or expires.
     pub unreported_interest: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
+    /// The shares it [`borrowed`](Self::borrowed) that a stock borrow model located, until their
+    /// locate lapses, or `None` if they needed none. Those repaid before then are still located,
+    /// for the account's next short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located: Option<LocatedShares>,
 }
 
 impl Reservation {
@@ -639,6 +681,29 @@ impl OpenOrders {
         resting.queue_ahead = queue_ahead;
     }
 
+    /// Sets what is held against the order resting under `cid` to `amount` of `asset`, leaving the
+    /// rest of its reservation. Moves nothing on the book.
+    ///
+    /// # Panics
+    /// If no order rests under `cid`, or nothing was reserved for it, as for a seeded one. The
+    /// caller has just read its reservation off this book, so either is a bug in the venue.
+    pub(crate) fn set_hold(
+        &mut self,
+        cid: &ClientOrderId,
+        asset: AssetNameExchange,
+        amount: Decimal,
+    ) {
+        let reservation = self
+            .by_id
+            .get_mut(cid)
+            .and_then(|resting| resting.reservation.as_mut());
+        let Some(reservation) = reservation else {
+            panic!("OpenOrders set the hold of {cid}, for which nothing is reserved");
+        };
+        reservation.asset = asset;
+        reservation.amount = amount;
+    }
+
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market
     /// order, or a limit order that arrived on a stale market.
     ///
@@ -670,10 +735,39 @@ impl OpenOrders {
     /// Whether any order held on `instrument` is still working after `at`: one that does not retire
     /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
     pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.any_held_past(instrument, at, |_| true)
+    }
+
+    /// [`holds_past`](Self::holds_past), asked only of the orders that arrived before `arrival`.
+    pub(crate) fn holds_past_from_before(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        arrival: Timestamp,
+    ) -> bool {
+        self.any_held_past(instrument, at, |cid| self.arrived_before(cid, arrival))
+    }
+
+    /// Whether any order held on `instrument` that is `counted` is still working after `at`.
+    fn any_held_past(
+        &self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        counted: impl Fn(&ClientOrderId) -> bool,
+    ) -> bool {
         self.held_on(instrument)
             .iter()
+            .filter(|cid| counted(cid))
             .filter_map(|cid| self.by_id.get(cid))
             .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
+    }
+
+    /// Whether the order held under `cid` arrived before `instant`. A held order cannot be amended,
+    /// so its [`Open::time_exchange`] is when it arrived.
+    pub(crate) fn arrived_before(&self, cid: &ClientOrderId, instant: Timestamp) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| resting.order.state.time_exchange < instant)
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.
@@ -843,6 +937,15 @@ impl OpenOrders {
     /// matching, or an explicit sort for a snapshot.
     pub fn iter(&self) -> impl Iterator<Item = &OpenOrder> + '_ {
         self.by_id.values().map(|resting| &resting.order)
+    }
+
+    /// Every open order the venue holds nothing against, in no particular order: see
+    /// [`RestingOrder::reservation`].
+    pub fn iter_unreserved(&self) -> impl Iterator<Item = &OpenOrder> + '_ {
+        self.by_id
+            .values()
+            .filter(|resting| resting.reservation.is_none())
+            .map(|resting| &resting.order)
     }
 
     /// One instrument's resting orders on one side, **best price first** and earliest first within
@@ -1252,6 +1355,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located: None,
         };
 
         let Err(AlreadyResting(refused)) = open.insert(RestingOrder::new(
@@ -1515,6 +1619,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
+            located: None,
         }
     }
 

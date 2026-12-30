@@ -39,6 +39,7 @@ use rustrade::{
         backtest,
         market_data::{BacktestMarketData, MarketDataStreamed},
         run_backtests,
+        summary::BacktestResult,
     },
     engine::state::{
         EngineState,
@@ -48,6 +49,7 @@ use rustrade::{
         trading::TradingState,
     },
     error::RustradeError,
+    execution::sim::VenueFeedError,
     risk::DefaultRiskManager,
     statistic::time::Daily,
     strategy::DefaultStrategy,
@@ -102,16 +104,11 @@ fn candle_at(close_time: Timestamp, close: Decimal) -> ScriptItem {
         time_received: close_time,
         exchange: ExchangeId::BinanceSpot,
         instrument: InstrumentIndex::new(0),
-        kind: DataKind::Candle(Candle {
-            close_time,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: Some(dec!(1)),
-            trade_count: Some(1),
-            spread: None,
-        }),
+        kind: DataKind::Candle(
+            Candle::new(close_time, close, close, close, close)
+                .with_volume(Some(dec!(1)))
+                .with_trade_count(Some(1)),
+        ),
     }))
 }
 
@@ -225,15 +222,13 @@ where
     .trading_state(TradingState::Enabled)
     .build();
 
-    Arc::new(BacktestArgsConstant {
+    Arc::new(BacktestArgsConstant::new(
         instruments,
-        venue_options: Default::default(),
         executions,
         market_data,
-        summary_interval: Daily,
+        Daily,
         engine_state,
-        aux_events: NoAuxEvents,
-    })
+    ))
 }
 
 fn args_dynamic(
@@ -475,4 +470,112 @@ async fn each_backtest_re_reads_the_source() {
         3,
         "1 construction + 1 read per backtest - the documented 1 + N cost of a streamed source"
     );
+}
+
+/// A one-second candle closing at `close_time`, which says how long it lasted.
+fn second(close_time: &str, close: Decimal) -> ScriptItem {
+    lasting(close_time, close, 1)
+}
+
+/// [`candle`], lasting `period` seconds.
+fn lasting(close_time: &str, close: Decimal, period: u64) -> ScriptItem {
+    candle(close_time, close).map(|mut event| {
+        if let MarketStreamEvent::Item(MarketEvent {
+            kind: DataKind::Candle(candle),
+            ..
+        }) = &mut event
+        {
+            candle.period = Some(std::time::Duration::from_secs(period));
+        }
+        event
+    })
+}
+
+/// Two of the strategy's minute bars.
+fn minutes() -> Script {
+    vec![
+        lasting("2025-03-25T00:01:00Z", dec!(50_000), 60),
+        lasting("2025-03-25T00:02:00Z", dec!(50_100), 60),
+    ]
+}
+
+/// Run a backtest over `market_data` whose venues are also fed `venue_feed`.
+async fn backtest_with_venue_feed(
+    market_data: Script,
+    venue_feed: Script,
+    calls: Arc<AtomicUsize>,
+) -> Result<BacktestResult<Daily, StreamedBacktestState>, RustradeError> {
+    let market_data = MarketDataStreamed::new(factory(market_data, Arc::default()))
+        .await
+        .unwrap();
+    let venue_feed = MarketDataStreamed::new(factory(venue_feed, calls))
+        .await
+        .unwrap();
+    let args = Arc::into_inner(args_constant(market_data).await)
+        .expect("nothing else holds it")
+        .with_venue_feed(venue_feed);
+    backtest(Arc::new(args), args_dynamic("venue-feed")).await
+}
+
+/// A venue feed changes neither when the run starts and ends nor what the strategy is shown.
+#[tokio::test]
+async fn a_venue_feed_moves_neither_the_session_nor_what_the_engine_sees() {
+    let market_data = MarketDataStreamed::new(factory(minutes(), Arc::default()))
+        .await
+        .unwrap();
+    let without = backtest(args_constant(market_data).await, args_dynamic("venue-feed"))
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let feed = vec![
+        second("2025-03-25T00:00:30Z", dec!(1)),
+        second("2025-03-25T00:01:30Z", dec!(40_000)),
+        second("2025-03-25T00:05:00Z", dec!(2)),
+    ];
+    let with = backtest_with_venue_feed(minutes(), feed, Arc::clone(&calls))
+        .await
+        .unwrap();
+
+    assert_eq!(with, without);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one to build, one to run");
+}
+
+/// A venue feed that cannot be used fails the backtest, with no result.
+#[tokio::test]
+async fn a_venue_feed_that_cannot_be_used_aborts_the_backtest() {
+    let first = second("2025-03-25T00:01:30Z", dec!(50_000));
+    let no_period = vec![
+        lasting("2025-03-25T00:01:00Z", dec!(50_000), 60),
+        candle("2025-03-25T00:02:00Z", dec!(50_100)),
+    ];
+    let cases = [
+        (
+            minutes(),
+            vec![first.clone(), Err(source_failure())],
+            source_failure(),
+        ),
+        (
+            no_period,
+            vec![first],
+            VenueFeedError::BarWithoutPeriod {
+                instrument: InstrumentIndex::new(0),
+                time: ts("2025-03-25T00:02:00Z"),
+            }
+            .into(),
+        ),
+        (
+            minutes(),
+            vec![second("2024-03-25T00:00:00Z", dec!(1))],
+            VenueFeedError::ReachedNoVenue {
+                early: 1,
+                unlisted: 0,
+            }
+            .into(),
+        ),
+    ];
+    for (market_data, venue_feed, expected) in cases {
+        let result = backtest_with_venue_feed(market_data, venue_feed, Arc::default()).await;
+        assert_eq!(result.unwrap_err(), expected);
+    }
 }

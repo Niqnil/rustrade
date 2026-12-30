@@ -652,7 +652,7 @@ ibapi=6.2.0  # 2026-12-17 | Financial protocol, community-maintained, no officia
 # the caller's socket. The API changes (renamed order and execution types, `SubscriptionItem::Gap`, new
 # `Reconnecting` / `TwsLinkLost` errors, `ConnectionReset` now meaning a write that may have reached TWS,
 # notice 404 a warning, default one-shot timeouts) are handled in the IBKR clients; see CHANGELOG.
-binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=83.1.0  # 2026-12-24 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1355,6 +1355,21 @@ binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients
 # process access. No RUSTSEC advisory for binance-sdk (advisory-db 068bac9e).
 # Dependency surface: the normalized Cargo.toml differs only in `version`. Our Cargo.lock delta is
 # binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
+#
+# Re-verified against the =83.1.0 crates.io source on 2026-12-24 (83.0.0 -> 83.1.0, the whole delta read).
+# .crate sha256 fc3db9226a9eeec780bbcb9bd09adc87f64ebf4bf3963b80b44b0e03f84369bc matches the index; not
+# yanked; publisher unchanged (solutionsGH, 2026-12-17); published from git
+# c865435163f6c67742739b06d3c113823228a95d.
+# EVERYTHING WE COMPILE IS BYTE-IDENTICAL to 83.0.0: `src/common/` (`common/websocket.rs` md5
+# b66fb659138af42f6bbb37663189dc3c), `src/spot/`, `src/margin_trading/`, `src/lib.rs` and `build.rs`. So
+# items 2 and 3, the REST error mapping, the disconnected-connection property and both standing caveats hold
+# by construction, at the same lines.
+# What changed: `wallet` gains a signed `cancel_withdraw` endpoint, and `sub_account` two doc lines; neither
+# is compiled under `spot` + `margin_trading`.
+# Security: PASS. No new `unsafe`, host, env, filesystem or process access in `src/`. No OSV advisory for
+# binance-sdk (queried 2026-12-24).
+# Dependency surface: the normalized Cargo.toml differs only in `version` and one `wallet` `[[example]]`. Our
+# Cargo.lock delta is binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
@@ -1375,6 +1390,22 @@ quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements)
 #   UTF-8 and the lossy conversion could never have substituted a replacement character. The two
 #   `quick_xml::de::from_str` call sites (the serde path, which is the bulk of Flex parsing) are
 #   untouched by the QName change.
+#   Re-reviewed @ 0.43.0 (2026-12-29), against the crates.io source, read only. Published 2026-12-20 from git
+#   c454ec19de406fa4e880828a43af8d864131f400; `.crate` sha256
+#   d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7 matches the index; not yanked. The package
+#   has CRLF line endings, so diff it with `--strip-trailing-cr`. Still `#![forbid(unsafe_code)]` crate-wide,
+#   no build.rs, `[dependencies]` identical to 0.42.0, no advisories. The Cargo.lock delta is version + checksum.
+#   Consumer-side change: `Error`'s `Display` (and `DeError::InvalidXml`'s through it) now names only the kind of
+#   failure ("ill-formed XML"); the detail is in `source()`. The three `quick_xml::de::from_str` sites in
+#   ibkr/flex/ write the causes into their message, before it is token-scrubbed and bounded, because the causes
+#   embed the input as the old message did.
+#   Other changes in the read path, none of which alters how a valid Flex statement is read: more invalid XML
+#   is refused (a namespace prefix or the default namespace declared twice on one element, a reserved default
+#   namespace, an empty prefix, an attribute with no name, `&#xFFFE;`, `&#xFFFF;`); entity expansion in one
+#   attribute value stops at 10,000,000 bytes; `xs:list` values split on any XML whitespace; `xsi:nil` follows
+#   the rules of `xs:boolean`; duplicate and missing fields are `DeError` variants of their own, with the same
+#   messages. The rest of the release is the writer, the serializer and the `encoding` feature, which we do
+#   not use.
 csv  # 2026-11-13 | New direct dep, optional, behind `rustrade-data`'s `alpha-vantage` feature (reads Alpha Vantage's earnings calendar, served only as CSV with quoted fields; parsed in memory via `ReaderBuilder::from_reader`). Reviewed @ 1.4.0 with csv-core 0.1.13: BurntSushi/rust-csv, Unlicense/MIT, ~291M downloads, released 2025-10-17, repo active. `.crate` sha256 of both match Cargo.lock. No build.rs (`build = false`), no proc macro, no network, env or process use in library src; filesystem access only in the opt-in `from_path` constructors, which we do not call. csv-core has zero `unsafe`; csv has four, all `str::from_utf8_unchecked` in `string_record.rs` (get, as_slice, iterator next/next_back), each behind UTF-8 validation on every construction path read (`StringRecord::read` validates and errors on invalid UTF-8). No cargo features. Deps: csv-core (-> memchr, default features off), itoa, ryu, serde_core (no serde_derive). NET-NEW SURFACE: none in Cargo.lock (already transitive via `dbn` and `prettytable-rs`); the lock diff is the `rustrade-data -> csv` edge alone; under `alpha-vantage` alone it adds the csv and csv-core nodes. No RUSTSEC advisories for csv or csv-core. Also enabled by `rustrade-data`'s `lse` feature since 2026-11-27 (parses the provider's verified CSV export chunks in memory, same API; under `lse` alone it likewise adds the csv and csv-core nodes). Also enabled by `rustrade-data`'s `us-treasury` feature since 2026-12-02 (parses Treasury's par yield curve archive CSVs in memory, same API, `ReaderBuilder::from_reader`; under `us-treasury` alone it likewise adds the csv and csv-core nodes). Also enabled by `rustrade-data`'s `cboe` feature since 2026-12-02 (parses Cboe's index history, VX settlement and contract-list CSVs in memory, same API, `ReaderBuilder::from_reader`; under `cboe` alone it likewise adds the csv and csv-core nodes). Not pinned: any version bump needs review.
 libm  # 2026-11-13 | New direct dep of `rustrade-pricing` (exp, ln, erfc, sinh, tanh for the option models), chosen so results are bit-identical across platforms rather than depending on the platform's C maths library. Reviewed @ 0.2.16: rust-lang/compiler-builtins (Rust project, multiple maintainers), MIT, ~590M downloads, released 2026-01-24. `.crate` sha256 b6d2cec3... matches Cargo.lock. Zero runtime dependencies (dev-dep no-panic only). build.rs + configure.rs read only cargo's CARGO_CFG_*/TARGET/OPT_LEVEL env and the opt-in ENSURE_NO_PANIC, and emit cfgs; no network, filesystem or process use in build or library. `unsafe` is confined to the `arch` module (default feature): `sqrtsd`/`sqrtss` inline asm and FMA with CPUID detection on x86 SSE2, plus aarch64/wasm intrinsics; sqrt and fma are correctly rounded in hardware and software alike, so the arch paths do not change results. The functions we call (exp, log, erfc, sinh, tanh) are pure software on every target. NET-NEW SURFACE: none in Cargo.lock (already transitive via num-traits); the lock diff is the `rustrade-pricing -> libm` edge. No RUSTSEC advisories. Not pinned: any version bump needs review, and must re-check that the called functions stay software implementations (a hardware path with different rounding would break cross-platform determinism).
 jiff  # 2026-12-01 | Direct dep of every crate (instants, spans, civil dates, time zones; replaced chrono and chrono-tz), and in every crate's public API. Reviewed @ 1.0.3 with jiff-core 1.0.2 (renamed `jcore` in jiff's manifest, which is how the index lists it) and jiff-tzdb 1.0.0: BurntSushi/jiff, one owner and one repo for all three, Unlicense OR MIT. `.crate` sha256 of all three match the index; jiff 1.0.3 and jiff-core 1.0.2 published together from one commit. No build.rs (`build = false` in each), no proc macro, no network, process, asm or ctor code. `unsafe` on Linux: `tz/timezone.rs` (tagged-pointer `Arc` representation, with SAFETY comments and an alignment assert) and `fmt/buffer.rs`/`fmt/mod.rs` (`MaybeUninit` and `from_utf8_unchecked` behind SAFETY comments) in jiff, and one block in jiff-core (`util/mod.rs` `ArrayStr::as_str`: `from_utf8_unchecked` over bytes only ever filled from `&str`, behind a SAFETY comment); the `unsafe` in jiff's `tz/system/{android,windows,wasm_emscripten}` is target-gated off; TZif parsing is safe Rust. MUST stay `default-features = false, features = ["std", "serde", "tzdb-bundle-always"]`: with the bundle alone nothing is read from disk, and names resolve through `TimeZoneDatabase::bundled()`. If a downstream crate unifies `tzdb-zoneinfo` or `tz-system` on, jiff also reads `TZ`/`TZDIR`, the system zoneinfo directories and `/etc/localtime`, read-only; our lookups still go to the bundle. Compiled deps on Linux x86_64: jiff-core, jiff-tzdb (both new) and serde_core (already in tree), depth 2; portable-atomic, portable-atomic-util, windows-link, js-sys, wasm-bindgen and jiff-tzdb-platform are target-gated off, and `Cargo.lock` also lists jiff-static (proc macro, behind `cfg(any())` and an unused feature) and log (jiff's and jiff-core's `logging` feature, off); jiff-static is never compiled, and jiff adds no `log` edge (`log` is compiled for other crates). No RUSTSEC advisories. Not pinned: any version bump needs review, including a jiff-core bump arriving through it.
@@ -1679,8 +1710,14 @@ databento  # 2026-09-13 | Direct dep (historical + live market data). Meets the 
 #   `PitSymbolMap` and `DynDecoder`, none of which moved; `is_heartbeat()`'s new text check only
 #   picks databento's log level. The default upgrade policy is still `UpgradeToV3`, so the live and
 #   historical clients still decode version 3 records.
+#   Re-verified @ 0.65.1 on 2026-12-29 (#1402; databento only, dbn stays 0.74.0), against the crates.io source,
+#   read only: git ad2d900ce381d980ed5015533d136b861929b5f8, sha256
+#   ddb935266fc307a6e90491aae630f93b910d41fb68828b8218e8d4bb2e61ee20. The src/ delta outside tests and doc links
+#   is two fixes: a live subscribe or unsubscribe with no symbols returns `Error::BadArgument` instead of
+#   panicking on an underflow, and a resumed batch download restarts its checksum (we do not call batch
+#   download). Still zero `unsafe`, no build.rs, and only two dev-dependency versions move in its manifest.
 
-proptest  # 2026-12-22 | New direct dev-dependency of `rustrade-data`: generates filing indices for the SEC EDGAR release-pairing properties. Tests only, never in a user's build. Reviewed @ 1.12.0 (proptest-rs/proptest, MIT OR Apache-2.0). MUST stay `default-features = false, features = ["std"]`: the defaults add process forking and timeouts. Tests set `failure_persistence: None`, since a failure otherwise writes a regression file into the source tree.
+proptest  # 2026-12-22 | Direct dev-dependency of `rustrade-data`, where it generates filing indices for the SEC EDGAR release-pairing properties, and since 2026-12-26 of `rustrade-execution`, where it generates the orders and market data of the simulated venue's option ledger properties. Tests only, never in a user's build. Reviewed @ 1.12.0 (proptest-rs/proptest, MIT OR Apache-2.0). MUST stay `default-features = false, features = ["std"]`: the defaults add process forking and timeouts. Tests set `failure_persistence: None`, since a failure otherwise writes a regression file into the source tree.
 #   Cargo.lock already listed proptest 1.11.0, uncompiled; it moves to 1.12.0. Newly compiled:
 #   proptest, core_detect 1.0.0 (CPU feature detection), rand_xorshift 0.5.0
 #   (`#![forbid(unsafe_code)]`) and unarray 0.1.4 (array initialisation). The `unsafe` in the

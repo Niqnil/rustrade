@@ -131,7 +131,10 @@ pub(crate) mod log_excerpt;
 pub(crate) mod test_http;
 
 // A loopback address that refuses connections, for the transport-failure tests.
-#[cfg(all(test, any(feature = "alpaca", feature = "hyperliquid")))]
+#[cfg(all(
+    test,
+    any(feature = "alpaca", feature = "hyperliquid", feature = "ibkr")
+))]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 pub(crate) mod test_refusing;
 
@@ -1220,7 +1223,10 @@ pub(crate) fn ended_status(
 /// [`OrderStatusClient::fetch_order_status`] reads it.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum VenueOrderStatus {
-    /// The order is live at the venue, in this state. Boxed, as `Unknown` carries nothing.
+    /// The order is live at the venue, in this state and on the terms the venue lists for it now. A
+    /// term the venue does not list is a stand-in, as the client's docs say. The engine's execution
+    /// manager adopts the terms of an order an amend has replaced under another venue order id.
+    /// Boxed, as `Unknown` carries nothing.
     Live(Box<Order<ExchangeId, InstrumentNameExchange, Open>>),
     /// The order has ended, as this says.
     Ended(Box<UnindexedInactiveOrder>),

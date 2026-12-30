@@ -5,9 +5,10 @@ use tokio::net::TcpSocket;
 
 /// A loopback address that refuses every connection for as long as the returned socket lives.
 ///
-/// The socket is bound but never listens, so a connect to it is refused, and its port stays
-/// taken. A port bound and then released instead can be handed to a server another test starts
-/// meanwhile, which would then answer the request the test means to fail.
+/// The socket is bound but never listens, so its port stays taken and Linux refuses a connect to
+/// it; another system may leave the connect unanswered instead. A port bound and then released can
+/// be handed to a server another test starts meanwhile, which would then answer the request the
+/// test means to fail.
 pub(crate) fn refusing_addr() -> (TcpSocket, SocketAddr) {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();

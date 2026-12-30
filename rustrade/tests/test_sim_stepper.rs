@@ -43,7 +43,7 @@ use rustrade::{
         AccountStreamEvent,
         sim::{
             SimEngine, SimExecutionBuild, SimExecutionBuilder, SimRunner, SimStart, SimStartError,
-            SimStepError, SimStepper, SimVenueOptions, StartBalance,
+            SimStepError, SimStepper, SimVenueOptions, StartBalance, VenueFeedError,
         },
     },
     risk::DefaultRiskManager,
@@ -77,7 +77,9 @@ use rustrade_execution::{
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, StrategyId},
-        request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
+        request::{
+            CancelThenOpen, OrderRequestCancel, OrderRequestOpen, RequestCancel, RequestOpen,
+        },
         state::{InactiveOrderState, OrderState},
     },
 };
@@ -93,6 +95,7 @@ use rustrade_instrument::{
         name::InstrumentNameExchange,
     },
     test_utils::instrument,
+    test_utils::logs::capture,
 };
 use rustrade_integration::collection::one_or_many::OneOrMany;
 
@@ -155,16 +158,11 @@ fn bar_from(instrument: usize, secs: i64, open: Decimal, close: Decimal) -> Engi
         time_received: at(secs),
         exchange: EXCHANGE,
         instrument: InstrumentIndex::new(instrument),
-        kind: DataKind::Candle(Candle {
-            close_time: at(secs),
-            open,
-            high: open.max(close),
-            low: open.min(close),
-            close,
-            volume: Some(dec!(10)),
-            trade_count: Some(5),
-            spread: None,
-        }),
+        kind: DataKind::Candle(
+            Candle::new(at(secs), open, open.max(close), open.min(close), close)
+                .with_volume(Some(dec!(10)))
+                .with_trade_count(Some(5)),
+        ),
     }))
 }
 
@@ -2272,7 +2270,9 @@ fn the_same_inputs_give_the_same_events() {
 /// every event, and by a stepper.
 #[derive(Debug, Default)]
 struct EveryBar {
-    acted: Mutex<FnvHashMap<InstrumentIndex, Timestamp>>,
+    acted: Mutex<FnvHashMap<InstrumentIndex, (Timestamp, Side)>>,
+    /// Sells as soon as the buy is filled, rather than on the next bar.
+    sells_at_once: bool,
 }
 
 impl AlgoStrategy for EveryBar {
@@ -2291,21 +2291,29 @@ impl AlgoStrategy for EveryBar {
             .instruments(&InstrumentFilter::None)
             .filter_map(|instrument| {
                 let bar = instrument.data.candle?.close_time;
-                if acted.get(&instrument.key) == Some(&bar) || !instrument.orders.0.is_empty() {
-                    return None;
-                }
-                acted.insert(instrument.key, bar);
-
                 let side = match instrument.position.positions.is_empty() {
                     true => Side::Buy,
                     false => Side::Sell,
                 };
+                let done = acted.get(&instrument.key).is_some_and(|(acted_on, acted)| {
+                    let exits = self.sells_at_once && (*acted, side) == (Side::Buy, Side::Sell);
+                    *acted_on == bar && !exits
+                });
+                if done || !instrument.orders.0.is_empty() {
+                    return None;
+                }
+                acted.insert(instrument.key, (bar, side));
+
                 Some(OrderRequestOpen {
                     key: OrderKey {
                         exchange: instrument.instrument.exchange,
                         instrument: instrument.key,
                         strategy: StrategyId::new("every-bar"),
-                        cid: ClientOrderId::new(format!("{}-{}", instrument.key, bar.as_second())),
+                        cid: ClientOrderId::new(format!(
+                            "{}-{}-{side}",
+                            instrument.key,
+                            bar.as_second()
+                        )),
                     },
                     state: RequestOpen::new(
                         side,
@@ -2387,6 +2395,59 @@ fn bars() -> Vec<(Timestamp, Vec<EngineEvent<DataKind>>)> {
     .collect()
 }
 
+/// Runs `strategy` over `source` through the runner a backtest uses, over the same venues and
+/// `Engine` as [`session`], with `venue_events` as its venue feed if there are any.
+async fn streamed(
+    latency_ms: u64,
+    strategy: EveryBar,
+    source: Vec<Timed<EngineEvent<DataKind>>>,
+    venue_events: Vec<MarketEvent<InstrumentIndex, DataKind>>,
+) -> (TestEngine<EveryBar>, Vec<Fill>) {
+    let instruments = instruments();
+    let build = SimExecutionBuilder::new(&instruments)
+        .add_venue_with_start(
+            config(latency_ms),
+            SimVenueOptions::default(),
+            usdt(dec!(10_000)),
+        )
+        .unwrap()
+        .build();
+    let SimExecutionBuild {
+        execution_tx_map,
+        venues,
+    } = build;
+    let clock = HistoricalClock::new(at(0));
+    let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+        DefaultInstrumentMarketData::default()
+    })
+    .time_engine_start(at(0))
+    .trading_state(TradingState::Enabled)
+    .build();
+    let mut engine: TestEngine<EveryBar> = Engine::new(
+        clock.clone(),
+        state,
+        execution_tx_map,
+        InFlightDeadlines::default(),
+        strategy,
+        DefaultRiskManager::default(),
+    );
+
+    let mut booked = Vec::new();
+    let mut runner = SimRunner::new(venues, stream::iter(source), clock);
+    if !venue_events.is_empty() {
+        runner = runner.with_venue_feed(stream::iter(
+            venue_events
+                .into_iter()
+                .map(|event| Ok(MarketStreamEvent::Item(event))),
+        ));
+    }
+    let mut feed = runner.inspect(|event| booked.extend(fills([event])));
+    async_run(&mut feed, &mut engine).await;
+    drop(feed);
+
+    (engine, booked)
+}
+
 #[tokio::test]
 async fn stepping_books_what_a_backtest_over_the_same_bars_books() {
     // Stepped.
@@ -2402,41 +2463,11 @@ async fn stepping_books_what_a_backtest_over_the_same_bars_books() {
     let audits = stepped.stepper.finish(&mut stepped.engine).unwrap();
     stepped_fills.extend(fills(events(&audits)));
 
-    // Streamed, through the runner a backtest uses, over the same venues and Engine.
-    let instruments = instruments();
-    let build = SimExecutionBuilder::new(&instruments)
-        .add_venue_with_start(config(0), SimVenueOptions::default(), usdt(dec!(10_000)))
-        .unwrap()
-        .build();
-    let SimExecutionBuild {
-        execution_tx_map,
-        venues,
-    } = build;
-    let clock = HistoricalClock::new(at(0));
-    let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
-        DefaultInstrumentMarketData::default()
-    })
-    .time_engine_start(at(0))
-    .trading_state(TradingState::Enabled)
-    .build();
-    let mut streamed: TestEngine<EveryBar> = Engine::new(
-        clock.clone(),
-        state,
-        execution_tx_map,
-        InFlightDeadlines::default(),
-        EveryBar::default(),
-        DefaultRiskManager::default(),
-    );
     let source = bars()
         .into_iter()
         .flat_map(|(time, events)| events.into_iter().map(move |event| Timed::new(event, time)))
         .collect::<Vec<_>>();
-    let mut streamed_fills = Vec::new();
-    let mut feed = SimRunner::new(venues, stream::iter(source), clock).inspect(|event| {
-        streamed_fills.extend(fills([event]));
-    });
-    async_run(&mut feed, &mut streamed).await;
-    drop(feed);
+    let (streamed, streamed_fills) = streamed(0, EveryBar::default(), source, vec![]).await;
 
     assert_eq!(stepped_fills.len(), 6, "a buy, a sell and a buy on each");
     assert_eq!(stepped_fills, streamed_fills);
@@ -2510,4 +2541,438 @@ fn a_limit_whose_cancel_after_runs_out_is_cancelled_before_a_later_bar_can_fill_
         "the bar at 6 fills nothing"
     );
     assert_eq!(position(&s.engine, BTC), None);
+}
+
+/// A candle on `instrument` closing at `secs` and lasting `period` seconds, all at `close` but for
+/// its `low`.
+fn lasting(
+    instrument: usize,
+    secs: i64,
+    low: Decimal,
+    close: Decimal,
+    period: u64,
+) -> MarketEvent<InstrumentIndex, DataKind> {
+    MarketEvent {
+        time_exchange: at(secs),
+        time_received: at(secs),
+        exchange: EXCHANGE,
+        instrument: InstrumentIndex::new(instrument),
+        kind: DataKind::Candle(
+            Candle::new(at(secs), close, close, low, close)
+                .with_volume(Some(dec!(10)))
+                .with_period(Some(std::time::Duration::from_secs(period))),
+        ),
+    }
+}
+
+fn shown(event: MarketEvent<InstrumentIndex, DataKind>) -> EngineEvent<DataKind> {
+    EngineEvent::Market(MarketStreamEvent::Item(event))
+}
+
+/// An order is matched against the venue events between two steps, at their own instants, and the
+/// `Engine` is shown the fill but not what filled it.
+#[test]
+fn a_step_matches_orders_against_the_venue_events_since_the_last() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    let minute = |secs, low| shown(lasting(BTC, secs, low, dec!(100), 60));
+    s.stepper
+        .step(&mut s.engine, at(60), [minute(60, dec!(100))])
+        .unwrap();
+    s.engine
+        .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(97), "limit"));
+
+    let stepped = s
+        .stepper
+        .step_with_venue_events(
+            &mut s.engine,
+            at(120),
+            [minute(120, dec!(95))],
+            [
+                lasting(BTC, 61, dec!(100), dec!(100), 1),
+                lasting(BTC, 80, dec!(95), dec!(99), 1),
+                lasting(BTC, 120, dec!(100), dec!(100), 1),
+            ],
+        )
+        .unwrap();
+    let seen = events(&stepped);
+    assert_eq!(
+        fills(seen.iter().copied()),
+        [(
+            InstrumentIndex::new(BTC),
+            Side::Buy,
+            dec!(97),
+            dec!(1),
+            at(80)
+        )]
+    );
+    let bars = seen
+        .iter()
+        .filter(|event| matches!(event, EngineEvent::Market(_)));
+    assert_eq!(bars.count(), 1, "the strategy's bar, and no venue event");
+    s.stepper.finish(&mut s.engine).unwrap();
+}
+
+/// A split acts on the venue before a venue event at its instant, so an order priced before the
+/// split is cancelled by it, not filled by a price after it.
+#[test]
+fn a_split_reaches_the_venue_before_a_venue_event_at_its_instant() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+        .unwrap();
+    s.engine
+        .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(95), "limit"));
+    s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(tracked(&s.engine, BTC), [ClientOrderId::new("limit")]);
+
+    let split = EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(BTC),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(2)).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(4),
+    };
+    let audits = s
+        .stepper
+        .step_with_venue_events(
+            &mut s.engine,
+            at(4),
+            [split],
+            [lasting(BTC, 4, dec!(50), dec!(50), 1)],
+        )
+        .unwrap();
+
+    assert_eq!(fills(events(&audits)), []);
+    assert!(tracked(&s.engine, BTC).is_empty(), "the split cancelled it");
+}
+
+/// Stepped and streamed, a strategy that replies to its fills between two bars books the same
+/// trades, against the venue feed rather than its own bars.
+#[tokio::test]
+async fn stepping_books_what_a_backtest_with_the_same_venue_feed_books() {
+    let strategy = || EveryBar {
+        sells_at_once: true,
+        ..EveryBar::default()
+    };
+    let steps = [60, 120, 180].map(|secs| {
+        let shown = [BTC, ETH].map(|key| shown(lasting(key, secs, dec!(50), dec!(100), 60)));
+        // Prices the strategy's bars never close at, so a fill shows which feed it came from.
+        let fed = (secs - 59..=secs)
+            .step_by(5)
+            .flat_map(|at| {
+                [BTC, ETH].map(|key| {
+                    let price = Decimal::from(70 + at % 7 + key as i64);
+                    lasting(key, at, price, price, 1)
+                })
+            })
+            .collect::<Vec<_>>();
+        (at(secs), shown, fed)
+    });
+
+    // Three seconds each way, so orders arrive, and answers return, between the feed's bars.
+    let mut stepped = session_with(6_000, usdt(dec!(10_000)), None, strategy());
+    let mut stepped_fills = Vec::new();
+    for (time, shown, fed) in steps.clone() {
+        let audits = stepped
+            .stepper
+            .step_with_venue_events(&mut stepped.engine, time, shown, fed)
+            .unwrap();
+        stepped_fills.extend(fills(events(&audits)));
+    }
+    let audits = stepped.stepper.finish(&mut stepped.engine).unwrap();
+    stepped_fills.extend(fills(events(&audits)));
+
+    let source = steps
+        .iter()
+        .flat_map(|(time, shown, _)| shown.clone().map(|event| Timed::new(event, *time)))
+        .collect();
+    let feed = steps.iter().flat_map(|(_, _, fed)| fed.clone()).collect();
+    let (engine, streamed_fills) = streamed(6_000, strategy(), source, feed).await;
+
+    assert_eq!(stepped_fills, streamed_fills);
+    let within = |from, to| {
+        stepped_fills
+            .iter()
+            .filter(|fill| at(from) < fill.4 && fill.4 < at(to) && fill.2 < dec!(80))
+            .map(|fill| fill.1)
+            .collect::<Vec<_>>()
+    };
+    use Side::{Buy, Sell};
+    assert_eq!(within(60, 120), [Buy, Buy, Sell, Sell]);
+    assert_eq!(within(120, 180), [Buy, Buy, Sell, Sell]);
+    for asset in ["usdt", "btc", "eth"] {
+        assert_eq!(balance(&stepped.engine, asset), balance(&engine, asset));
+    }
+}
+
+/// Trading stops ten minutes into the hour, and the venue feed's bars after that report no volume.
+/// The strategy's bar for the hour holds the trading before the stop, so an order sent on its close
+/// waits for the market to trade again, under `Wait`.
+#[test]
+fn the_strategys_bar_does_not_freshen_a_market_the_venue_feed_shows_idle() {
+    let wait = StaleMarketPolicy::Wait {
+        max_age: std::time::Duration::from_secs(30),
+    };
+    let mut s = session_configured(
+        config(0).with_stale_market(wait),
+        usdt(dec!(10_000)),
+        None,
+        DefaultStrategy::default(),
+    );
+    let fine = |secs: i64, volume| {
+        let mut event = lasting(BTC, secs, dec!(100), dec!(100), 30);
+        if let DataKind::Candle(candle) = &mut event.kind {
+            *candle = candle.with_volume(Some(volume));
+        }
+        event
+    };
+    let hour = |secs| shown(lasting(BTC, secs, dec!(100), dec!(100), 3_600));
+    let fed = (30..=3_600).step_by(30).map(|secs| match secs <= 600 {
+        true => fine(secs, dec!(1)),
+        false => fine(secs, dec!(0)),
+    });
+    s.stepper
+        .step_with_venue_events(&mut s.engine, at(3_600), [hour(3_600)], fed)
+        .unwrap();
+
+    s.engine.action(&order_working(
+        BTC,
+        Side::Buy,
+        dec!(1),
+        "at-close",
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    ));
+    let settled = s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(fills(events(&settled)), []);
+
+    // Trading resumes a minute into the next hour.
+    let resumed = [fine(3_630, dec!(0)), fine(3_660, dec!(1))];
+    let audits = s
+        .stepper
+        .step_with_venue_events(&mut s.engine, at(7_200), [hour(7_200)], resumed)
+        .unwrap();
+    let filled_at = fills(events(&audits))
+        .iter()
+        .map(|fill| fill.4)
+        .collect::<Vec<_>>();
+    assert_eq!(filled_at, [at(3_660)]);
+}
+
+/// A minute's candle on BTC closing at `secs`, that opened at `open` and closed at 110.
+fn minute_opening_at(secs: i64, open: Decimal) -> EngineEvent<DataKind> {
+    let mut event = lasting(BTC, secs, dec!(90), dec!(110), 60);
+    if let DataKind::Candle(candle) = &mut event.kind {
+        candle.open = open;
+    }
+    shown(event)
+}
+
+/// The open of a cancel-then-open group sent on a bar's close waits for the cancel's answer, so it
+/// arrives three legs after the close. Sent once a fill at that close is reported, a leg after it,
+/// it arrives two round trips after the close, which is what the venue allows by default: both
+/// still fill at the open of the bar that began on that close.
+#[test]
+fn a_group_sent_on_a_close_fills_at_the_next_bars_open_despite_waiting_for_its_cancel() {
+    // Three seconds each way.
+    let next_bar =
+        config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let within = |secs| {
+        next_bar
+            .clone()
+            .with_next_bar_grace(std::time::Duration::from_secs(secs))
+    };
+    for (config, sent_at, price) in [
+        (next_bar.clone(), 120, dec!(101)),
+        (next_bar.clone(), 123, dec!(101)),
+        (within(8), 120, dec!(110)),
+        (within(11), 123, dec!(110)),
+    ] {
+        let start = usdt(dec!(10_000));
+        let mut s = session_configured(config, start, None, DefaultStrategy::default());
+        let first = minute_opening_at(60, dec!(100));
+        s.stepper.step(&mut s.engine, at(60), [first]).unwrap();
+        // Far enough below the market to rest until it is cancelled.
+        s.engine
+            .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(50), "resting"));
+        let second = minute_opening_at(120, dec!(110));
+        s.stepper.step(&mut s.engine, at(120), [second]).unwrap();
+        if sent_at > 120 {
+            s.stepper.step(&mut s.engine, at(sent_at), []).unwrap();
+        }
+
+        let Command::SendOpenRequests(OneOrMany::One(open)) =
+            order(BTC, Side::Buy, dec!(1), "swapped")
+        else {
+            unreachable!("`order` sends one open");
+        };
+        let cancel = OrderRequestCancel {
+            key: OrderKey {
+                cid: ClientOrderId::new("resting"),
+                ..open.key.clone()
+            },
+            state: RequestCancel { id: None },
+        };
+        let group = CancelThenOpen::new(vec![cancel], vec![open]);
+        s.engine
+            .action(&Command::SendCancelThenOpenRequests(OneOrMany::One(group)));
+        let third = minute_opening_at(180, dec!(101));
+        let mut audits = s.stepper.step(&mut s.engine, at(180), [third]).unwrap();
+        // The fill is reported three seconds after the bar that made it.
+        let after = minute_opening_at(240, dec!(110));
+        audits.extend(s.stepper.step(&mut s.engine, at(240), [after]).unwrap());
+
+        let traded = fills(events(&audits));
+        assert_eq!(
+            traded
+                .iter()
+                .map(|fill| (fill.2, fill.4))
+                .collect::<Vec<_>>(),
+            [(price, at(180))],
+            "sent at {sent_at}"
+        );
+    }
+}
+
+/// An order sent on a bar's close reaches the venue after the next bar began, late by its latency
+/// alone, so it still fills at that bar's open, unless the venue is told to allow no such delay.
+#[test]
+fn an_order_sent_on_a_close_fills_at_the_next_bars_open_despite_its_latency() {
+    let minute = minute_opening_at;
+    // Three seconds each way.
+    let next_bar =
+        config(6_000).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let strict = next_bar
+        .clone()
+        .with_next_bar_grace(std::time::Duration::ZERO);
+    for (config, price) in [(next_bar, dec!(101)), (strict, dec!(110))] {
+        let mut s =
+            session_configured(config, usdt(dec!(10_000)), None, DefaultStrategy::default());
+        let first = minute(60, dec!(100));
+        s.stepper.step(&mut s.engine, at(60), [first]).unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(1), "on-close"));
+        let next = minute(120, dec!(101));
+        let mut audits = s.stepper.step(&mut s.engine, at(120), [next]).unwrap();
+        // The fill is reported three seconds after the bar that made it.
+        let after = minute(180, dec!(110));
+        audits.extend(s.stepper.step(&mut s.engine, at(180), [after]).unwrap());
+
+        let traded = fills(events(&audits));
+        assert_eq!(
+            traded
+                .iter()
+                .map(|fill| (fill.2, fill.4))
+                .collect::<Vec<_>>(),
+            [(price, at(120))]
+        );
+    }
+}
+
+/// Steps that show the strategy bars before any venue events are reported once those begin, since
+/// orders were matched against the bars. The first step is not counted.
+#[test]
+fn venue_events_that_begin_late_are_reported() {
+    for (bars_before, reported) in [(1, 0), (3, 1)] {
+        let mut s = session(0, usdt(dec!(10_000)));
+        for step in 1..=bars_before {
+            let minute = shown(lasting(BTC, step * 60, dec!(100), dec!(100), 60));
+            s.stepper
+                .step(&mut s.engine, at(step * 60), [minute])
+                .unwrap();
+        }
+        let now = (bars_before + 1) * 60;
+        let (stepped, logged) = capture(|| {
+            s.stepper.step_with_venue_events(
+                &mut s.engine,
+                at(now),
+                [shown(lasting(BTC, now, dec!(100), dec!(100), 60))],
+                [lasting(BTC, now - 1, dec!(100), dec!(100), 1)],
+            )
+        });
+        stepped.unwrap();
+        // Once for the steps, and not again for each instrument.
+        let late = logged
+            .iter()
+            .filter(|event| event.message().contains("until now"))
+            .count();
+        assert_eq!(late, reported, "{bars_before} steps before");
+    }
+}
+
+#[test]
+fn a_step_refuses_venue_events_it_cannot_place() {
+    let venue = |secs| lasting(BTC, secs, dec!(100), dec!(100), 1);
+    let off_step = |previous, found| {
+        RustradeError::SimStep(SimStepError::VenueEventOffStep {
+            time: at(120),
+            previous: at(previous),
+            found: at(found),
+        })
+    };
+
+    // The first step reaches back to the session start, and no further.
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step_with_venue_events(&mut s.engine, at(120), [], [venue(0), venue(120)])
+        .unwrap();
+    let mut s = session(0, usdt(dec!(10_000)));
+    let refused = s
+        .stepper
+        .step_with_venue_events(&mut s.engine, at(120), [], [venue(-1)]);
+    assert_eq!(refused.unwrap_err(), off_step(0, -1));
+
+    let out_of_order = VenueFeedError::NotAscending {
+        time: at(70),
+        previous: at(80),
+    };
+    for (venue_events, expected) in [
+        (vec![venue(60)], off_step(60, 60)),
+        (vec![venue(90), venue(121)], off_step(60, 121)),
+        (vec![venue(80), venue(70)], out_of_order.into()),
+    ] {
+        let mut s = session(0, usdt(dec!(10_000)));
+        s.stepper.step(&mut s.engine, at(60), []).unwrap();
+        let refused = s
+            .stepper
+            .step_with_venue_events(&mut s.engine, at(120), [], venue_events);
+        assert_eq!(refused.unwrap_err(), expected);
+        assert!(s.stepper.has_ended());
+    }
+}
+
+#[test]
+fn a_stepper_refuses_a_bar_with_no_period_and_venue_events_that_reach_no_venue() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    let refused = s.stepper.step_with_venue_events(
+        &mut s.engine,
+        at(60),
+        [bar(ETH, 60, dec!(50)), bar(BTC, 60, dec!(100))],
+        [lasting(BTC, 60, dec!(100), dec!(100), 1)],
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        RustradeError::VenueFeed(VenueFeedError::BarWithoutPeriod {
+            instrument: InstrumentIndex::new(BTC),
+            time: at(60),
+        }),
+        "the venue events say nothing of the other instrument"
+    );
+
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step_with_venue_events(
+            &mut s.engine,
+            at(60),
+            [],
+            [lasting(9, 60, dec!(100), dec!(100), 1)],
+        )
+        .unwrap();
+    assert_eq!(
+        s.stepper.finish(&mut s.engine).unwrap_err(),
+        RustradeError::VenueFeed(VenueFeedError::ReachedNoVenue {
+            early: 0,
+            unlisted: 1
+        })
+    );
 }

@@ -22,8 +22,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic, aux_events::NoAuxEvents, backtest,
-        market_data::MarketDataInMemory, summary::BacktestResult,
+        BacktestArgsConstant, BacktestArgsDynamic, backtest, market_data::MarketDataInMemory,
+        summary::BacktestResult,
     },
     engine::{
         Engine,
@@ -497,17 +497,18 @@ async fn try_round_trip_slipped(
     .trading_state(TradingState::Enabled)
     .build();
 
-    let args_constant = Arc::new(BacktestArgsConstant {
-        instruments,
-        venue_options,
-        executions: vec![ExecutionConfig::Mock(
-            mock_config(margin, FeeModelConfig::default()).with_slippage(slippage),
-        )],
-        market_data: MarketDataInMemory::new(Arc::new(market_events)),
-        summary_interval: Daily,
-        engine_state,
-        aux_events: NoAuxEvents,
-    });
+    let args_constant = Arc::new(
+        BacktestArgsConstant::new(
+            instruments,
+            vec![ExecutionConfig::Mock(
+                mock_config(margin, FeeModelConfig::default()).with_slippage(slippage),
+            )],
+            MarketDataInMemory::new(Arc::new(market_events)),
+            Daily,
+            engine_state,
+        )
+        .with_venue_options(venue_options),
+    );
 
     backtest(
         args_constant,
@@ -685,7 +686,7 @@ async fn a_backtest_short_the_venue_will_not_lend_is_refused() {
     );
     assert_eq!(usd_end(&lent).total, margin - dec!(5_000));
 
-    let table = ShortabilityTable::new().with_shortability(
+    let table = ShortabilityTable::new(Shortability::new()).with_shortability(
         InstrumentNameExchange::new("spx500_usd"),
         ts("2025-03-24T00:00:00Z"),
         Shortability::new().with_shortable(false),
@@ -736,18 +737,22 @@ async fn venue_options_for_an_exchange_with_no_simulated_venue_are_refused() {
         }),
     })];
 
-    let args_constant = Arc::new(BacktestArgsConstant {
-        instruments,
-        venue_options: FnvHashMap::from_iter([(ExchangeId::Kraken, SimVenueOptions::default())]),
-        executions: vec![ExecutionConfig::Mock(mock_config(
-            dec!(125_000),
-            FeeModelConfig::default(),
-        ))],
-        market_data: MarketDataInMemory::new(Arc::new(market_events)),
-        summary_interval: Daily,
-        engine_state,
-        aux_events: NoAuxEvents,
-    });
+    let args_constant = Arc::new(
+        BacktestArgsConstant::new(
+            instruments,
+            vec![ExecutionConfig::Mock(mock_config(
+                dec!(125_000),
+                FeeModelConfig::default(),
+            ))],
+            MarketDataInMemory::new(Arc::new(market_events)),
+            Daily,
+            engine_state,
+        )
+        .with_venue_options(FnvHashMap::from_iter([(
+            ExchangeId::Kraken,
+            SimVenueOptions::default(),
+        )])),
+    );
 
     let error = backtest(
         args_constant,

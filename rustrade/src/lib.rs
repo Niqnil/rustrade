@@ -107,11 +107,12 @@ pub use crate::engine::state::position::SplitRoundingPolicy;
 /// [`EngineEvent::CorporateAction`] without a direct `rustrade_instrument` dependency — mirroring
 /// the [`SplitRoundingPolicy`] re-export above. [`CorporateActionKind`] is the event's market-fact
 /// `kind`, [`SplitRatio`]/[`InvalidSplitRatio`] are its validated ratio and construction error,
-/// [`SplitAdjustmentKind`] is the OCC option classification, and [`split_effective_instant`]
-/// resolves an effective date to the engine's stamping instant.
+/// [`SplitAdjustmentKind`] is the OCC option classification, and [`split_event_instant`] resolves an
+/// effective date to the event's `effective_time` ([`split_effective_instant`] is for comparing with
+/// bars keyed by their open).
 pub use rustrade_instrument::corporate_action::{
     CorporateActionKind, InvalidSplitRatio, SplitAdjustmentKind, SplitRatio,
-    split_effective_instant,
+    split_effective_instant, split_event_instant,
 };
 
 /// This crate's version, as set in its `Cargo.toml`.
@@ -164,6 +165,8 @@ pub mod system;
 
 /// Backtesting utilities.
 pub mod backtest;
+
+pub mod recording;
 
 /// Traits and types related to component shutdowns.
 pub mod shutdown;
@@ -251,9 +254,13 @@ pub enum EngineEvent<
     ///   option contract counts are whole integers and are never floored, so a standard option
     ///   adjustment is exact regardless of this `policy`. A simulated venue the event is routed to
     ///   rounds its balances and adjusted orders by the same `policy`.
-    /// - `effective_time`: the resolved instant the adjustment takes effect. In backtest the
-    ///   [`HistoricalClock`](engine::clock::HistoricalClock) advances to this instant so the
-    ///   adjustment is stamped and ordered exactly (no look-ahead); in live it is honest metadata.
+    /// - `effective_time`: the first instant the instrument trades at the new scale. Every price
+    ///   the engine holds from before it is restated with the positions, and one from that instant
+    ///   or later is left alone (see
+    ///   [`InstrumentDataState::apply_split`](engine::state::instrument::data::InstrumentDataState::apply_split)),
+    ///   so in live a split that arrives after its first post-split print still marks positions
+    ///   right. In backtest the [`HistoricalClock`](engine::clock::HistoricalClock) also advances
+    ///   to this instant, so the adjustment is stamped and ordered exactly (no look-ahead).
     ///
     /// # Caller obligations
     /// - Assign a unique `id` per action.
@@ -264,12 +271,21 @@ pub enum EngineEvent<
     ///   [`UnknownInstrument`](engine::UnsupportedCorporateActionReason::UnknownInstrument); a valid
     ///   key for the wrong instrument cannot be detected.
     /// - Supply the `policy` (matching the broker's rounding behaviour) and a resolved
-    ///   `effective_time` (see [`split_effective_instant`]).
+    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at the
+    ///   old scale: a backtest applies the action before a market event at the same instant, so a
+    ///   bar closing then or later would put its old price on the split position. Some providers'
+    ///   daily bars close well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
     /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
     ///   reversal (`ratio = 1 / old`) followed by the corrected split — so neither is suppressed
-    ///   by the idempotency guard.
+    ///   by the idempotency guard. Give the reversal the original split's `effective_time` and the
+    ///   corrected split the true one: a later instant would restate prices that arrived since,
+    ///   which are already on the new scale. This does **not** correct options, which are adjusted
+    ///   for a whole-number forward split alone. Where the wrong split was one, its reversal is
+    ///   not: the options stay adjusted, and a corrected split of that kind adjusts them a second
+    ///   time. Where the wrong split was a reverse one, it left the options alone, but its reversal
+    ///   can be a whole-number forward split (10 for a 1-for-10), which adjusts them.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it
     ///   still classifies as non-standard and emits `OptionPositionsRequireIdentityChange` for any
     ///   option positions on the underlying, and — under [`SplitRoundingPolicy::Floor`] — it floors

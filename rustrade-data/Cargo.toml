@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-data"
-version = "0.25.0"
+version = "0.27.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,7 +20,7 @@ all-features = true
 default = []
 ibkr = ["dep:ibapi", "dep:time", "dep:quick-xml", "rustrade-instrument/ibkr"]
 hyperliquid = ["rustrade-instrument/hyperliquid"]
-alpaca = []
+alpaca = ["dep:urlencoding"]
 databento = ["dep:databento", "dep:time"]
 # London Strategic Edge. No extra dependencies today; the feature exists so the integration is
 # opt-in from the start, matching every other provider in this crate.
