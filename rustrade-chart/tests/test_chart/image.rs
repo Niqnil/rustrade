@@ -6,6 +6,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::recording::Recording;
 use rustrade_chart::{Chart, ChartError, ImageOptions, Indicator, Panel, Theme, View};
+use rustrade_data::subscription::candle::Candle;
 use rustrade_instrument::{Side, asset::AssetIndex};
 
 const UP: &str = "#26a69a";
@@ -164,7 +165,7 @@ fn a_round_trip_is_drawn_to_scale() {
 }
 
 /// Five thousand flat bars at 100, but for one that rose to 200 and one that fell to 10.
-fn long() -> Vec<rustrade_data::subscription::candle::Candle> {
+fn long() -> Vec<Candle> {
     let mut bars: Vec<_> = (1..=5_000)
         .map(|minute| bar(minute, dec!(100)).with_volume(Some(Decimal::ONE)))
         .collect();
@@ -550,6 +551,115 @@ fn a_dark_image_differs_only_in_its_colours() {
     });
     assert_eq!(dark, recoloured);
     assert_ne!(dark, light);
+}
+
+/// Candles whose price goes up and down in waves, one a minute.
+fn waves(count: i64) -> Vec<Candle> {
+    // A wave of 14 bars on one of 200, in whole tenths, so that no platform rounds it otherwise.
+    let height = |minute: i64, length: i64| {
+        let at = minute.rem_euclid(length);
+        at.min(length - at)
+    };
+    let price = |minute| Decimal::new(900 + 3 * height(minute, 14) + 2 * height(minute, 200), 1);
+    (1..=count)
+        .map(|minute| {
+            let (open, close) = (price(minute - 1), price(minute));
+            let wick = Decimal::new(minute % 5, 1);
+            let (high, low) = (open.max(close) + wick, open.min(close) - wick);
+            Candle::new(at(minute), open, high, low, close)
+                .with_volume(Some(Decimal::from(10 + minute % 7)))
+        })
+        .collect()
+}
+
+/// Each image is byte for byte the one last looked at, in `images/`. After a change that is meant
+/// to alter them, run this with `UPDATE_IMAGES=1` and look at the new ones before committing them.
+#[test]
+fn the_images_are_the_ones_last_looked_at() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_chart/images");
+    let mut recording = run(&[
+        (1, Side::Buy, dec!(10)),
+        (2, Side::Buy, dec!(5)),
+        (3, Side::Sell, dec!(5)),
+        (4, Side::Sell, dec!(10)),
+    ]);
+    let usd = recording.pnl[0].asset;
+    let every = |step: i64, count: i64| (1..=count).step_by(usize::try_from(step).unwrap());
+    let signal = |step, count| {
+        every(step, count).map(|minute| {
+            let height = i32::try_from(minute % 9).unwrap() - 4;
+            (at(minute), f64::from(height) / 4.0)
+        })
+    };
+    let own = |name: &str| Panel::Named(name.to_owned());
+    let few = Chart::new(&recording)
+        .with_title("A few bars & their fills")
+        .with_candles(AAA, waves(12))
+        .with_indicator(
+            AAA,
+            Indicator::new("Level", Panel::Price, [(at(2), 91.0), (at(11), 93.5)]),
+        )
+        .with_indicator(AAA, Indicator::new("Signal", own("Own"), signal(1, 12)))
+        .with_indicator(
+            AAA,
+            Indicator::new("Once", own("Own"), [(at(6), 0.5)]).with_colour("teal"),
+        );
+    let whole = few
+        .to_svg(View::Instrument(AAA), &ImageOptions::default())
+        .unwrap();
+    let total = few
+        .to_svg(
+            View::Total(usd),
+            &ImageOptions::default()
+                .with_size(500, 400)
+                .with_theme(Theme::Dark),
+        )
+        .unwrap();
+    let priced = Chart::new(&recording)
+        .to_svg(
+            View::Instrument(AAA),
+            &ImageOptions::default().with_size(700, 600),
+        )
+        .unwrap();
+
+    // The same fills a few hundred bars in, some of them on one merged bar, and one a flip.
+    let later = |minute: i64| jiff::SignedDuration::from_mins(minute);
+    for (fill, minutes) in recording.fills.iter_mut().zip([300, 300, 700, 701]) {
+        fill.trade.time_exchange += later(minutes);
+    }
+    recording.fills[3].quantity_after = dec!(-3);
+    for (sample, minutes) in recording.positions.iter_mut().zip([300, 302, 700, 703]) {
+        sample.time += later(minutes);
+    }
+    for (sample, minutes) in recording.pnl.iter_mut().zip([300, 302, 700, 703]) {
+        sample.time += later(minutes);
+    }
+    let merged = Chart::new(&recording)
+        .with_title("More bars than fit")
+        .with_candles(AAA, waves(1_000))
+        .with_indicator(AAA, Indicator::new("Signal", own("Own"), signal(3, 1_000)))
+        .to_svg(
+            View::Instrument(AAA),
+            &ImageOptions::default().with_size(300, 700),
+        )
+        .unwrap();
+
+    for (name, svg) in [
+        ("few", whole),
+        ("total", total),
+        ("priced", priced),
+        ("merged", merged),
+    ] {
+        let path = format!("{folder}/{name}.svg");
+        if std::env::var_os("UPDATE_IMAGES").is_some() {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(&path, &svg).unwrap();
+        }
+        let looked_at = std::fs::read_to_string(&path).unwrap();
+        // Not `assert_eq`, which would print both whole.
+        let differs = svg.lines().zip(looked_at.lines()).find(|(a, b)| a != b);
+        assert!(svg == looked_at, "{name}.svg differs, first at {differs:?}");
+    }
 }
 
 #[cfg(feature = "png")]

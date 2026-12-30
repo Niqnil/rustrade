@@ -35,6 +35,8 @@ const TIMES: u32 = 20;
 const AXIS_GUESS: u32 = 90;
 /// The least width of a bar. With more bars than fit at this, neighbours are merged.
 const LEAST_STEP: u32 = 3;
+/// The width of a line.
+const THIN: f64 = 1.3;
 /// Without this, a faint line shows between boxes side by side.
 const CRISP: &str = " shape-rendering=\"crispEdges\"";
 /// How far apart two markers of one bar are.
@@ -126,7 +128,8 @@ struct Pane<'a> {
 enum Layer<'a> {
     Volume(Vec<(usize, f64)>),
     Candles(Vec<(usize, Bar)>),
-    Line(Vec<(usize, f64)>, &'a str),
+    /// With its colour and its width.
+    Line(Vec<(usize, f64)>, &'a str, f64),
     /// Filled from zero.
     Held(Vec<(usize, f64)>),
     /// The end of each slot, and its lowest.
@@ -193,7 +196,7 @@ impl<'a> Pane<'a> {
     fn line(&mut self, points: Vec<(usize, f64)>, colour: &'a str, name: impl Into<String>) {
         self.cover(points.iter().map(|(_, value)| *value));
         self.key(Sign::Line, colour, name);
-        self.layers.push(Layer::Line(points, colour));
+        self.layers.push(Layer::Line(points, colour, THIN));
     }
 }
 
@@ -261,7 +264,13 @@ fn panels<'a>(
         let asset = &series.asset;
         if !series.total.is_empty() {
             let name = format!("Total PnL, {asset}");
-            panel.line(points(&series.total, shown), LINES[1], name);
+            let points = points(&series.total, shown);
+            panel.cover(points.iter().map(|(_, value)| *value));
+            panel.key(Sign::Line, LINES[1], name);
+            // Under the instrument's own, and to be seen where they are the same, as they are when
+            // it is the only one traded.
+            let width = if series.pnl.is_empty() { THIN } else { 3.0 };
+            panel.layers.push(Layer::Line(points, LINES[1], width));
         }
         if !series.pnl.is_empty() {
             let name = format!("PnL, {asset}");
@@ -469,8 +478,11 @@ impl<'a> Drawing<'a> {
             .iter()
             .map(|keys| lines(keys) * LEADING + LEAST_PLOT + GAP)
             .sum();
-        // Below the panels: the times, then two lines of notes.
-        let bottom = TIMES + 2 * LEADING + MARGIN;
+        // Below the panels: the times, then the notes. How many bars are merged depends on what is
+        // worked out below, so there is room for the longest notes there can be.
+        let candles = !series.candles.is_empty();
+        let notes = notes(candles, shown.len().max(2), shown.len(), true, width);
+        let bottom = TIMES + count(notes.len()) * LEADING + MARGIN;
         let least = top.saturating_add(fixed).saturating_add(bottom);
         let spare = height.checked_sub(least).ok_or_else(|| {
             let view = series.name.clone();
@@ -639,7 +651,7 @@ impl<'a> Drawing<'a> {
         match layer {
             Layer::Volume(volumes) => self.volume(volumes, frame),
             Layer::Candles(bars) => self.candles(bars, frame),
-            Layer::Line(points, colour) => self.line(points, colour, frame),
+            Layer::Line(points, colour, width) => self.line(points, colour, *width, frame),
             Layer::Held(held) => self.held(held, frame),
             Layer::Falls(falls) => self.falls(falls, frame),
             Layer::Marks(marks) => {
@@ -729,7 +741,13 @@ impl<'a> Drawing<'a> {
         self.filled(&down, DOWN, "")
     }
 
-    fn line(&mut self, points: &[(usize, f64)], colour: &str, frame: &Frame) -> std::fmt::Result {
+    fn line(
+        &mut self,
+        points: &[(usize, f64)],
+        colour: &str,
+        width: f64,
+        frame: &Frame,
+    ) -> std::fmt::Result {
         let mut path = String::new();
         let mut drawn = 0;
         for (place, values) in groups(points, self.merged) {
@@ -747,7 +765,7 @@ impl<'a> Drawing<'a> {
             let at = (self.x(*place), frame.y(*value));
             return self.shape(Sign::Circle, at, colour);
         }
-        self.stroke(&path, colour, 1.3)
+        self.stroke(&path, colour, width)
     }
 
     fn falls(&mut self, falls: &[(usize, (f64, f64))], frame: &Frame) -> std::fmt::Result {
@@ -895,30 +913,17 @@ impl<'a> Drawing<'a> {
 
     /// What a reader has to know, at the bottom.
     fn notes(&mut self) -> std::fmt::Result {
-        let mut notes = Vec::new();
-        if self.merged > 1 {
-            let (merged, slots) = (self.merged, self.shown.len());
-            notes.push(if self.series.candles.is_empty() {
-                format!(
-                    "Every {merged} of the {slots} instants are drawn as one, with their highest \
-                     and lowest values."
-                )
-            } else {
-                format!(
-                    "Each candle is {merged} of the {slots} bars merged, with their highest and \
-                     lowest values."
-                )
-            });
-        }
-        let mut last = String::new();
-        if self.crowded {
-            last += "A marker can stand for several fills. ";
-        }
-        last += "Times are UTC.";
-        notes.push(last);
+        let candles = !self.series.candles.is_empty();
+        let lines = notes(
+            candles,
+            self.merged,
+            self.shown.len(),
+            self.crowded,
+            self.size.0,
+        );
         let bottom = self.size.1 - MARGIN;
         let soft = self.palette.soft;
-        for (line, note) in (0_u32..).zip(notes.iter().rev()) {
+        for (line, note) in (0_u32..).zip(lines.iter().rev()) {
             let y = bottom - line * LEADING;
             writeln!(
                 self.out,
@@ -927,6 +932,35 @@ impl<'a> Drawing<'a> {
         }
         Ok(())
     }
+}
+
+/// The lines below the panels of an image `width` wide. `crowded` when a marker with no count
+/// stands for several fills.
+fn notes(candles: bool, merged: usize, slots: usize, crowded: bool, width: u32) -> Vec<String> {
+    let mut notes = Vec::new();
+    if merged > 1 {
+        notes.push(if candles {
+            format!(
+                "Each candle is {merged} of the {slots} bars merged, with their highest and lowest \
+                 values."
+            )
+        } else {
+            format!(
+                "Every {merged} of the {slots} instants are drawn as one, with their highest and \
+                 lowest values."
+            )
+        });
+    }
+    let several = if crowded {
+        "A marker can stand for several fills. "
+    } else {
+        ""
+    };
+    notes.push(format!("{several}Times are UTC."));
+    let lines = notes.iter();
+    lines
+        .flat_map(|note| wrap(note, width - 2 * MARGIN, TEXT))
+        .collect()
 }
 
 /// The lines above the panels, each with its size: the title, what is shown, and its figures.
@@ -1051,24 +1085,28 @@ fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<(u32, u32
     }
 }
 
-/// Round values from `low` to `high`, about `count` of them and at least one, with their labels.
+/// Round values from `low` to `high`, about `count` of them and at least two, with their labels.
 fn ticks(low: f64, high: f64, count: f64) -> Vec<(f64, String)> {
     let rough = (high - low) / count;
     let unit = 10_f64.powf(rough.log10().floor());
     let steps = [1.0, 2.0, 5.0, 10.0].map(|times| times * unit);
     let within = |step: f64| {
-        let first = (low / step).ceil();
+        // An amount is seldom round to its last digit: one of -199.99999 still reaches -200.
+        let hair = step * 1e-6;
+        let first = ((low - hair) / step).ceil();
         std::iter::successors(Some(first), |at| Some(at + 1.0))
             .map(move |at| at * step)
-            .take_while(move |value| *value <= high)
+            .take_while(move |value| *value <= high + hair)
             .take(100)
     };
+    // One value alone does not say how far another is, so a scale has two or more. The last step is
+    // at most half of the range, which always holds two.
     let step = steps.into_iter().find(|step| *step >= rough);
     let step = step
         .into_iter()
-        .chain([5.0 * unit, 2.0 * unit, unit])
-        .find(|step| within(*step).next().is_some())
-        .unwrap_or(unit);
+        .chain([5.0, 2.0, 1.0].map(|times| times * unit))
+        .find(|step| within(*step).nth(1).is_some())
+        .unwrap_or(unit / 2.0);
 
     // As many decimal places as the step has.
     let mut places = 0;
@@ -1185,6 +1223,18 @@ mod tests {
             (0.0, 10.0, 5.0, vec!["0", "2", "4", "6", "8", "10"]),
             (99.1, 103.9, 4.0, vec!["100", "102"]),
             (-250.0, 90.0, 4.0, vec!["-200", "-100", "0"]),
+            // Steps of 200 would name only zero.
+            (-150.0, 100.0, 2.0, vec!["-100", "0", "100"]),
+            // Within a hair of a round value at both ends.
+            (
+                -199.999_999,
+                99.999_999,
+                3.0,
+                vec!["-200", "-100", "0", "100"],
+            ),
+            (-199.99, 99.99, 3.0, vec!["-100", "0"]),
+            // As would any of whole units.
+            (0.1, 1.6, 1.4, vec!["0.5", "1.0", "1.5"]),
             (0.0, 0.004, 2.0, vec!["0.000", "0.002", "0.004"]),
             // The round step would name nothing in it, so a finer one does.
             (101.0, 149.0, 1.0, vec!["120", "140"]),
@@ -1198,7 +1248,6 @@ mod tests {
             let ticks = ticks(low, high, count);
             let named: Vec<_> = ticks.iter().map(|(_, label)| label.as_str()).collect();
             assert_eq!(named, labels, "{low} to {high}");
-            assert!(ticks.iter().all(|(at, _)| (low..=high).contains(at)));
         }
     }
 
@@ -1264,6 +1313,25 @@ mod tests {
         assert_eq!(wrap("aa bb", 600, 10), ["aa bb"]);
         assert!(wrap("", 30, 10).is_empty());
         assert!(wrap("  ", 30, 10).is_empty());
+    }
+
+    #[test]
+    fn notes_stay_within_the_image() {
+        for (candles, crowded) in [(true, true), (true, false), (false, true), (false, false)] {
+            for width in [300, 420, 1_200] {
+                let lines = notes(candles, 1_000, 250_000, crowded, width);
+                let whole = lines.concat();
+                assert!(whole.contains("1000 of the 250000") && whole.ends_with("Times are UTC."));
+                assert_eq!(whole.contains("several fills"), crowded);
+                let room = width - 2 * MARGIN;
+                assert!(
+                    lines
+                        .iter()
+                        .all(|line| text_width(line.trim_end(), TEXT) <= room)
+                );
+            }
+        }
+        assert_eq!(notes(true, 1, 9, false, 300), ["Times are UTC."]);
     }
 
     #[test]
