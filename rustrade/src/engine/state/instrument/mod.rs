@@ -802,8 +802,8 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 ///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
 /// - In [`OmsMode::Hedging`], a fill still waiting for the report that names its order is counted
 ///   nowhere yet. It is booked once a report names its order, or once no answer still to come can,
-///   unless it names a working order itself.
-///   One still waiting when its instrument expires is counted on
+///   unless it names a working order itself. One still waiting when its instrument expires is
+///   counted on
 ///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
 ///
 /// Carried by [`EngineOutput::FillBooked`](crate::engine::EngineOutput::FillBooked).
@@ -2140,8 +2140,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///
     /// Once no answer still to come can claim the fills still parked, they are booked as fills
     /// arriving now, except those that may be of a working order they name (see the unroutable
-    /// fills section of [`Self::update_from_trade`]). They are of an order this engine did not send, one that ended before anything could claim them, or one
-    /// the venue accepted without assigning an id, which a later report would have named.
+    /// fills section of [`Self::update_from_trade`]). They are of an order this engine did not
+    /// send, one that ended before anything could claim them, or one the venue accepted without
+    /// assigning an id, which a later report would have named.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -3254,11 +3255,11 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                 // Nor is a fill on an id already indexed: its order is known, with
                                 // no `PositionId`, and has retired or moved to another id. No
                                 // report settles that id again, so none would replay the fill.
-                                let indexed = self.exchange_id_to_cid.contains_key(&trade.order_id);
                                 //
                                 // A fill on the id of one already parked waits with it, whatever
                                 // is still unanswered: booked now, it would go to another position
                                 // than the parked one the answer places.
+                                let indexed = self.exchange_id_to_cid.contains_key(&trade.order_id);
                                 let awaits_ack = trade.origin == TradeOrigin::Order
                                     && !indexed
                                     && (self
