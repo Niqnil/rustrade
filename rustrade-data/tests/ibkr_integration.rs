@@ -1710,7 +1710,24 @@ async fn probe_a_short_expiration_is_skipped() {
             .to_string()
     };
     let one = resolve_aapl_calls_near_the_money(&url, test_client_id_base() + 71, 1).await;
-    let many = resolve_aapl_calls_near_the_money(&url, test_client_id_base() + 72, 40).await;
-    assert_eq!((one.len(), many.len()), (1, 40));
-    assert_ne!(expiry(&one), expiry(&many));
+    let first = expiry(&one);
+    let mut skipped = false;
+    for (id, count) in (72..).zip([30, 60, 90]) {
+        let calls =
+            resolve_aapl_calls_near_the_money(&url, test_client_id_base() + id, count).await;
+        assert_eq!(calls.len(), count);
+        let of = expiry(&calls);
+        assert!(
+            calls
+                .iter()
+                .all(|call| expiry(std::slice::from_ref(call)) == of)
+        );
+        // Once the first is too short for a count, it is for every larger one.
+        assert!(!skipped || of != first);
+        skipped |= of != first;
+    }
+    assert!(
+        skipped,
+        "the first expiration listed enough for every count"
+    );
 }
