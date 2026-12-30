@@ -295,7 +295,9 @@ fn panels<'a>(
                 Some((place, (-number(fall.end), -number(fall.worst))))
             })
             .collect();
-        panel.cover([0.0]);
+        if !falls.is_empty() {
+            panel.cover([0.0]);
+        }
         panel.cover(falls.iter().map(|(_, (_, worst))| *worst));
         panel.below = 16.0;
         let name = format!("Drawdown of the total, {}", series.asset);
@@ -1090,9 +1092,14 @@ fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<Place>) -
     if empty {
         (low, high) = (0.0, 1.0);
     }
-    let least = low.abs().max(high.abs()) * 1e-9;
+    // Numbers below the least positive normal one have too few digits left to place anything by.
+    let least = (low.abs().max(high.abs()) * 1e-9).max(f64::MIN_POSITIVE);
     if high - low <= least {
-        let around = if high == 0.0 { 1.0 } else { high.abs() * 0.01 };
+        let around = if high.abs() <= f64::MIN_POSITIVE {
+            1.0
+        } else {
+            high.abs() * 0.01
+        };
         (low, high) = ((low - around).max(f64::MIN), (high + around).min(f64::MAX));
     }
     let height = f64::from(height);
@@ -1126,8 +1133,9 @@ fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<Place>) -
 /// Round values from `low` to `high`, about `count` of them and at least two, with their labels.
 /// `count` is at most 50.
 fn ticks(low: f64, high: f64, count: f64) -> Vec<(f64, String)> {
-    // Divided first, since the whole range may be more than a number holds.
-    let rough = high / count - low / count;
+    // Divided first, since the whole range may be more than a number holds, as it still is for a
+    // `count` of one.
+    let rough = (high / count - low / count).min(f64::MAX);
     let unit = 10_f64.powf(rough.log10().floor());
     let steps = [1.0, 2.0, 5.0, 10.0].map(|times| times * unit);
     let within = |step: f64| {
@@ -1330,18 +1338,27 @@ mod tests {
             [f64::MIN, f64::MIN],
             [1e308, -1e308],
             [0.0, f64::MIN_POSITIVE],
+            [0.0, 5e-324],
+            [-5e-324, 0.0],
+            [1e-323, 1e-323],
+            [3e-308, 3e-308],
             [1e-300, 2e-300],
         ] {
-            let mut panel = Pane::new(1);
-            panel.cover(values);
-            let frame = frame(&panel, 0, 10, 100, vec![]);
-            for value in values {
-                let y = frame.y(value);
-                assert!((10.0..=110.0).contains(&y), "{values:?} {y}");
-            }
-            for (value, label) in &frame.ticks {
-                assert!((10.0..=110.0).contains(&frame.y(*value)), "{values:?}");
-                assert!(label.len() < 24, "{values:?} {label}");
+            // The lower one has room for one value by its height, and still names two.
+            for height in [100, 30] {
+                let mut panel = Pane::new(1);
+                panel.cover(values);
+                let frame = frame(&panel, 0, 10, height, vec![]);
+                let plot = 10.0..=10.0 + f64::from(height);
+                for value in values {
+                    let y = frame.y(value);
+                    assert!(plot.contains(&y), "{values:?} {y}");
+                }
+                assert!(frame.ticks.len() > 1, "{values:?} {height}");
+                for (value, label) in &frame.ticks {
+                    assert!(plot.contains(&frame.y(*value)), "{values:?}");
+                    assert!(label.len() < 24, "{values:?} {label}");
+                }
             }
         }
     }

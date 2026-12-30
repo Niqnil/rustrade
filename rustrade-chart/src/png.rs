@@ -11,7 +11,20 @@ use resvg::{
 use std::sync::LazyLock;
 
 /// Of the fonts that may be the only ones installed, the ones to draw in first.
-const PREFERRED: [&str; 4] = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Open Sans"];
+const PREFERRED: [&str; 5] = [
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Noto Sans",
+    "Open Sans",
+    "Nimbus Sans",
+];
+
+/// What the names of fonts that draw signs in place of letters have in them, in lower case. Such a
+/// font may say that it has the letters, so what it holds does not tell. `D050000L` is the dingbats
+/// that come with Ghostscript.
+const SIGNS: [&str; 9] = [
+    "symbol", "dingbat", "d050000l", "wingding", "webding", "emoji", "icon", "awesome", "music",
+];
 
 /// The fonts installed on this machine. Looking for them reads every font file, which can be
 /// hundreds of megabytes, so it is done once, when text first needs a font.
@@ -29,8 +42,8 @@ pub(crate) fn system_fonts() -> &'static FontdbResolver {
 /// `fonts`, with an installed one as its `sans-serif`.
 ///
 /// What that means comes from the machine's font settings, which may be missing, as in a small
-/// container, or name a font that is not installed. Text in it would then not be drawn, whatever
-/// else is installed.
+/// container, or name a font that is not installed. Text in it would then be drawn in the `serif`
+/// one, or not at all where that is missing too, whatever else is installed.
 fn with_sans_serif(mut fonts: Database) -> Database {
     let query = Query {
         families: &[Family::SansSerif],
@@ -44,20 +57,41 @@ fn with_sans_serif(mut fonts: Database) -> Database {
     fonts
 }
 
-/// The installed family that suits text best.
+/// The installed family that suits text best, or `None` where all there are draw signs.
 fn readable_family(fonts: &Database) -> Option<String> {
+    let installed = |family: Family<'_>| {
+        let query = Query {
+            families: &[family],
+            ..Query::default()
+        };
+        fonts.query(&query).is_some()
+    };
+    if let Some(family) = PREFERRED
+        .into_iter()
+        .find(|name| installed(Family::Name(name)))
+    {
+        return Some(family.to_owned());
+    }
+    // One the machine's settings chose for text comes before a guess.
+    if installed(Family::Serif) {
+        return Some(fonts.family_name(&Family::Serif).to_owned());
+    }
+    let draws_letters = |family: &str| {
+        let family = family.to_lowercase();
+        !SIGNS.iter().any(|sign| family.contains(sign))
+    };
     let named = fonts
         .faces()
         .filter_map(|face| Some((face, face.families.first()?.0.as_str())));
-    let best = named.min_by_key(|(face, family)| {
-        let preferred = PREFERRED.iter().position(|name| name == family);
-        (
-            preferred.unwrap_or(PREFERRED.len()),
-            face.style != Style::Normal,
-            face.weight != Weight::NORMAL,
-            face.monospaced,
-        )
-    });
+    let best = named
+        .filter(|(_, family)| draws_letters(family))
+        .min_by_key(|(face, _)| {
+            (
+                face.style != Style::Normal,
+                face.weight != Weight::NORMAL,
+                face.monospaced,
+            )
+        });
     best.map(|(_, family)| family.to_owned())
 }
 
@@ -178,10 +212,32 @@ mod tests {
                 vec![("Typed", Style::Normal, Weight::NORMAL, true)],
                 "Typed",
             ),
+            // Not one that draws signs in place of letters, even if any other is a worse fit.
+            (
+                vec![
+                    plain("D050000L"),
+                    plain("Standard Symbols PS"),
+                    plain("Noto Color Emoji"),
+                    ("Typed", Style::Italic, Weight::BLACK, true),
+                ],
+                "Typed",
+            ),
+            (
+                vec![plain("D050000L"), plain("Noto Color Emoji")],
+                "Not installed",
+            ),
             // There is none to name.
             (vec![], "Not installed"),
         ] {
             assert_eq!(sans_serif(&faces), expected);
+        }
+        // One the settings name for text with serifs comes before a guess, not before one known.
+        for (known, expected) in [("Plain", "Chosen"), ("Nimbus Sans", "Nimbus Sans")] {
+            let mut fonts = fonts(&[plain(known), plain("Chosen")]);
+            fonts.set_sans_serif_family("Not installed");
+            fonts.set_serif_family("Chosen");
+            let fonts = with_sans_serif(fonts);
+            assert_eq!(fonts.family_name(&Family::SansSerif), expected);
         }
         // Settings that name an installed one are left as they are.
         let mut fonts = fonts(&[plain("DejaVu Sans"), plain("Chosen")]);

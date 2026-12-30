@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instrument, or a quote asset's total, as an SVG image, and `Chart::to_png` as a PNG with the new
   `png` feature, which adds `resvg`. `ImageOptions` sets the size, the theme and the time range. With
   more bars than fit, neighbours are merged keeping their highs and lows, and the image says so. A
-  PNG needs a font installed on the machine, whichever it is, and is an error without one.
+  PNG needs a font for text installed on the machine, whichever it is, and is an error without one.
 
 ### Changed
 

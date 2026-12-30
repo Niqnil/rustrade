@@ -131,17 +131,17 @@ impl<'a> Chart<'a> {
     /// Needs the crate's `png` feature.
     ///
     /// Its text is in a sans-serif font installed on the machine that runs this, or in another if
-    /// there is none. The first call looks for the fonts, which can take a while where there are
-    /// many, and later calls use what it found. A letter that no installed font has is drawn as a
-    /// box or not at all, without an error.
+    /// there is none, but not in one whose name says it draws symbols. The first call looks for the
+    /// fonts, which can take a while where there are many, and later calls use what it found. A
+    /// letter that no installed font has is drawn as a box or not at all, without an error.
     ///
-    /// It draws before it returns, so in async code call it from a blocking task. While drawing, it
-    /// holds four bytes for each pixel: 1 GiB for the largest image.
+    /// It draws before it returns, so in async code call it from a blocking task. It holds up to
+    /// about eight bytes for each pixel: 2 GiB for the largest image.
     ///
     /// # Errors
     ///
     /// As [`to_svg`](Self::to_svg), [`ChartError::PngScale`] for a scale that cannot be drawn, and
-    /// [`ChartError::NoFont`] on a machine with no font at all, as many containers are.
+    /// [`ChartError::NoFont`] on a machine with no font for text, as many containers are.
     #[cfg(feature = "png")]
     pub fn to_png(&self, view: View, options: &ImageOptions) -> Result<Vec<u8>, ChartError> {
         let svg = image::svg(self, view, options, png::knows)?;
@@ -193,7 +193,7 @@ impl Indicator {
     ///
     /// For an image, use a `#` code, one of the older colour names, or `rgb()` with commas. What
     /// shows an SVG may leave out a line in a colour it does not know, which `Chart::to_svg` cannot
-    /// tell. `Chart::to_png` knows no other kind, `rebeccapurple` for one, and chooses a colour.
+    /// tell. `Chart::to_png` chooses a colour for one it does not know, such as `rebeccapurple`.
     #[must_use]
     pub fn with_colour(self, colour: impl Into<String>) -> Self {
         Self {
@@ -436,7 +436,7 @@ pub enum ChartError {
         /// The least it takes at this width.
         least: u32,
     },
-    /// The machine has no font to draw a PNG's text in. Install any, such as DejaVu Sans, and start
+    /// The machine has no font to draw a PNG's text in. Install one, such as DejaVu Sans, and start
     /// the program again, or draw an SVG.
     #[cfg(feature = "png")]
     #[error("no font installed on this machine can draw the image's text")]

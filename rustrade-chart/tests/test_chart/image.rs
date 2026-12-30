@@ -356,6 +356,16 @@ fn a_panel_with_nothing_in_the_range_names_no_values() {
     assert_eq!(all[own - 1], "11-14 22:17", "{all:?}");
     let scale = ["0.0", "0.2", "0.5", "1.0"];
     assert!(!all.iter().any(|text| scale.contains(text)), "{all:?}");
+
+    // Before the run began, there was nothing held, which is a value, and no PnL to be down from.
+    let chart = Chart::new(&recording).with_candles(AAA, [-3, -2, 1].map(|m| bar(m, dec!(100))));
+    let options = ImageOptions::default().with_range(at(-3), at(-2));
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    let all = texts(&svg);
+    let panels = ["Position", "Total PnL, usd", "PnL, usd"];
+    let drawdown = "Drawdown of the total, usd";
+    let held = all.iter().position(|text| *text == panels[0]).unwrap();
+    assert_eq!(all[held..held + 4], [&panels[..], &[drawdown]].concat());
 }
 
 /// Without a candle drawn, there is none to say that bars were merged into.
