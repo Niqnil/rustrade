@@ -802,8 +802,8 @@ pub struct ReduceOnlyCapped<InstrumentKey = InstrumentIndex> {
 ///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
 /// - In [`OmsMode::Hedging`], a fill still waiting for the report that names its order is counted
 ///   nowhere yet. It is booked once a report names its order, or once no answer still to come can,
-///   unless it names a working order itself. One still waiting when its instrument expires is
-///   counted on
+///   unless it, or another fill on its venue order id, names a working order with a `PositionId`.
+///   One still waiting when its instrument expires is counted on
 ///   [`TearSheet::fills_unallocated`](crate::statistic::summary::instrument::TearSheet::fills_unallocated).
 ///
 /// Carried by [`EngineOutput::FillBooked`](crate::engine::EngineOutput::FillBooked).
@@ -1879,8 +1879,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// [`Self::update_from_trade`] for which tear-sheet counter records it and why they are
     /// counted apart.
     ///
-    /// Fills of other orders still parked, once no answer still to come can claim them, are booked
-    /// too, as for a cancel's answer (see [`Self::update_from_cancel_response`]).
+    /// Fills still parked once no answer still to come can claim them are booked too, with the same
+    /// exception as for a cancel's answer (see [`Self::update_from_cancel_response`]).
     pub fn update_from_order_snapshot(
         &mut self,
         report: Snapshot<&OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
@@ -2139,10 +2139,11 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// - **Outcome unknown**: the cancel stays in flight, and so do the parked fills.
     ///
     /// Once no answer still to come can claim the fills still parked, they are booked as fills
-    /// arriving now, except those that may be of a working order they name (see the unroutable
-    /// fills section of [`Self::update_from_trade`]). They are of an order this engine did not
-    /// send, one that ended before anything could claim them, or one the venue accepted without
-    /// assigning an id, which a later report would have named.
+    /// arriving now, except those on a venue `OrderId` one of them names a working order with a
+    /// `PositionId` for (see the unroutable fills section of [`Self::update_from_trade`]). Those
+    /// booked are of an order this engine did not send, one that ended before anything could claim
+    /// them, or one the venue accepted without assigning an id, which a later report would have
+    /// named.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
@@ -2964,8 +2965,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   next report or answer that leaves nothing to claim it books it. A late fill of an earlier
     ///   order under the same client order id, whose routing was not kept, waits as long.
     ///
-    /// A fill on the venue `OrderId` of a parked one is parked with it, so one order's fills are
-    /// booked together and in the order they came.
+    /// A fill on the venue `OrderId` of a parked one that nothing else routes is parked with it, so
+    /// the two are booked together and in the order they came.
     ///
     /// A fill of an order that retired with no `PositionId` is not parked while its venue
     /// `OrderId` is among those kept in [`Self::retired_without_position`]: one a report had
