@@ -30,17 +30,25 @@
   const format = (values, least, places = MOST_PLACES) => {
     const largest = values.reduce((most, value) => Math.max(most, Math.abs(value ?? 0)), 0);
     const needed = largest > 0 ? 3 - Math.floor(Math.log10(largest)) : 0;
-    const digits = Math.min(Math.max(least, needed), places, MOST_PLACES);
+    let digits = Math.min(Math.max(least, needed), places, MOST_PLACES);
+    // The library multiplies the step back up, and writes wrong digits unless that gives exactly 1. At
+    // 11 places it does not.
+    while ((1 / 10 ** digits) * 10 ** digits !== 1) digits += 1;
     return { type: 'price', precision: digits, minMove: 1 / 10 ** digits };
   };
   const MONEY = 4, PRICE = 8, OTHER = 2;
   // The library reads only rgb() colours, so any other is painted and read back. Null for one the
-  // browser does not know.
+  // browser does not know, or that means nothing outside a style sheet, such as var().
   const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
   const rgb = (name) => {
-    if (!CSS.supports('color', name)) return null;
+    // A canvas keeps the colour it had when given one it cannot use.
+    const taken = ['#000001', '#000002'].some((before) => {
+      pen.fillStyle = before;
+      pen.fillStyle = name;
+      return pen.fillStyle !== before;
+    });
+    if (!taken) return null;
     pen.clearRect(0, 0, 1, 1);
-    pen.fillStyle = name;
     pen.fillRect(0, 0, 1, 1);
     const [red, green, blue, opacity] = pen.getImageData(0, 0, 1, 1).data;
     return `rgba(${red}, ${green}, ${blue}, ${(opacity / 255).toFixed(3)})`;
@@ -108,7 +116,7 @@
     const next = (height) => { heights.push(height); return ++pane; };
 
     let priced = null, prices = null;
-    if (data.c || data.x) {
+    if (data.c || data.x || data.i.some((indicator) => indicator.panel === null)) {
       next(4);
       if (data.c) {
         const [open, high, low, close] = [data.c.o, data.c.h, data.c.l, data.c.c].map(read);
@@ -131,7 +139,7 @@
           chart.priceScale('volume', pane).applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
           priced.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.18 } });
         }
-      } else {
+      } else if (data.x) {
         const values = read(data.x);
         prices = format(values, PRICE, data.x.s);
         priced = chart.addSeries(L.LineSeries, { ...plain, color: LINES[0], title: 'Price', priceFormat: prices }, pane);

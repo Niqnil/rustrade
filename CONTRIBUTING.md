@@ -341,7 +341,13 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    One that needs what this release adds to another of them (as `rustrade-chart` needs
    `rustrade::recording`) can only follow it: push the release tag, and the run fails at the new
    crate, with those it depends on already out. Publish the new crate by hand from the tag, add its
-   trusted publisher, and re-push the tag as below, which skips the crates already there.
+   trusted publisher, and re-push the tag as below, which skips the crates already there. By hand,
+   lift the 7-day minimum publish age (`.cargo/config.toml`) for that one command, as `publish.yml`
+   does, since the crates it depends on are minutes old:
+
+   ```bash
+   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate>
+   ```
 
    **A failed publish does not need a version bump.** Before publishing a crate, the script looks
    up its exact version in the crates.io sparse index, so crates already there are skipped and a

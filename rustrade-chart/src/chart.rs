@@ -88,11 +88,10 @@ impl<'a> Chart<'a> {
     ///
     /// Above the limit, [`to_html`](Self::to_html) returns [`ChartError::TooManyBars`]. Either
     /// raise it, for a machine with memory to spare, or draw fewer bars:
-    /// - **For any view,** record the run with
+    /// - **For the total's view,** or one without candles, record the run with
     ///   [`RecordingOptions::with_interval`](rustrade::recording::RecordingOptions::with_interval),
-    ///   which samples less often.
-    /// - **For an instrument's view,** give longer candles over the whole run. This does nothing
-    ///   for the total's view.
+    ///   which samples less often. Fills and an indicator's points stay.
+    /// - **For a view with candles,** give longer ones, over the whole run.
     #[must_use]
     pub fn with_max_bars(self, max_bars: usize) -> Self {
         Self { max_bars, ..self }
@@ -187,7 +186,9 @@ pub enum ChartError {
     },
     /// The candles given for an instrument are not in the order of their close, or two close within
     /// one millisecond.
-    #[error("the candle of {name} closing at {time} does not close after the one before it")]
+    #[error(
+        "the candle of {name} closing at {time} is not a millisecond or more after the one before it"
+    )]
     CandlesOutOfOrder {
         /// The instrument.
         instrument: InstrumentIndex,

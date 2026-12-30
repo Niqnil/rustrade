@@ -67,13 +67,14 @@
 //! candle are those at its close, and its drawdown is also the worst within it. A position opened
 //! and closed within one candle therefore shows in the fills and not in the position.
 //!
-//! A run recorded with an [interval](rustrade::recording::RecordingOptions::with_interval) has one
-//! sample for each, at the last instant in it that changed anything. On candles shorter than the
-//! interval, the position, PnL and drawdown therefore change once an interval, some candles after
-//! the fill that changed them.
+//! A run recorded with an [interval](rustrade::recording::RecordingOptions::with_interval) has at
+//! most one sample for each, at the last instant in it that changed anything. On candles shorter
+//! than the interval, the position, PnL and drawdown therefore change once an interval, some
+//! candles after the fill that changed them.
 //!
-//! An instrument's view runs from its first candle, fill or sample to its last. What the total PnL
-//! did before and after is only in the view of the quote asset.
+//! An instrument's view runs from its first candle, fill or sample to its last. Without candles,
+//! the points of its indicators count too. What the total PnL did before and after is only in the
+//! view of the quote asset.
 //!
 //! # Large runs
 //!
