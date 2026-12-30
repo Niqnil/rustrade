@@ -942,11 +942,12 @@ impl AlpacaClient {
     /// answer named), the cancel waits up to `wait` for the account stream to show how the replace
     /// finished, then is sent once more, to the order now live: the replacement, or the order
     /// itself if the replace did not happen. Otherwise, or if it has not finished by then, the
-    /// answer is [`ApiError::OrderRejected`]. A refusal, not [`ApiError::OrderNotLive`]: the
-    /// engine reads a cancel refused that way as the order having left the book, where this
-    /// order is still working, and as a refusal it returns the order to working (open, or awaiting
-    /// its amend while that is unanswered), to be cancelled again once the replace has finished. It is the one variant that says the order is
-    /// unchanged and still live without proving anything about how it ended.
+    /// answer is [`ApiError::OrderRejected`]. A refusal, not [`ApiError::OrderNotLive`]: the engine
+    /// reads a cancel refused that way as the order having left the book, where this order is still
+    /// working, and as a refusal it returns the order to working (open, or awaiting its amend while
+    /// that is unanswered), to be cancelled again once the replace has finished. It is the one
+    /// variant that says the order is unchanged and still live without proving anything about how
+    /// it ended.
     pub(super) async fn cancel_after_pending_replace(
         &self,
         id: SmolStr,

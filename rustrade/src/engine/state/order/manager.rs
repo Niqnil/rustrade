@@ -152,9 +152,12 @@ where
     /// - A `previous_id` the venue assigned is recorded as an identifier the order was replaced
     ///   from, so a late report naming it is ignored, as for a replace the venue reports (see
     ///   "Orders replaced at the venue" on [`Orders`](super::Orders)).
-    /// - A refusal or rejection returns an `AmendInFlight` order to `Open`, unchanged, or stops
-    ///   tracking it when fills while the amend was in flight left it nothing to fill. Behind a
-    ///   cancel, the order stays `CancelInFlight`, for the cancel's answer to settle.
+    /// - A refusal that ended the order
+    ///   ([`OrderError::AmendEndedOrder`](rustrade_execution::error::OrderError::AmendEndedOrder))
+    ///   stops tracking it, whatever state it is in.
+    /// - Any other refusal or rejection returns an `AmendInFlight` order to `Open`, unchanged, or
+    ///   stops tracking it when fills while the amend was in flight left it nothing to fill. Behind
+    ///   a cancel, the order stays `CancelInFlight`, for the cancel's answer to settle.
     /// - An unknown outcome
     ///   ([`OrderError::is_outcome_unknown`](rustrade_execution::error::OrderError::is_outcome_unknown))
     ///   leaves the amend in flight: the `ExecutionManager` looks the order up and answers again.

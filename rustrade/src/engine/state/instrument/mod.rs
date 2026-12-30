@@ -6357,8 +6357,8 @@ mod tests {
     }
 
     /// An order cancelled behind its unanswered amend may still have been moved to a new id. The
-    /// answer to another order's cancel keeps the fills parked meanwhile, as does the refusal of the
-    /// order's own, and the amend's answer books them.
+    /// answer to another order's cancel keeps the fills parked meanwhile, as does the refusal of
+    /// the order's own, and the amend's answer books them.
     #[test]
     fn an_amend_answer_behind_a_cancel_replays_the_fills_parked_for_its_new_id() {
         for cancel_refused in [false, true] {

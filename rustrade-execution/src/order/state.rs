@@ -310,8 +310,9 @@ pub struct CancelInFlight {
     ///
     /// The engine sets it only with [`order`](Self::order) `Some`, since only a working order is
     /// amended. `None` once the amend is answered, when no amend was in flight, and in state saved
-    /// before this field existed: a refused cancel then returns the order to [`Open`], and an
-    /// amend's answer is ignored.
+    /// before this field existed. A refused cancel then returns a working order to [`Open`], and an
+    /// amend's answer is ignored, unless it says that its refusal ended the order
+    /// ([`OrderError::AmendEndedOrder`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amend: Option<UnansweredAmend>,
 }
