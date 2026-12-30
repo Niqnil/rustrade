@@ -7,7 +7,8 @@ members = [
     "rustrade-integration",
     "rustrade-macro",
     "rustrade-instrument",
-    "rustrade-pricing"
+    "rustrade-pricing",
+    "rustrade-chart"
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ categories = ["finance", "simulation"]
 
 [workspace.dependencies]
 # Rustrade Ecosystem
+rustrade = { path = "./rustrade", version = "0.27.0" }
 rustrade-integration = { path = "./rustrade-integration", version = "0.27.0" }
 rustrade-instrument = { path = "./rustrade-instrument", version = "0.27.0" }
 rustrade-data = { path = "./rustrade-data", version = "0.27.0" }

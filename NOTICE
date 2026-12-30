@@ -14,3 +14,8 @@ same license and adds the "rustrade Contributors" as additional copyright holder
 for modifications made after the fork.
 
 See LICENSE for the full license text.
+
+The rustrade-chart crate includes a copy of Lightweight Charts, under the Apache
+License 2.0. Its licence and notice are in rustrade-chart/assets/lightweight-charts:
+TradingView Lightweight Charts(TM), Copyright (c) TradingView, Inc.
+https://www.tradingview.com/

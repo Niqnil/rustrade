@@ -266,6 +266,7 @@ Before cutting a release, verify documentation is current:
   - `rustrade-instrument/README.md`
   - `rustrade-integration/README.md`
   - `rustrade-pricing/README.md`
+  - `rustrade-chart/README.md`
 - [ ] Version numbers are consistent across all `Cargo.toml` files
 
 **Release process (maintainers):**
@@ -372,6 +373,8 @@ user of the library would need it in the same form. If so, it belongs here.
 - **Option pricing models** (`rustrade-pricing`): an option's price, implied volatility and Greeks
   from inputs the caller supplies, the same in simulation and live. A model is a mechanism; the
   engine does not use it.
+- **Charts of a recorded run** (`rustrade-chart`): its trades, position and PnL, with the candles and
+  indicators the caller supplies. It draws indicators and computes none.
 
 **Downstream, in the consumer:**
 

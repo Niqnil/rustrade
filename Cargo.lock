@@ -4526,6 +4526,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustrade-chart"
+version = "0.27.0"
+dependencies = [
+ "base64 0.23.1",
+ "jiff",
+ "miniz_oxide",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "rustrade",
+ "rustrade-data",
+ "rustrade-execution",
+ "rustrade-instrument",
+ "rustrade-integration",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rustrade-data"
 version = "0.27.0"
 dependencies = [

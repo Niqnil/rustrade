@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Recording` is plain data that serialises, and a run that does not ask for one is unchanged. It
   holds prices, so check a data provider's terms before sharing one. Live and paper runs are not
   recorded yet.
+- **`rustrade-chart`, a new crate that draws a recorded run** (#1389) as one interactive HTML file:
+  candles with the run's fills on them, volume, position, PnL and drawdown, for each instrument and
+  in total, picked from a selector. `Chart::new(&recording).with_candles(..).to_html()` returns the
+  file's content. `Chart::with_indicator` adds any series of the caller's own, over the price or in a
+  panel. The file works offline and makes no network request. It holds every candle given: a view
+  above 250,000 bars is an error unless `Chart::with_max_bars` raises the limit. Anyone who has the
+  file can read the candles and fill prices out of it, so check a data provider's terms before
+  sharing one. It embeds TradingView's Lightweight Charts™ (Apache-2.0).
   - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
     it can no longer be built outside the crate, nor matched without `..`.
 

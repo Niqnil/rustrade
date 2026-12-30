@@ -1,0 +1,211 @@
+'use strict';
+(() => {
+  const L = window.LightweightCharts;
+  const views = JSON.parse(document.getElementById('index').textContent);
+  const box = document.getElementById('chart');
+  const tip = document.getElementById('tip');
+  const picker = document.getElementById('view');
+  const figures = document.getElementById('figures');
+  const dark = window.matchMedia('(prefers-color-scheme: dark)');
+  const UP = '#26a69a', DOWN = '#ef5350', FLIP = '#ab47bc', FALL = '#e57373', LINES = ['#2962ff', '#ff9800', '#9c27b0', '#009688', '#795548'];
+  const MOST_IN_TIP = 12, REACH = 6;
+  let chart = null, asked = 0;
+
+  const unpack = async (number) => {
+    const text = atob(document.getElementById(`data-${number}`).textContent);
+    const bytes = Uint8Array.from(text, (character) => character.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+    return new Response(stream).json();
+  };
+  // Differences back to values. A gap stays a gap.
+  const read = (column) => {
+    let units = 0;
+    const one = 10 ** column.s;
+    return column.v.map((delta) => (delta === null ? null : (units += delta) / one));
+  };
+  const places = (...columns) => Math.min(8, Math.max(0, ...columns.map((column) => column.s)));
+  const format = (digits) => ({ type: 'price', precision: digits, minMove: 1 / 10 ** digits });
+
+  const draw = (data, asset) => {
+    let clock = 0;
+    const times = data.t.map((delta) => (clock += delta) / 1000);
+    const line = (values) => {
+      const points = [];
+      values.forEach((value, slot) => { if (value !== null) points.push({ time: times[slot], value }); });
+      return points;
+    };
+    const style = getComputedStyle(document.body);
+    const colour = (name) => style.getPropertyValue(name).trim();
+    chart = L.createChart(box, {
+      autoSize: true,
+      layout: {
+        background: { type: 'solid', color: colour('--back') }, textColor: colour('--text'), attributionLogo: true,
+        panes: { separatorColor: colour('--line') },
+      },
+      grid: { vertLines: { color: colour('--line') }, horzLines: { color: colour('--line') } },
+      crosshair: { mode: L.CrosshairMode.Normal },
+      timeScale: {
+        timeVisible: true, secondsVisible: times.some((time) => time % 60 !== 0),
+        // Wide enough apart to show, but close enough together to see the whole run.
+        minBarSpacing: 0.0001, enableConflation: true, borderColor: colour('--line'),
+      },
+      rightPriceScale: { borderColor: colour('--line') },
+    });
+    const plain = { priceLineVisible: false, lastValueVisible: true };
+    const heights = [];
+    let pane = -1;
+    const next = (height) => { heights.push(height); return ++pane; };
+
+    let priced = null;
+    if (data.c || data.x) {
+      next(4);
+      if (data.c) {
+        const [open, high, low, close] = [data.c.o, data.c.h, data.c.l, data.c.c].map(read);
+        const digits = format(places(data.c.o, data.c.h, data.c.l, data.c.c));
+        priced = chart.addSeries(L.CandlestickSeries, {
+          ...plain, upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, borderVisible: false, priceFormat: digits,
+        }, pane);
+        const bars = [];
+        close.forEach((end, slot) => {
+          // A slot outside the candles stays on the axis, so that its fills can be marked.
+          bars.push(end === null ? { time: times[slot] }
+            : { time: times[slot], open: end + open[slot], high: end + high[slot], low: end + low[slot], close: end });
+        });
+        priced.setData(bars);
+        if (data.c.v) {
+          const volume = chart.addSeries(L.HistogramSeries, {
+            ...plain, lastValueVisible: false, priceScaleId: 'volume', priceFormat: { type: 'volume' }, color: '#8a93a055',
+          }, pane);
+          volume.setData(line(read(data.c.v)));
+          chart.priceScale('volume', pane).applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
+          priced.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.18 } });
+        }
+      } else {
+        priced = chart.addSeries(L.LineSeries, { ...plain, color: LINES[0], title: 'Price', priceFormat: format(places(data.x)) }, pane);
+        priced.setData(line(read(data.x)));
+      }
+    }
+
+    const panels = new Map();
+    data.i.forEach((indicator, number) => {
+      if (indicator.panel !== null && !panels.has(indicator.panel)) panels.set(indicator.panel, next(1.2));
+      const on = indicator.panel === null ? 0 : panels.get(indicator.panel);
+      const options = { ...plain, lineWidth: 1, title: indicator.name, color: indicator.colour ?? LINES[(number + 1) % LINES.length] };
+      if (indicator.panel === null && data.c) options.priceFormat = format(places(data.c.c));
+      let slot = 0;
+      chart.addSeries(L.LineSeries, options, on)
+        .setData(indicator.s.map((step, point) => ({ time: times[slot += step], value: indicator.v[point] })));
+    });
+    if (data.q) {
+      chart.addSeries(L.HistogramSeries, { ...plain, title: 'Position', color: '#5c85d6', priceFormat: format(places(data.q)) }, next(1))
+        .setData(line(read(data.q)));
+    }
+    if (data.p || data.a) {
+      next(1.6);
+      const money = (column) => format(Math.min(places(column), 4));
+      if (data.a) {
+        chart.addSeries(L.LineSeries, { ...plain, lineWidth: 1, color: LINES[1], title: `Total PnL, ${asset}`, priceFormat: money(data.a) }, pane)
+          .setData(line(read(data.a)));
+      }
+      if (data.p) {
+        chart.addSeries(L.LineSeries, { ...plain, lineWidth: 2, color: LINES[0], title: `PnL, ${asset}`, priceFormat: money(data.p) }, pane)
+          .setData(line(read(data.p)));
+      }
+    }
+    if (data.d) {
+      // Candles from zero down, since a merged candle keeps its low where a merged line may not.
+      const end = read(data.d.e), worst = read(data.d.w);
+      const fall = chart.addSeries(L.CandlestickSeries, {
+        ...plain, lastValueVisible: false, title: 'Drawdown', upColor: FALL, downColor: FALL, wickUpColor: FALL, wickDownColor: FALL,
+        borderVisible: false, priceFormat: format(Math.min(places(data.d.e, data.d.w), 4)),
+      }, next(1));
+      const bars = [];
+      let deepest = -1;
+      worst.forEach((low, slot) => {
+        if (low === null) return;
+        bars.push({ time: times[slot], open: 0, high: 0, low, close: end[slot] });
+        if (low < 0 && (deepest < 0 || low < worst[deepest])) deepest = slot;
+      });
+      fall.setData(bars);
+      if (deepest >= 0) {
+        L.createSeriesMarkers(fall, [{ time: times[deepest], position: 'belowBar', shape: 'arrowUp', color: FALL, text: 'worst' }]);
+      }
+    }
+    chart.panes().forEach((each, number) => each.setStretchFactor(heights[number]));
+
+    // Fills of one kind on one bar share a marker, with their count.
+    const bySlot = new Map(), marks = new Map();
+    for (const fill of data.f) {
+      if (!bySlot.has(fill.s)) bySlot.set(fill.s, []);
+      bySlot.get(fill.s).push(fill);
+      const key = `${fill.s} ${fill.b} ${fill.k}`;
+      const mark = marks.get(key) ?? { count: 0, fill };
+      mark.count += 1;
+      marks.set(key, mark);
+    }
+    if (priced && marks.size) {
+      const shown = [...marks.values()].sort((one, other) => one.fill.s - other.fill.s);
+      L.createSeriesMarkers(priced, shown.map(({ count, fill }) => ({
+        time: times[fill.s], position: fill.b ? 'belowBar' : 'aboveBar',
+        shape: fill.k === 'exit' ? 'circle' : fill.k === 'none' ? 'square' : fill.b ? 'arrowUp' : 'arrowDown',
+        color: fill.k === 'flip' ? FLIP : fill.b ? UP : DOWN,
+        text: count > 1 ? `×${count}` : '',
+      })), { zOrder: 'top' });
+    }
+
+    const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
+    // The bar with fills nearest to the pointer, if within a few pixels: zoomed out, a bar is thinner than one.
+    const filled = [...bySlot.keys()].sort((one, other) => one - other);
+    const nearest = (logical) => {
+      let from = 0, to = filled.length;
+      while (from < to) {
+        const middle = (from + to) >> 1;
+        if (filled[middle] < logical) from = middle + 1; else to = middle;
+      }
+      const away = (slot) => (slot === undefined ? Infinity : Math.abs(slot - logical));
+      const slot = away(filled[from - 1]) < away(filled[from]) ? filled[from - 1] : filled[from];
+      return away(slot) <= Math.max(0.5, REACH / chart.timeScale().options().barSpacing) ? slot : undefined;
+    };
+    chart.subscribeCrosshairMove((move) => {
+      const here = move.point && move.logical !== undefined ? bySlot.get(nearest(move.logical)) : undefined;
+      tip.hidden = !here;
+      if (!here) return;
+      const rows = here.slice(0, MOST_IN_TIP).map((fill) =>
+        `${fill.t}  ${fill.b ? 'buy' : 'sell'} ${fill.q} @ ${fill.p}  fee ${fill.f}  ${told[fill.k]}, position ${fill.a}${fill.o ? `  (${fill.o})` : ''}`);
+      if (here.length > MOST_IN_TIP) rows.push(`and ${here.length - MOST_IN_TIP} more`);
+      tip.textContent = rows.join('\n');
+      const area = box.getBoundingClientRect(), over = move.paneIndex ? chart.panes().slice(0, move.paneIndex) : [];
+      const top = area.top + move.point.y + over.reduce((sum, each) => sum + each.getHeight() + 1, 0);
+      tip.style.left = `${Math.max(4, Math.min(area.left + move.point.x + 16, window.innerWidth - tip.offsetWidth - 4))}px`;
+      tip.style.top = `${Math.max(4, Math.min(top + 16, window.innerHeight - tip.offsetHeight - 4))}px`;
+    });
+    chart.timeScale().fitContent();
+  };
+
+  const show = async (number) => {
+    const mine = ++asked;
+    tip.hidden = true;
+    if (chart) { chart.remove(); chart = null; }
+    box.textContent = '';
+    figures.replaceChildren(...views[number].figures.map(([name, value]) => {
+      const row = document.createElement('div'), term = document.createElement('dt'), said = document.createElement('dd');
+      term.textContent = name;
+      said.textContent = value;
+      row.append(term, said);
+      return row;
+    }));
+    try {
+      const data = await unpack(number);
+      // Another view was picked while this one unpacked.
+      if (mine === asked) draw(data, views[number].asset);
+    } catch (error) {
+      if (mine === asked) box.textContent = `This view could not be drawn: ${error}`;
+      throw error;
+    }
+  };
+
+  views.forEach((view, number) => picker.add(new Option(view.name, String(number))));
+  picker.addEventListener('change', () => show(Number(picker.value)));
+  dark.addEventListener('change', () => show(Number(picker.value)));
+  show(0);
+})();
