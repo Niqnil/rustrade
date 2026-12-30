@@ -1198,7 +1198,7 @@ mod tests {
         // The closing order as it stood when its fill of 2 parked, and the answer naming the id
         // the fill is on, which leaves nothing to fill.
         let cancelled = (
-            ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Timestamp::MIN, None)),
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Timestamp::MIN, None, None)),
             AccountEventKind::OrderCancelled(OrderResponseCancel {
                 key: key("closing"),
                 state: Ok(Cancelled::new(

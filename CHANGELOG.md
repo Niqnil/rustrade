@@ -238,8 +238,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now booked to the order's position at once, and one that waited is booked by the amend's answer.
   - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
     what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
-  - Still open: a fill that names no client order id, when no other order awaits an id, and one
-    of an order cancelled before its amend was answered.
+  - Still open: a fill that names no client order id, when no other order awaits an id.
+- **An amend's answer is applied after a cancel sent behind it is refused** (`rustrade`,
+  `rustrade-execution`, #1397). The engine forgot an unanswered amend once a cancel followed it, so
+  when the venue refused the cancel and then made the amend, the order kept its old venue order id,
+  price and quantity. It now returns to awaiting the amend. Meanwhile, a fill on the amend's new
+  venue order id that names the client order id reaches the order's position, and the amend still
+  counts against its in-flight deadline.
+  - **Breaking:** `CancelInFlight` has a new field, `amend`, which holds the unanswered amend as an
+    `UnansweredAmend`, and which `CancelInFlight::new` takes last. State saved before it reads as
+    `None`.
+  - An amend's answer for an order cancelled with no amend unanswered is now ignored, as it is for
+    an open order.
+  - While the amend is unanswered, a report behind the cancel no longer changes the order's price
+    or quantity, as it does not without the cancel: the amend's answer settles them.
 - **An amended Hyperliquid order is no longer looked up as ended while it rests**
   (`rustrade-execution`, feature `hyperliquid`, #1399). While the replacement of an amended order
   rests, Hyperliquid answers a lookup by client order id with the order it replaced, as cancelled.

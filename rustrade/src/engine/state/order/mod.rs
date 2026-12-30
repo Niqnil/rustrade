@@ -22,7 +22,7 @@ use rustrade_execution::{
         },
         state::{
             ActiveOrderState, AmendInFlight, CancelInFlight, InactiveOrderState, Open,
-            OpenInFlight, OrderState,
+            OpenInFlight, OrderState, UnansweredAmend,
         },
     },
 };
@@ -142,8 +142,8 @@ impl<ExchangeKey, InstrumentKey> SnapshotApplied<ExchangeKey, InstrumentKey> {
 ///   or else by its venue order id, moves to the new one, keeping its strategy, its fills and
 ///   its terms. Its old client order id is remembered as retired, so a late report under it is
 ///   ignored. A cancel or amend in flight under the old id is dropped: the venue answers it under
-///   that id, which `Orders` no longer tracks. The order keeps the state the request was sent
-///   from, and the report is then applied to it.
+///   that id, which `Orders` no longer tracks. The order goes back to `Open` if the venue has
+///   reported it working, else to `OpenInFlight`, and the report is then applied to it.
 /// - **Late reports of the order replaced**, naming a venue order id the order was replaced from,
 ///   are ignored: a working report, and an ended one, such as the cancel of the old order a venue
 ///   reports alongside its replacement. A fill naming such an id still counts towards the order
@@ -623,12 +623,12 @@ impl<ExchangeKey, InstrumentKey> Orders<ExchangeKey, InstrumentKey> {
     ///
     /// # What it will not do
     ///
-    /// Nothing happens unless the order is already tracked and working, `Open` or with an amend
-    /// in flight, under this exact venue [`OrderId`], or one it was replaced from (see "Orders
-    /// replaced at the venue" on [`Orders`]). A fill for an untracked order cannot insert one, so this cannot resurrect an
-    /// order that has retired -- unlike an order snapshot, which reaches a vacant-entry arm that
-    /// inserts. A fill arriving after its order retired is therefore safe to apply here, and is
-    /// simply ignored.
+    /// Nothing happens unless the order is already tracked and working, `Open` or `AmendInFlight`,
+    /// under this exact venue [`OrderId`], or one it was replaced from (see "Orders replaced at the
+    /// venue" on [`Orders`]). A fill for an untracked order cannot insert one, so this cannot
+    /// resurrect an order that has retired -- unlike an order snapshot, which reaches a
+    /// vacant-entry arm that inserts. A fill arriving after its order retired is therefore safe to
+    /// apply here, and is simply ignored.
     ///
     /// An order the venue has not named -- `VenueOrderId::ClientAssigned` -- is never advanced
     /// here, because a fill is reported against a venue id and that order has none to match.
@@ -657,12 +657,7 @@ impl<ExchangeKey, InstrumentKey> Orders<ExchangeKey, InstrumentKey> {
             ActiveOrderState::Open(open) => (open, order.quantity),
             ActiveOrderState::AmendInFlight(AmendInFlight {
                 order: open, patch, ..
-            }) => (
-                open,
-                patch
-                    .quantity
-                    .map_or(order.quantity, |amended| amended.max(order.quantity)),
-            ),
+            }) => (open, fillable_quantity(order.quantity, patch)),
             _ => return false,
         };
         // A `ClientOrderId` identifies the order this engine sent; the venue's own id identifies
@@ -860,9 +855,14 @@ where
                 }
                 // Refused: the order is still working, so back to Open
                 if let Some(open) = &in_flight_cancel.order {
+                    let tracked = order.get().order.quantity;
+                    let amend = in_flight_cancel.amend;
+                    // An unanswered amend may have raised the total the order fills to.
+                    let quantity =
+                        amend.map_or(tracked, |amend| fillable_quantity(tracked, &amend.patch));
                     // Terms adopted behind the cancel may have left the order nothing to fill,
                     // which the cancel's answer was to settle. Refused, the order has ended.
-                    if nothing_left(open, order.get().order.quantity, &response.key) {
+                    if nothing_left(open, quantity, &response.key) {
                         debug!(
                             exchange = ?response.key.exchange,
                             instrument = ?response.key.instrument,
@@ -881,9 +881,22 @@ where
                         cid = %response.key.cid,
                         update = ?response,
                         ?error,
-                        "OrderManager received Err(Cancelled) for previously Open order - setting Open"
+                        amend = ?amend,
+                        "OrderManager received Err(Cancelled) for previously Open order - setting it as the cancel found it"
                     );
-                    order.get_mut().order.state = ActiveOrderState::Open(open.clone())
+                    let order_open = open.clone();
+                    // Cancelled before its amend was answered: the order awaits that answer
+                    // again, in flight since the amend was sent.
+                    order.get_mut().order.state = match amend {
+                        Some(UnansweredAmend { patch, time_sent }) => {
+                            ActiveOrderState::AmendInFlight(AmendInFlight {
+                                order: order_open,
+                                patch,
+                                time_sent,
+                            })
+                        }
+                        None => ActiveOrderState::Open(order_open),
+                    }
                 } else {
                     debug!(
                         exchange = ?response.key.exchange,
@@ -978,6 +991,20 @@ where
                         return;
                     }
                     entry.get_mut().order.state = ActiveOrderState::Open(open);
+                } else if let ActiveOrderState::CancelInFlight(CancelInFlight {
+                    amend: amend @ Some(_),
+                    ..
+                }) = &mut entry.get_mut().order.state
+                {
+                    debug!(
+                        exchange = ?response.key.exchange,
+                        instrument = ?response.key.instrument,
+                        strategy = %response.key.strategy,
+                        cid = %response.key.cid,
+                        ?error,
+                        "OrderManager received a refused amend behind a cancel - the order is unchanged, its cancel in flight"
+                    );
+                    *amend = None;
                 } else {
                     debug!(
                         exchange = ?response.key.exchange,
@@ -986,7 +1013,7 @@ where
                         cid = %response.key.cid,
                         ?error,
                         state = ?entry.get().order.state,
-                        "OrderManager received a refused amend for an order not AmendInFlight - ignoring"
+                        "OrderManager received a refused amend for an order with no amend in flight - ignoring"
                     );
                 }
                 return;
@@ -1009,7 +1036,8 @@ where
             }
             // No amend was recorded: a duplicate or stale answer, whose values may be older than
             // what the order has since been reported as.
-            ActiveOrderState::Open(_) => {
+            ActiveOrderState::Open(_)
+            | ActiveOrderState::CancelInFlight(CancelInFlight { amend: None, .. }) => {
                 warn!(
                     exchange = ?response.key.exchange,
                     instrument = ?response.key.instrument,
@@ -1102,6 +1130,7 @@ where
                     order: Some(open),
                     time_sent: cancel.time_sent,
                     open_sent: None,
+                    amend: None,
                 })
             }
             _ => ActiveOrderState::Open(open),
@@ -1412,6 +1441,8 @@ where
                 // Unless the snapshot reports the order working, its open is still unanswered,
                 // sent when the engine's own record says.
                 update.open_sent = (!carries_order).then_some(open.time_sent);
+                // An amend is recorded only by `record_in_flight_amend`.
+                update.amend = None;
                 let tracked = current_entry.get_mut();
                 let state = ActiveOrderState::CancelInFlight(update);
                 if carries_order {
@@ -1563,6 +1594,8 @@ where
                     order: Some(latest_open),
                     time_sent: update.time_sent,
                     open_sent: None,
+                    // An amend is recorded only by `record_in_flight_amend`.
+                    amend: None,
                 });
                 // Falling back to the order held takes nothing the venue reported.
                 if reported {
@@ -1618,14 +1651,17 @@ where
                     .as_ref()
                     .is_none_or(|held| current_entry.get().is_replaced_by(held, &update));
                 let time_sent = current.time_sent;
+                let amend = current.amend;
 
-                // Terms are adopted as for an `Open` order, but the order is not retired whatever
-                // they leave it: the cancel's answer ends it.
+                // Terms are adopted as for an `Open` order, or as for an `AmendInFlight` one while
+                // an amend is unanswered, but the order is not retired whatever they leave it: the
+                // cancel's answer ends it.
                 let update = match &current.order {
                     Some(held) => keep_held_id(&held.id, update),
                     None => update,
                 };
-                let terms = reconcile_terms(current_entry.get_mut(), report, &update, None);
+                let patch = amend.as_ref().map(|amend| &amend.patch);
+                let terms = reconcile_terms(current_entry.get_mut(), report, &update, patch);
                 if update_open_is_latest {
                     current_entry
                         .get_mut()
@@ -1633,6 +1669,7 @@ where
                             order: Some(update),
                             time_sent,
                             open_sent: None,
+                            amend,
                         }));
                 }
                 SnapshotApplied::working(terms)
@@ -1697,9 +1734,7 @@ where
                 // The venue may already have made a raise and filled beyond the old total, as in
                 // `update_from_fill`.
                 let tracked = current_entry.get().order.quantity;
-                let quantity = patch
-                    .quantity
-                    .map_or(tracked, |amended| amended.max(tracked));
+                let quantity = fillable_quantity(tracked, &patch);
                 if nothing_left(&open, quantity, &snapshot.key) {
                     debug!(
                         exchange = ?snapshot.key.exchange,
@@ -1721,7 +1756,7 @@ where
                     }));
                 SnapshotApplied::working(terms)
             }
-            // A cancel supersedes the amend: the order is cancelled whatever the amend's answer.
+            // The cancel goes behind the amend, which is still to be answered.
             (
                 ActiveOrderState::AmendInFlight(current),
                 ActiveOrderState::CancelInFlight(mut update),
@@ -1734,6 +1769,7 @@ where
                     update = ?snapshot,
                     "OrderManager transitioned an AmendInFlight order to CancelInFlight"
                 );
+                let amend = UnansweredAmend::new(current.patch, current.time_sent);
                 let current = &current.order;
                 let carried = update.order.take().filter(|update| {
                     !current.id.contradicts(&update.id)
@@ -1750,6 +1786,7 @@ where
                     order: Some(latest_open),
                     time_sent: update.time_sent,
                     open_sent: None,
+                    amend: Some(amend),
                 });
                 // Falling back to the order held takes nothing the venue reported.
                 if reported {
@@ -1786,6 +1823,14 @@ fn reported_id<AssetKey, InstrumentKey>(
             .cloned()
             .map(VenueOrderId::Assigned),
     }
+}
+
+/// The total an order of quantity `tracked` may have filled to while an amend changing `patch` is
+/// unanswered: the greater of the two, since the venue may already have made a raise.
+fn fillable_quantity(tracked: Decimal, patch: &AmendPatch) -> Decimal {
+    patch
+        .quantity
+        .map_or(tracked, |amended| amended.max(tracked))
 }
 
 /// The state an order cancelled before its open was answered returns to when that cancel does
@@ -2179,10 +2224,18 @@ where
             ActiveOrderState::OpenInFlight(open) => Some(open.time_sent),
             _ => None,
         };
+        // Nor is an amend's answer lost behind the cancel.
+        let amend = match &order.state {
+            ActiveOrderState::AmendInFlight(amend) => {
+                Some(UnansweredAmend::new(amend.patch, amend.time_sent))
+            }
+            _ => None,
+        };
         order.state = ActiveOrderState::CancelInFlight(CancelInFlight {
             order: order.state.open_meta().cloned(),
             time_sent,
             open_sent,
+            amend,
         });
     }
 
@@ -2369,6 +2422,7 @@ mod tests {
                 order: None,
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         )
     }
@@ -2720,6 +2774,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_cancelled(cid.clone()),
@@ -2733,6 +2788,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_fully_filled(cid.clone()),
@@ -2746,6 +2802,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_failed(cid.clone()),
@@ -2759,6 +2816,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_expired(cid.clone()),
@@ -2815,6 +2873,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: None,
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2823,6 +2882,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: Some(TIME_SENT),
+                        amend: None,
                     }),
                 )]),
             },
@@ -2839,6 +2899,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: Some(time_plus_secs(TIME_SENT, 30)),
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2847,6 +2908,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: Some(TIME_SENT),
+                        amend: None,
                     }),
                 )]),
             },
@@ -2863,6 +2925,7 @@ mod tests {
                         order: Some(open(time_base)),
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: Some(TIME_SENT),
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2871,6 +2934,7 @@ mod tests {
                         order: Some(open(time_base)),
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -2959,6 +3023,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2967,6 +3032,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -2982,6 +3048,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2990,6 +3057,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3005,6 +3073,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -3013,6 +3082,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3024,6 +3094,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: Snapshot(order(
@@ -3038,6 +3109,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3049,6 +3121,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_base),
@@ -3058,6 +3131,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 0))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3069,6 +3143,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_plus_secs(time_base, 1)),
@@ -3078,6 +3153,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3089,6 +3165,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_plus_secs(time_base, 2)),
@@ -3098,6 +3175,7 @@ mod tests {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3109,6 +3187,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: Snapshot(order(
@@ -3117,6 +3196,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: None,
+                        amend: None,
                     }),
                 )),
                 expected: orders([order(
@@ -3125,6 +3205,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
             },
@@ -3420,6 +3501,7 @@ mod tests {
                 order: Some(open_assigned("B", time_plus_secs(time_base, 1))),
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         ));
         state.update_from_state_only_snapshot(cancelling.as_ref());
@@ -3432,6 +3514,7 @@ mod tests {
                     order: Some(open_assigned("A", time_base)),
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             )]),
             "a CancelInFlight transition adopted an Open naming a different exchange order"
@@ -3453,6 +3536,7 @@ mod tests {
                     order: Some(open_assigned("A", time_base)),
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             )]),
             "a tracked CancelInFlight adopted an Open naming a different exchange order"
@@ -3568,6 +3652,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: response_cancel_ok(cid.clone()),
@@ -3599,6 +3684,7 @@ mod tests {
                         order: Some(open(time_base)),
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: response_cancel_err(cid.clone()),
@@ -3614,6 +3700,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: Some(TIME_SENT),
+                        amend: None,
                     }),
                 )]),
                 input: response_cancel_err(cid.clone()),
@@ -3632,6 +3719,7 @@ mod tests {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: response_cancel_err(cid.clone()),
@@ -3648,6 +3736,7 @@ mod tests {
                         order: None,
                         time_sent: TIME_SENT,
                         open_sent: None,
+                        amend: None,
                     }),
                 )]),
                 input: response_cancel_with(
@@ -3725,6 +3814,7 @@ mod tests {
                     order: None,
                     time_sent: cancel_sent,
                     open_sent: Some(TIME_SENT),
+                    amend: None,
                 }),
             )])
         );
@@ -3753,6 +3843,7 @@ mod tests {
                     order: Some(working),
                     time_sent: cancel_sent,
                     open_sent: None,
+                    amend: None,
                 }),
             )])
         );
@@ -3784,6 +3875,7 @@ mod tests {
                     order: Some(held_open),
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             )])
         );
@@ -3888,6 +3980,7 @@ mod tests {
             order: Some(open(time)),
             time_sent: TIME_SENT,
             open_sent: None,
+            amend: None,
         });
         for tracked in [ActiveOrderState::Open(open(time)), cancel_in_flight] {
             let cid = ClientOrderId::new("tracked");
@@ -3924,6 +4017,7 @@ mod tests {
                 order: Some(open(time)),
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         ];
         let unreported = [
@@ -3932,6 +4026,7 @@ mod tests {
                 order: None,
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         ];
         for error in not_placed {
@@ -4349,7 +4444,7 @@ mod tests {
 
             for state in [
                 ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None, None)),
             ] {
                 let mut orders = tracked(state.clone());
                 orders.record_in_flight_amend(
@@ -4467,8 +4562,148 @@ mod tests {
             assert!(orders.0.is_empty(), "a fill of the whole order retires it");
         }
 
+        /// `patch`, sent at [`TIME_SENT`], as a cancel sent behind it keeps it.
+        fn unanswered(patch: AmendPatch) -> Option<UnansweredAmend> {
+            Some(UnansweredAmend::new(patch, TIME_SENT))
+        }
+
+        fn cancel_refused() -> OrderResponseCancel<ExchangeId, u64, u64> {
+            OrderResponseCancel {
+                key: order(cid(), ()).key,
+                state: Err(OrderError::Rejected(ApiError::OrderRejected("busy".into()))),
+            }
+        }
+
+        /// A cancel refused before the amend it was sent behind is answered leaves the order
+        /// awaiting that answer, in flight since the amend was sent, and the answer is applied.
         #[test]
-        fn a_cancel_supersedes_the_amend_and_a_late_amend_still_commits_its_values() {
+        fn a_refused_cancel_returns_the_order_to_its_unanswered_amend() {
+            let mut orders = in_flight();
+            let amending = tracked_order(&orders).clone();
+            orders.record_in_flight_cancel(&request_cancel(cid()), t(3));
+
+            orders.update_from_cancel_response(&cancel_refused());
+            assert_eq!(*tracked_order(&orders), amending);
+
+            orders.update_from_amend_response(&answer(Ok(Amended::new(
+                open_assigned("2", t(4)),
+                Some(dec!(2)),
+                dec!(3),
+                OrderKind::Limit,
+                Some(VenueOrderId::Assigned(OrderId::new("1"))),
+            ))));
+            let order = tracked_order(&orders);
+            assert_eq!((order.price, order.quantity), (Some(dec!(2)), dec!(3)));
+            assert_eq!(
+                order.state,
+                ActiveOrderState::Open(open_assigned("2", t(4)))
+            );
+        }
+
+        /// Once the amend is answered, made or refused, the cancel sent behind it no longer
+        /// carries it: another answer changes nothing, and a refused cancel returns the order to
+        /// `Open`, as the amend left it.
+        #[test]
+        fn a_cancel_refused_after_its_amend_was_answered_returns_the_order_to_open() {
+            let made = |price| Ok(amended(open_assigned("1", t(1)), price, dec!(1)));
+            for (state, price, open) in [
+                (made(dec!(2)), dec!(2), open_assigned("1", t(1))),
+                (
+                    Err(OrderError::AmendRefused(AmendRefusal::NoChange)),
+                    dec!(1),
+                    open_assigned("1", t(0)),
+                ),
+            ] {
+                let mut orders = in_flight();
+                orders.record_in_flight_cancel(&request_cancel(cid()), t(3));
+                orders.update_from_amend_response(&answer(state));
+                let cancelling = tracked_order(&orders).clone();
+                assert_eq!(cancelling.price, Some(price));
+                assert_eq!(
+                    cancelling.state,
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        Some(open.clone()),
+                        t(3),
+                        None,
+                        None,
+                    ))
+                );
+
+                orders.update_from_amend_response(&answer(made(dec!(9))));
+                assert_eq!(*tracked_order(&orders), cancelling, "answered already");
+
+                orders.update_from_cancel_response(&cancel_refused());
+                let order = tracked_order(&orders);
+                assert_eq!(order.price, Some(price));
+                assert_eq!(order.state, ActiveOrderState::Open(open));
+            }
+        }
+
+        /// An amend a reported cancel carries is not the engine's own, so it is not recorded,
+        /// whether the order was awaiting its open or resting.
+        #[test]
+        fn an_amend_a_cancel_snapshot_carries_is_not_recorded() {
+            for held in [
+                ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+                ActiveOrderState::Open(open_assigned("1", t(0))),
+            ] {
+                let mut orders = tracked(held.clone());
+                let carried = |amend| {
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        Some(open_assigned("1", t(1))),
+                        t(5),
+                        None,
+                        amend,
+                    ))
+                };
+                let amend = unanswered(AmendPatch::default().with_price(dec!(2)));
+                orders.update_from_state_only_snapshot(Snapshot(&order(
+                    cid(),
+                    OrderState::<u64, u64>::Active(carried(amend)),
+                )));
+                assert_eq!(tracked_order(&orders).state, carried(None), "{held:?}");
+            }
+        }
+
+        /// A report behind the cancel can show an order the venue has already raised filled past
+        /// its old total. A refused cancel retires it only once the raised total is filled too.
+        #[test]
+        fn a_refused_cancel_retires_an_order_being_raised_only_past_its_new_total() {
+            for (filled, live) in [(dec!(1), true), (dec!(2), true), (dec!(3), false)] {
+                let raise = AmendPatch::default().with_quantity(dec!(3));
+                let mut orders = resting();
+                orders.record_in_flight_amend(&request(raise), TIME_SENT);
+                orders.record_in_flight_cancel(&request_cancel(cid()), t(3));
+                let mut reported = open_assigned("1", t(4));
+                reported.filled_quantity = filled;
+                orders.update_from_state_only_snapshot(Snapshot(&order(
+                    cid(),
+                    OrderState::<u64, u64>::active(reported.clone()),
+                )));
+                assert_eq!(
+                    tracked_order(&orders).state,
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        Some(reported.clone()),
+                        t(3),
+                        None,
+                        unanswered(raise),
+                    )),
+                    "{filled}: the report keeps the amend"
+                );
+
+                orders.update_from_cancel_response(&cancel_refused());
+                assert_eq!(
+                    orders.get(&cid()).map(|order| order.state.clone()),
+                    live.then(|| ActiveOrderState::AmendInFlight(AmendInFlight::new(
+                        reported, raise, TIME_SENT
+                    ))),
+                    "{filled}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_cancel_goes_behind_the_amend_and_a_late_amend_still_commits_its_values() {
             let mut orders = in_flight();
             orders.record_in_flight_cancel(&request_cancel(cid()), t(3));
             assert_eq!(
@@ -4477,6 +4712,7 @@ mod tests {
                     Some(open_assigned("1", t(0))),
                     t(3),
                     None,
+                    unanswered(AmendPatch::default().with_price(dec!(2))),
                 ))
             );
 
@@ -4489,13 +4725,17 @@ mod tests {
             assert_eq!(order.price, Some(dec!(2)));
             assert!(matches!(
                 order.state,
-                ActiveOrderState::CancelInFlight(CancelInFlight { order: Some(_), .. })
+                ActiveOrderState::CancelInFlight(CancelInFlight {
+                    order: Some(_),
+                    amend: None,
+                    ..
+                })
             ));
         }
 
         /// A cancel's snapshot carrying the order replaces the amend's order only with a later
         /// report of the same venue order: one of another venue order, or an older one, leaves
-        /// the order as last reported.
+        /// the order as last reported. The amend stays unanswered either way.
         #[test]
         fn a_cancel_snapshot_takes_only_a_later_report_of_the_amended_order() {
             let cancelled_with = |reported: Open| {
@@ -4507,13 +4747,18 @@ mod tests {
                 orders.update_from_state_only_snapshot(Snapshot(&order(
                     cid(),
                     OrderState::<u64, u64>::Active(ActiveOrderState::CancelInFlight(
-                        CancelInFlight::new(Some(reported), t(5), None),
+                        CancelInFlight::new(Some(reported), t(5), None, None),
                     )),
                 )));
                 tracked_order(&orders).state.clone()
             };
             let cancel = |order: Open| {
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(order), t(5), None))
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(order),
+                    t(5),
+                    None,
+                    unanswered(AmendPatch::default().with_price(dec!(2))),
+                ))
             };
 
             assert_eq!(
@@ -5111,6 +5356,7 @@ mod tests {
                 Some(open_at(5, dec!(0))),
                 TIME_SENT,
                 None,
+                None,
             ));
             let mut orders = tracked(held.clone(), dec!(1));
             let applied = apply(
@@ -5224,6 +5470,7 @@ mod tests {
                         held.clone(),
                         TIME_SENT,
                         None,
+                        None,
                     )),
                     dec!(1),
                 );
@@ -5249,6 +5496,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight::new(
                         Some(open_at(1, dec!(0.5))),
                         TIME_SENT,
+                        None,
                         None
                     )),
                     "{held:?}"
@@ -5261,6 +5509,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(5, dec!(0))),
                     TIME_SENT,
+                    None,
                     None,
                 )),
                 dec!(1),
@@ -5285,6 +5534,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(0, dec!(0.5))),
                     TIME_SENT,
+                    None,
                     None,
                 )),
                 dec!(1),
@@ -5320,6 +5570,7 @@ mod tests {
                         open.clone(),
                         TIME_SENT,
                         None,
+                        None,
                     ));
                     let mut orders = tracked(in_flight.clone(), dec!(1));
                     orders.update_from_cancel_response(&response_cancel_with(cid(), error.clone()));
@@ -5348,6 +5599,7 @@ mod tests {
                             open.clone(),
                             TIME_SENT,
                             None,
+                            None,
                         )),
                         dec!(1),
                     );
@@ -5374,6 +5626,7 @@ mod tests {
                     Some(open.clone()),
                     TIME_SENT,
                     None,
+                    None,
                 )),
                 dec!(1),
             );
@@ -5393,7 +5646,7 @@ mod tests {
         #[test]
         fn a_cancel_settled_not_applied_restores_an_order_whose_open_was_never_answered() {
             let mut orders = tracked(
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None, None)),
                 dec!(1),
             );
             orders.update_from_cancel_response(&response_cancel_with(
@@ -5411,6 +5664,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open.clone()),
                     TIME_SENT,
+                    None,
                     None
                 ))
             );
@@ -5742,7 +5996,7 @@ mod tests {
         }
 
         fn cancel_in_flight(open: Open) -> ActiveOrderState {
-            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open), TIME_SENT, None))
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open), TIME_SENT, None, None))
         }
 
         /// An `Open` order takes a later unnamed report's state but keeps its id, so a report of
@@ -5776,23 +6030,38 @@ mod tests {
             );
         }
 
+        /// A cancel sent behind the amend [`amend_in_flight`] has in flight.
+        fn cancel_behind_amend(order: Open) -> ActiveOrderState {
+            let ActiveOrderState::AmendInFlight(amend) = amend_in_flight(order) else {
+                unreachable!("amend_in_flight gives an AmendInFlight");
+            };
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                Some(amend.order),
+                TIME_SENT,
+                None,
+                Some(UnansweredAmend::new(amend.patch, amend.time_sent)),
+            ))
+        }
+
         /// A cancel carrying an unnamed state keeps the id of the working order it cancels,
         /// whether the order was `Open` or had an amend in flight.
         #[test]
         fn a_cancel_carrying_an_unnamed_state_keeps_the_venue_order_id() {
-            for held in [
-                ActiveOrderState::Open(named(0, dec!(0))),
-                amend_in_flight(named(0, dec!(0))),
+            for (held, cancelling) in [
+                (
+                    ActiveOrderState::Open(named(0, dec!(0))),
+                    cancel_in_flight(named(1, dec!(0.5))),
+                ),
+                (
+                    amend_in_flight(named(0, dec!(0))),
+                    cancel_behind_amend(named(1, dec!(0.5))),
+                ),
             ] {
                 let mut orders = tracked(held.clone());
 
                 apply(&mut orders, cancel_in_flight(unnamed(1, dec!(0.5))));
 
-                assert_eq!(
-                    state_of(&orders),
-                    cancel_in_flight(named(1, dec!(0.5))),
-                    "{held:?}"
-                );
+                assert_eq!(state_of(&orders), cancelling, "{held:?}");
             }
         }
 
@@ -5808,7 +6077,7 @@ mod tests {
 
             // A cancel sent before the order was reported holds no id to keep.
             let mut orders = tracked(ActiveOrderState::CancelInFlight(CancelInFlight::new(
-                None, TIME_SENT, None,
+                None, TIME_SENT, None, None,
             )));
 
             apply(&mut orders, ActiveOrderState::Open(unnamed(1, dec!(0.5))));
@@ -5827,7 +6096,7 @@ mod tests {
         }
 
         /// An amend answered with an unnamed state keeps the id, whether the answer's state or a
-        /// later one already held is applied, and whether an amend or a cancel was in flight.
+        /// later one already held is applied, and whether or not a cancel was sent behind the amend.
         /// An answer naming the id the amend replaced keeps nothing: the order is no longer
         /// addressed by it, and it is recorded as replaced.
         #[test]
@@ -5847,7 +6116,7 @@ mod tests {
                     ActiveOrderState::Open(named(2, dec!(0.5))),
                 ),
                 (
-                    cancel_in_flight(named(0, dec!(0))),
+                    cancel_behind_amend(named(0, dec!(0))),
                     unnamed(1, dec!(0.5)),
                     None,
                     cancel_in_flight(named(1, dec!(0.5))),
@@ -6089,6 +6358,7 @@ mod tests {
                     order: Some(working("2", 1, dec!(0.5))),
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             ] {
                 let mut orders = followed();
@@ -6264,6 +6534,7 @@ mod tests {
                     order: Some(before.clone()),
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             ] {
                 let mut orders = tracked_as(old_cid(), in_flight.clone());
@@ -6308,6 +6579,7 @@ mod tests {
                     order: None,
                     time_sent: TIME_SENT,
                     open_sent: None,
+                    amend: None,
                 }),
             );
             let linked = report(
@@ -6855,6 +7127,7 @@ mod tests {
                 Some(open_at(5, dec!(3))),
                 TIME_SENT,
                 None,
+                None,
             )));
             split(&mut orders, dec!(0.5));
 
@@ -6873,6 +7146,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(1, dec!(1))),
                     TIME_SENT,
+                    None,
                     None
                 ))
             );
@@ -6883,20 +7157,27 @@ mod tests {
         /// after a split, from an order in flight, an open order, and one with an amend in flight.
         #[test]
         fn a_reported_cancel_carrying_the_order_is_taken_after_a_split() {
-            let patch = AmendPatch::default().with_price(dec!(1.5));
-            for held in [
-                ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
-                ActiveOrderState::Open(open_at(5, dec!(3))),
-                ActiveOrderState::AmendInFlight(AmendInFlight::new(
-                    open_at(5, dec!(3)),
-                    patch,
-                    TIME_SENT,
-                )),
+            let patch = |price| AmendPatch::default().with_price(price);
+            for (held, amend) in [
+                (
+                    ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+                    None,
+                ),
+                (ActiveOrderState::Open(open_at(5, dec!(3))), None),
+                (
+                    ActiveOrderState::AmendInFlight(AmendInFlight::new(
+                        open_at(5, dec!(3)),
+                        patch(dec!(1.5)),
+                        TIME_SENT,
+                    )),
+                    // The engine's own record of the amend, rescaled.
+                    Some(UnansweredAmend::new(patch(dec!(3)), TIME_SENT)),
+                ),
             ] {
                 let mut orders = tracked(held.clone());
                 split(&mut orders, dec!(0.5));
 
-                let cancel = CancelInFlight::new(Some(open_at(1, dec!(1))), TIME_SENT, None);
+                let cancel = CancelInFlight::new(Some(open_at(1, dec!(1))), TIME_SENT, None, None);
                 apply(
                     &mut orders,
                     &report(
@@ -6909,7 +7190,7 @@ mod tests {
                 let tracked = tracked_order(&orders);
                 assert_eq!(
                     tracked.order.state,
-                    ActiveOrderState::CancelInFlight(cancel),
+                    ActiveOrderState::CancelInFlight(CancelInFlight { amend, ..cancel }),
                     "from {held:?}"
                 );
                 assert!(!tracked.split_unreported(), "from {held:?}");
@@ -6934,6 +7215,7 @@ mod tests {
                         Some(foreign),
                         TIME_SENT,
                         None,
+                        None,
                     )),
                     dec!(2),
                     dec!(4),
@@ -6946,6 +7228,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(5, dec!(1.5))),
                     TIME_SENT,
+                    None,
                     None
                 ))
             );

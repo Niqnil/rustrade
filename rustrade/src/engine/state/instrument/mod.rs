@@ -842,10 +842,13 @@ fn awaits_venue_id(state: &ActiveOrderState) -> bool {
 /// Whether an amend of an order in `state` is unanswered, so that the venue may already know the
 /// order under a new venue order id.
 ///
-/// `false` for an order cancelled behind its amend: [`ActiveOrderState::CancelInFlight`] does not
-/// say that an amend went before it.
+/// That includes an order cancelled behind its unanswered amend.
 fn is_amending(state: &ActiveOrderState) -> bool {
-    matches!(state, ActiveOrderState::AmendInFlight(_))
+    match state {
+        ActiveOrderState::AmendInFlight(_) => true,
+        ActiveOrderState::CancelInFlight(cancel) => cancel.amend.is_some(),
+        ActiveOrderState::OpenInFlight(_) | ActiveOrderState::Open(_) => false,
+    }
 }
 
 /// What applying one account event did to an instrument: to its positions, through the fills it
@@ -2122,8 +2125,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// Drop the parked fills if no tracked order has a request in flight, since no answer can then
     /// name the venue order id they wait on.
     ///
-    /// Any request, not only an open or an amend: a cancel can go out while either is unanswered,
-    /// and [`ActiveOrderState::CancelInFlight`] does not say that an amend went before it.
+    /// Any request, not only an open or an amend: a cancel can go out while either is unanswered.
     fn drain_unclaimed_fills(&mut self) {
         if self.pending_fills.is_empty()
             || self
@@ -2800,9 +2802,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// that may change it is unanswered, nothing tells its fill from an earlier order's late fill
     /// under the same client order id, if that earlier order's routing by venue `OrderId` was never
     /// kept or has been evicted. Such a fill goes to the later order, and its venue `OrderId` is
-    /// indexed to it. An order cancelled while its amend was unanswered no longer shows the amend,
-    /// so a fill on the amend's new `OrderId` is not routed by client order id until a report names
-    /// that id. Outside an amend, once a fill has taught a tracked
+    /// indexed to it. Outside an amend, once a fill has taught a tracked
     /// order a venue `OrderId`, a fill naming a second, different venue `OrderId` for it is not
     /// routed by client order id: it is parked until a report names that id.
     ///
@@ -2832,8 +2832,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   no client order id, or names it beyond [`MAX_RETIRED_ROUTING`] such retirements (see the
     ///   routing by client order id, above).
     /// - A fill on the **new venue `OrderId` of an order whose amend is unanswered**, when the fill
-    ///   names no client order id or the order was cancelled behind the amend. Until the answer, it
-    ///   cannot be told from an external order's.
+    ///   names no client order id. Until the answer, it cannot be told from an external order's.
     ///
     /// The last two reach it only while no other order awaits its venue `OrderId`. While one does,
     /// the fill is parked in [`Self::pending_fills`] instead. The amend's answer then books it,
@@ -4198,6 +4197,7 @@ mod tests {
                 )),
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         )));
 
@@ -4402,7 +4402,7 @@ mod tests {
         state.update_from_trade(&fill(exchange_id.clone(), Side::Buy, dec!(4)));
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None, None)),
         )));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
         state
@@ -4623,7 +4623,7 @@ mod tests {
         state.position_ids.insert(cid.clone(), position_id.clone());
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None, None)),
         )));
 
         state.update_from_cancel_response(&cancel_refused_with(
@@ -5089,6 +5089,7 @@ mod tests {
                 )),
                 TIME_SENT,
                 None,
+                None,
             )),
         )));
 
@@ -5122,7 +5123,7 @@ mod tests {
         state.update_from_trade(&fill(exchange_id.clone(), Side::Sell, dec!(4)));
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None, None)),
         )));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
 
@@ -5156,6 +5157,7 @@ mod tests {
                     Decimal::ZERO,
                 )),
                 TIME_SENT,
+                None,
                 None,
             )),
         )));
@@ -6042,6 +6044,23 @@ mod tests {
         InFlightRequestRecorder::record_in_flight_amend(&mut state.orders, &request, TIME_SENT);
     }
 
+    /// Record a cancel of the order `cid`, addressed as `held`.
+    fn send_cancel(
+        state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
+        cid: &ClientOrderId,
+        held: &OrderId,
+    ) {
+        let request = OrderRequestCancel {
+            key: order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )
+            .key,
+            state: RequestCancel::new(Some(VenueOrderId::Assigned(held.clone()))),
+        };
+        state.orders.record_in_flight_cancel(&request, TIME_SENT);
+    }
+
     /// The answer to [`send_amend`]: the order rests as `new_id` in place of `held`, `filled` of
     /// it filled.
     fn amend_answered(
@@ -6088,9 +6107,9 @@ mod tests {
     }
 
     /// A cancel naming the id an amend has replaced is refused, and the order found live under its
-    /// new id: the order follows the link to it and takes the terms it now has, whether or not the
-    /// amend is known of, so the next cancel or amend names an order the venue has. One filled past
-    /// its old quantity is still live.
+    /// new id: the order follows the link to it, so the next cancel names an order the venue has.
+    /// It takes the terms it now has at once when no amend is known of, and from the amend's answer
+    /// when one is. One filled past its old quantity is still live.
     #[test]
     fn an_order_a_refused_cancel_finds_replaced_works_on_under_its_new_id() {
         for (amend_known, quantity, filled) in [
@@ -6104,15 +6123,7 @@ mod tests {
             if amend_known {
                 send_amend(&mut state, &cid, &old_id, quantity);
             }
-            let cancel = OrderRequestCancel {
-                key: order(
-                    cid.clone(),
-                    OrderState::active(OpenInFlight::new(TIME_SENT)),
-                )
-                .key,
-                state: RequestCancel::new(Some(VenueOrderId::Assigned(old_id.clone()))),
-            };
-            state.orders.record_in_flight_cancel(&cancel, TIME_SENT);
+            send_cancel(&mut state, &cid, &old_id);
 
             let live = Open::new(
                 VenueOrderId::Assigned(new_id.clone()),
@@ -6130,6 +6141,22 @@ mod tests {
                 OrderError::CancelRefused(CancelRefusal::NotApplied),
             ));
 
+            if amend_known {
+                let tracked = state.orders.get(&cid).unwrap();
+                let ActiveOrderState::AmendInFlight(amend) = &tracked.state else {
+                    panic!("the amend is still unanswered");
+                };
+                assert_eq!(amend.order.id, VenueOrderId::Assigned(new_id.clone()));
+                assert_eq!(
+                    (tracked.price, tracked.quantity),
+                    (Some(dec!(100)), dec!(10)),
+                    "the terms wait for the amend's answer"
+                );
+                let mut answer = amend_answered(&cid, (&old_id, &new_id), quantity, filled);
+                answer.state.as_mut().unwrap().price = Some(dec!(99));
+                state.update_from_amend_response(&answer);
+            }
+
             let tracked = state.orders.get(&cid).unwrap();
             let ActiveOrderState::Open(open) = &tracked.state else {
                 panic!("expected the order open, got {:?}", tracked.state);
@@ -6145,14 +6172,20 @@ mod tests {
 
     /// A fill on the venue order id an amend moves its order to, arriving before the amend's
     /// answer and naming the order's client order id, reaches the order's position at once,
-    /// whether or not another order awaits its venue order id. The answer books nothing again.
+    /// whether or not another order awaits its venue order id or a cancel was sent behind the
+    /// amend. The answer books nothing again.
     #[test]
     fn a_fill_on_an_amends_new_id_before_its_answer_routes_by_client_order_id() {
         let (cid, old_id, new_id, position_id) = amended_order();
-        for another_awaits in [false, true] {
+        for (another_awaits, cancelled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut state = instrument_state(OmsMode::Hedging);
             rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
             send_amend(&mut state, &cid, &old_id, dec!(6));
+            if cancelled {
+                send_cancel(&mut state, &cid, &old_id);
+            }
             if another_awaits {
                 await_another_open(&mut state);
             }
@@ -6163,9 +6196,12 @@ mod tests {
             assert_eq!(
                 moves(&applied.fills),
                 [(dec!(1), dec!(0), dec!(1))],
-                "{another_awaits}: booked at once"
+                "{another_awaits} {cancelled}: booked at once"
             );
-            assert!(state.pending_fills.is_empty(), "{another_awaits}");
+            assert!(
+                state.pending_fills.is_empty(),
+                "{another_awaits} {cancelled}"
+            );
             assert_eq!(state.exchange_id_to_cid.get(&new_id), Some(&cid));
 
             let answered = state.update_from_amend_response(&amend_answered(
@@ -6174,7 +6210,11 @@ mod tests {
                 dec!(6),
                 dec!(1),
             ));
-            assert_eq!(answered.fills, [], "{another_awaits}: booked once");
+            assert_eq!(
+                answered.fills,
+                [],
+                "{another_awaits} {cancelled}: booked once"
+            );
 
             // Neither id needs the client order id any more: a late fill on the old one, and the
             // next on the new.
@@ -6185,7 +6225,7 @@ mod tests {
             assert_eq!(
                 state.tear_sheet.fills_routed_by_fallback + state.tear_sheet.fills_unmatched,
                 0,
-                "{another_awaits}"
+                "{another_awaits} {cancelled}"
             );
         }
     }
@@ -6317,32 +6357,49 @@ mod tests {
     }
 
     /// An order cancelled behind its unanswered amend may still have been moved to a new id. The
-    /// answer to another order's cancel keeps the fills parked meanwhile, and the amend's answer
-    /// books them.
+    /// answer to another order's cancel keeps the fills parked meanwhile, as does the refusal of
+    /// the order's own, and the amend's answer books them.
     #[test]
     fn an_amend_answer_behind_a_cancel_replays_the_fills_parked_for_its_new_id() {
-        let (cid, old_id, new_id, position_id) = amended_order();
-        let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
-        let mut state =
-            cancel_sent_with_a_fill_parked(&other, &other_id, &PositionId::new("other-position"));
-        rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
-        send_amend(&mut state, &cid, &old_id, dec!(6));
-        let held = Open::new(VenueOrderId::Assigned(old_id.clone()), TIME, Decimal::ZERO);
-        state.orders.0.get_mut(&cid).expect("tracked").order.state =
-            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(held), TIME_SENT, None));
-        state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+        for cancel_refused in [false, true] {
+            let (cid, old_id, new_id, position_id) = amended_order();
+            let (other, other_id) = (ClientOrderId::new("cid-other"), OrderId::new("oid-other"));
+            let mut state = cancel_sent_with_a_fill_parked(
+                &other,
+                &other_id,
+                &PositionId::new("other-position"),
+            );
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            send_amend(&mut state, &cid, &old_id, dec!(6));
+            send_cancel(&mut state, &cid, &old_id);
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
 
-        state.update_from_cancel_response(&cancel_answered(&other, &other_id));
-        assert_eq!(state.pending_fills.len(), 1, "kept for the amend's answer");
+            state.update_from_cancel_response(&cancel_answered(&other, &other_id));
+            if cancel_refused {
+                state.update_from_cancel_response(&cancel_refused_with(
+                    &cid,
+                    OrderError::Rejected(ApiError::OrderRejected("busy".to_owned())),
+                ));
+            }
+            assert_eq!(
+                state.pending_fills.len(),
+                1,
+                "{cancel_refused}: kept for the amend's answer"
+            );
 
-        let applied = state.update_from_amend_response(&amend_answered(
-            &cid,
-            (&old_id, &new_id),
-            dec!(6),
-            dec!(1),
-        ));
-        assert_eq!(moves(&applied.fills), [(dec!(1), dec!(0), dec!(1))]);
-        assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+            let applied = state.update_from_amend_response(&amend_answered(
+                &cid,
+                (&old_id, &new_id),
+                dec!(6),
+                dec!(1),
+            ));
+            assert_eq!(
+                moves(&applied.fills),
+                [(dec!(1), dec!(0), dec!(1))],
+                "{cancel_refused}"
+            );
+            assert_eq!(state.position.quantity_signed(&position_id), dec!(1));
+        }
     }
 
     /// An amend's answer drops the parked fills it leaves nothing to claim, refused or made, as a
@@ -6606,6 +6663,7 @@ mod tests {
                 Some(working.clone()),
                 TIME_SENT,
                 None,
+                None,
             )),
         ] {
             let mut state = instrument_state(OmsMode::Hedging);
@@ -6809,6 +6867,7 @@ mod tests {
             Some(ActiveOrderState::CancelInFlight(CancelInFlight::new(
                 Some(working.clone()),
                 TIME_SENT,
+                None,
                 None,
             ))),
         ] {
@@ -7176,6 +7235,7 @@ mod tests {
                 order: None,
                 time_sent: TIME_SENT,
                 open_sent: None,
+                amend: None,
             }),
         )));
         state.update_from_account_snapshot(&account_snapshot(Vec::new(), true));
@@ -9655,7 +9715,7 @@ mod tests {
         assert!(state.update_from_trade(&closing).is_empty());
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None, None)),
         )));
 
         let applied = state.replay_cancel_response(

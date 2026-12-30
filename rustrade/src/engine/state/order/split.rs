@@ -24,7 +24,7 @@ use rust_decimal::Decimal;
 use rustrade_execution::order::{
     OrderKind, TrailingOffsetType,
     amend::AmendPatch,
-    state::{ActiveOrderState, AmendInFlight, CancelInFlight, Open},
+    state::{ActiveOrderState, AmendInFlight, CancelInFlight, Open, UnansweredAmend},
 };
 use rustrade_instrument::corporate_action::SplitRatio;
 
@@ -215,6 +215,13 @@ fn split_state(state: &ActiveOrderState, ratio: Decimal) -> Option<ActiveOrderSt
                 },
                 time_sent: cancel.time_sent,
                 open_sent: cancel.open_sent,
+                amend: match cancel.amend {
+                    Some(amend) => Some(UnansweredAmend {
+                        patch: split_patch(amend.patch, ratio)?,
+                        time_sent: amend.time_sent,
+                    }),
+                    None => None,
+                },
             })
         }
         ActiveOrderState::AmendInFlight(amend) => ActiveOrderState::AmendInFlight(AmendInFlight {
@@ -457,10 +464,12 @@ mod tests {
                     Some(open(dec!(3))),
                     TIME,
                     None,
+                    None,
                 )),
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open(dec!(6))),
                     TIME,
+                    None,
                     None,
                 )),
             ),
@@ -469,11 +478,33 @@ mod tests {
                     None,
                     TIME,
                     Some(Timestamp::MIN),
+                    None,
                 )),
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     None,
                     TIME,
                     Some(Timestamp::MIN),
+                    None,
+                )),
+            ),
+            (
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(3))),
+                    TIME,
+                    None,
+                    Some(UnansweredAmend::new(
+                        AmendPatch::default().with_quantity(dec!(7)),
+                        Timestamp::MIN,
+                    )),
+                )),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(6))),
+                    TIME,
+                    None,
+                    Some(UnansweredAmend::new(
+                        AmendPatch::default().with_quantity(dec!(14)),
+                        Timestamp::MIN,
+                    )),
                 )),
             ),
             (
