@@ -1271,7 +1271,7 @@ async fn resolve_aapl_calls_near_the_money(
         .expect("at least one AAPL option chain entry");
 
     // Expirations more than ~2 weeks out, earliest first: avoids about-to-expire contracts.
-    let cutoff = Offset::UTC.to_datetime(Timestamp::now()).date() + SignedDuration::from_hours(312);
+    let cutoff = Offset::UTC.to_datetime(Timestamp::now()).date() + SignedDuration::from_hours(336);
     let mut expirations: Vec<_> = chain
         .expirations
         .iter()
@@ -1694,40 +1694,4 @@ async fn test_quotes_report_a_halted_contracts_trading_status() {
         "{halted} reported no halt: {halted_states:?}"
     );
     assert_eq!(zero_trades, 0, "a zero-price trade passed as a trade");
-}
-
-/// Throwaway: the first expiration lists fewer than 40 calls, and 40 come from a later one.
-#[serial]
-#[tokio::test]
-#[ignore]
-async fn probe_a_short_expiration_is_skipped() {
-    let url = format!("127.0.0.1:{}", test_port());
-    let expiry = |calls: &[Contract]| {
-        calls[0]
-            .last_trade_date_or_contract_month
-            .as_ref()
-            .expect("a resolved call has an expiry")
-            .to_string()
-    };
-    let one = resolve_aapl_calls_near_the_money(&url, test_client_id_base() + 71, 1).await;
-    let first = expiry(&one);
-    let mut skipped = false;
-    for (id, count) in (72..).zip([30, 60, 90]) {
-        let calls =
-            resolve_aapl_calls_near_the_money(&url, test_client_id_base() + id, count).await;
-        assert_eq!(calls.len(), count);
-        let of = expiry(&calls);
-        assert!(
-            calls
-                .iter()
-                .all(|call| expiry(std::slice::from_ref(call)) == of)
-        );
-        // Once the first is too short for a count, it is for every larger one.
-        assert!(!skipped || of != first);
-        skipped |= of != first;
-    }
-    assert!(
-        skipped,
-        "the first expiration listed enough for every count"
-    );
 }
