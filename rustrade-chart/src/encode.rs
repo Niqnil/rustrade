@@ -58,10 +58,8 @@ fn units(value: Decimal, scale: u32) -> Option<i64> {
 
 /// How many digits `value` has before its decimal point; 0 below one.
 fn integer_digits(value: Decimal) -> u32 {
-    let mut whole = value.trunc().mantissa().unsigned_abs();
-    if value.trunc().scale() > 0 {
-        whole /= 10_u128.pow(value.trunc().scale());
-    }
+    // `trunc` leaves no decimal places, so its mantissa is the whole part.
+    let whole = value.trunc().mantissa().unsigned_abs();
     whole.checked_ilog10().map_or(0, |log| log + 1)
 }
 

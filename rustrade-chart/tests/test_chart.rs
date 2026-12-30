@@ -338,6 +338,38 @@ fn an_instrument_without_candles_is_drawn_from_its_fills_and_samples() {
         column(&data["x"]),
         some([dec!(100), dec!(110), dec!(90), dec!(120)])
     );
+    let fills = data["f"].as_array().unwrap().iter();
+    assert_eq!(
+        fills.map(|fill| &fill["s"]).collect::<Vec<_>>(),
+        [&json!(0), &json!(3)]
+    );
+}
+
+/// What the account's total did before an instrument's first candle is not drawn on that candle.
+#[test]
+fn a_drawdown_before_the_first_candle_is_not_in_it() {
+    let recording = run(ROUND_TRIP);
+    // The first covers minute 3, exclusive, to 4. The total was down 200 at minute 3, and not at 4.
+    let late = [bar(4, dec!(5)), bar(5, dec!(5))];
+    let html = Chart::new(&recording)
+        .with_candles(BBB, late)
+        .to_html()
+        .unwrap();
+    let data = data(&html, "bbbusd");
+    assert_eq!(times(&data), [4, 5].map(ms));
+    assert_eq!(column(&data["d"]["w"]), some([dec!(0), dec!(0)]));
+    assert_eq!(column(&data["a"]), some([dec!(200), dec!(200)]));
+}
+
+#[test]
+fn names_say_their_exchange_when_there_are_several() {
+    let mut recording = run(ROUND_TRIP);
+    recording.exchanges.push(ExchangeId::BinanceSpot);
+    let html = Chart::new(&recording).to_html().unwrap();
+    assert_eq!(
+        names(&html),
+        ["Total PnL in usd (simulated)", "aaausd (simulated)"]
+    );
 }
 
 /// Candles that cover part of the run leave the rest of it a place on the axis.

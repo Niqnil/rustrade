@@ -138,3 +138,91 @@ pub(crate) struct Drawdown {
     /// The furthest at any instant recorded in the slot.
     pub(crate) worst: Decimal,
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn bar(close: i64) -> Candle {
+        let price = Decimal::ONE;
+        Candle::new(
+            Timestamp::from_millisecond(close).unwrap(),
+            price,
+            price,
+            price,
+            price,
+        )
+    }
+
+    fn slots(candles: &[Candle], events: &[i64]) -> (Vec<i64>, i64, usize) {
+        let slots = Slots::new(candles, events.iter().copied()).unwrap();
+        (slots.times, slots.start, slots.first_candle)
+    }
+
+    #[test]
+    fn a_time_between_two_milliseconds_is_the_later() {
+        let at = |nanos| millis(Timestamp::from_nanosecond(nanos).unwrap());
+        assert_eq!([at(1_000_000), at(1_000_001), at(1_999_999)], [1, 2, 2]);
+        assert_eq!(
+            [at(0), at(-1), at(-1_000_000), at(-1_000_001)],
+            [0, 0, -1, -1]
+        );
+    }
+
+    #[test]
+    fn events_the_candles_cover_add_no_slot() {
+        // The first covers as long as the second does: (90, 100].
+        assert_eq!(
+            slots(&[bar(100), bar(110)], &[91, 100, 105, 110]),
+            (vec![100, 110], 90, 0)
+        );
+    }
+
+    #[test]
+    fn events_outside_the_candles_have_slots_of_their_own() {
+        let events = [111, 90, 50, 120, 50, 111];
+        let expected = (vec![50, 90, 100, 110, 111, 120], 49, 2);
+        assert_eq!(slots(&[bar(100), bar(110)], &events), expected);
+    }
+
+    #[test]
+    fn the_first_candle_covers_its_period_when_it_states_one() {
+        let lasting = bar(100).with_period(Some(Duration::from_millis(30)));
+        assert_eq!(
+            slots(&[lasting, bar(110)], &[70, 71]),
+            (vec![70, 100, 110], 69, 1)
+        );
+        // Alone and stating none, it covers only its close.
+        assert_eq!(slots(&[bar(100)], &[99, 100]), (vec![99, 100], 98, 1));
+        assert_eq!(slots(&[bar(100)], &[]), (vec![100], 99, 0));
+    }
+
+    #[test]
+    fn without_candles_each_instant_is_a_slot() {
+        assert_eq!(slots(&[], &[5, 3, 5]), (vec![3, 5], 2, 0));
+        assert_eq!(slots(&[], &[]), (vec![], 0, 0));
+    }
+
+    #[test]
+    fn candles_must_close_in_order() {
+        assert_eq!(Slots::new(&[bar(100), bar(100)], std::iter::empty()), None);
+        assert_eq!(Slots::new(&[bar(100), bar(90)], std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_slot_covers_the_time_since_the_one_before() {
+        let slots = Slots::new(&[bar(100), bar(110)], std::iter::empty()).unwrap();
+        let found = [90, 91, 100, 101, 110, 111].map(|time| slots.find(time));
+        assert_eq!(found, [None, Some(0), Some(0), Some(1), Some(1), None]);
+    }
+
+    #[test]
+    fn a_value_holds_until_the_next() {
+        let slots = Slots::of([10, 20, 30, 40].into_iter());
+        let values = [(21, 'c'), (15, 'a'), (20, 'b'), (99, 'd')];
+        let held = slots.held(values.into_iter());
+        assert_eq!(held, [None, Some('b'), Some('c'), Some('c')]);
+    }
+}

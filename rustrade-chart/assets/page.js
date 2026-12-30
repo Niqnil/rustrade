@@ -145,12 +145,25 @@
     }
     if (priced && marks.size) {
       const shown = [...marks.values()].sort((one, other) => one.fill.s - other.fill.s);
-      L.createSeriesMarkers(priced, shown.map(({ count, fill }) => ({
+      const mark = (series, some) => some.length && L.createSeriesMarkers(series, some.map(({ count, fill }) => ({
         time: times[fill.s], position: fill.b ? 'belowBar' : 'aboveBar',
         shape: fill.k === 'exit' ? 'circle' : fill.k === 'none' ? 'square' : fill.b ? 'arrowUp' : 'arrowDown',
         color: fill.k === 'flip' ? FLIP : fill.b ? UP : DOWN,
         text: count > 1 ? `×${count}` : '',
       })), { zOrder: 'top' });
+      const bare = (slot) => Boolean(data.c) && data.c.c.v[slot] === null;
+      mark(priced, shown.filter(({ fill }) => !bare(fill.s)));
+      // A marker moves to its series' nearest bar when it has none of its own. So fills outside the
+      // candles go on a series of their own, at the price of the last of them.
+      const outside = [...bySlot].filter(([slot]) => bare(slot)).sort(([one], [other]) => one - other);
+      if (outside.length) {
+        const points = chart.addSeries(L.LineSeries, {
+          ...plain, lastValueVisible: false, lineVisible: false, pointMarkersVisible: true, color: colour('--soft'),
+          priceFormat: format(places(data.c.c)),
+        }, 0);
+        points.setData(outside.map(([slot, fills]) => ({ time: times[slot], value: Number(fills.at(-1).p) })));
+        mark(points, shown.filter(({ fill }) => bare(fill.s)));
+      }
     }
 
     const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
