@@ -41,7 +41,7 @@ impl<'a> Chart<'a> {
         }
     }
 
-    /// The title of the page, "Recorded run" unless set.
+    /// The title of the page and of an image, "Recorded run" unless set.
     #[must_use]
     pub fn with_title(self, title: impl Into<String>) -> Self {
         Self {
@@ -128,21 +128,33 @@ impl<'a> Chart<'a> {
     /// The content of a PNG file that shows `view`, drawn as `options` say: the image
     /// [`to_svg`](Self::to_svg) gives, [`with_scale`](ImageOptions::with_scale) times its size.
     ///
-    /// Its text is in a font installed on the machine that runs this, which each call looks for.
+    /// Needs the crate's `png` feature.
+    ///
+    /// Its text is in a sans-serif font installed on the machine that runs this, or in another if
+    /// there is none. The first call looks for the fonts, which can take a while where there are
+    /// many, and later calls use what it found. A letter that no installed font has is drawn as a
+    /// box or not at all, without an error.
+    ///
+    /// It draws before it returns, so in async code call it from a blocking task. While drawing, it
+    /// holds four bytes for each pixel: 1 GiB for the largest image.
     ///
     /// # Errors
     ///
-    /// As [`to_svg`](Self::to_svg), and [`ChartError::NoFont`] on a machine without a font to
-    /// draw the text in, as many containers are.
+    /// As [`to_svg`](Self::to_svg), [`ChartError::PngScale`] for a scale that cannot be drawn, and
+    /// [`ChartError::NoFont`] on a machine with no font at all, as many containers are.
     #[cfg(feature = "png")]
     pub fn to_png(&self, view: View, options: &ImageOptions) -> Result<Vec<u8>, ChartError> {
-        let (width, height) = options.size;
-        let [width, height] = [width, height].map(|side| side.saturating_mul(options.scale));
-        if !IMAGE_SIDES.contains(&width) || !IMAGE_SIDES.contains(&height) {
-            return Err(ChartError::ImageSize { width, height });
-        }
         let svg = image::svg(self, view, options, png::knows)?;
-        png::png(&svg, (width, height), &png::system_fonts())
+        let ((width, height), scale) = (options.size, options.scale);
+        let sides = [width, height].map(|side| side.saturating_mul(scale));
+        if sides.iter().any(|side| !IMAGE_SIDES.contains(side)) {
+            return Err(ChartError::PngScale {
+                width,
+                height,
+                scale,
+            });
+        }
+        png::png(&svg, sides.into(), png::system_fonts())
     }
 }
 
@@ -179,8 +191,9 @@ impl Indicator {
     /// Draw the line in `colour`, any CSS colour, such as `#e91e63`. One is chosen unless set, or
     /// when the browser does not know the one given.
     ///
-    /// Use a `#` code, a name or `rgb()` for an image. What shows an SVG may leave out a line in a
-    /// colour it does not know, which `Chart::to_svg` cannot tell. `Chart::to_png` chooses one.
+    /// For an image, use a `#` code, one of the older colour names, or `rgb()` with commas. What
+    /// shows an SVG may leave out a line in a colour it does not know, which `Chart::to_svg` cannot
+    /// tell. `Chart::to_png` knows no other kind, `rebeccapurple` for one, and chooses a colour.
     #[must_use]
     pub fn with_colour(self, colour: impl Into<String>) -> Self {
         Self {
@@ -391,13 +404,27 @@ pub enum ChartError {
         /// Its end.
         to: Timestamp,
     },
-    /// A side of an image is too short or too long to draw.
-    #[error("an image of {width} by {height} pixels cannot be drawn: a side has 300 to 16384")]
+    /// A side of the size asked for is too short or too long to draw.
+    #[error("an image of {width} by {height} cannot be drawn: a side is from 300 to 16384")]
     ImageSize {
-        /// The width, in pixels.
+        /// The width asked for.
         width: u32,
-        /// The height, in pixels.
+        /// The height asked for.
         height: u32,
+    },
+    /// A PNG at this scale would have no pixels, or a side of more than 16,384.
+    #[cfg(feature = "png")]
+    #[error(
+        "an image of {width} by {height} cannot be drawn at a scale of {scale}: no side may come \
+         to more than 16384 pixels, nor to none"
+    )]
+    PngScale {
+        /// The width asked for, before it is scaled.
+        width: u32,
+        /// The height asked for, before it is scaled.
+        height: u32,
+        /// The scale asked for.
+        scale: u32,
     },
     /// The panels of a view do not fit in the height given.
     #[error("the panels of {view} need an image at least {least} high, not {height}")]
@@ -409,8 +436,8 @@ pub enum ChartError {
         /// The least it takes at this width.
         least: u32,
     },
-    /// The machine has no font to draw a PNG's text in. Install one, such as DejaVu Sans, or draw
-    /// an SVG.
+    /// The machine has no font to draw a PNG's text in. Install any, such as DejaVu Sans, and start
+    /// the program again, or draw an SVG.
     #[cfg(feature = "png")]
     #[error("no font installed on this machine can draw the image's text")]
     NoFont,

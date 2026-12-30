@@ -3,12 +3,62 @@
 use crate::ChartError;
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{self, FontResolver, FontdbResolver, ImageHrefResolver, Node, Options, Resolvers, Tree},
+    usvg::{
+        self, FontResolver, FontdbResolver, ImageHrefResolver, Node, Options, Resolvers, Tree,
+        fontdb::{Database, Family, Query, Style, Weight},
+    },
 };
+use std::sync::LazyLock;
 
-/// The fonts installed on this machine, read when text first needs one.
-pub(crate) fn system_fonts() -> FontdbResolver {
-    FontdbResolver::system()
+/// Of the fonts that may be the only ones installed, the ones to draw in first.
+const PREFERRED: [&str; 4] = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Open Sans"];
+
+/// The fonts installed on this machine. Looking for them reads every font file, which can be
+/// hundreds of megabytes, so it is done once, when text first needs a font.
+pub(crate) fn system_fonts() -> &'static FontdbResolver {
+    static FONTS: LazyLock<FontdbResolver> = LazyLock::new(|| {
+        FontdbResolver::new(|| {
+            let mut fonts = Database::new();
+            fonts.load_system_fonts();
+            with_sans_serif(fonts)
+        })
+    });
+    &FONTS
+}
+
+/// `fonts`, with an installed one as its `sans-serif`.
+///
+/// What that means comes from the machine's font settings, which may be missing, as in a small
+/// container, or name a font that is not installed. Text in it would then not be drawn, whatever
+/// else is installed.
+fn with_sans_serif(mut fonts: Database) -> Database {
+    let query = Query {
+        families: &[Family::SansSerif],
+        ..Query::default()
+    };
+    if fonts.query(&query).is_none()
+        && let Some(family) = readable_family(&fonts)
+    {
+        fonts.set_sans_serif_family(family);
+    }
+    fonts
+}
+
+/// The installed family that suits text best.
+fn readable_family(fonts: &Database) -> Option<String> {
+    let named = fonts
+        .faces()
+        .filter_map(|face| Some((face, face.families.first()?.0.as_str())));
+    let best = named.min_by_key(|(face, family)| {
+        let preferred = PREFERRED.iter().position(|name| name == family);
+        (
+            preferred.unwrap_or(PREFERRED.len()),
+            face.style != Style::Normal,
+            face.weight != Weight::NORMAL,
+            face.monospaced,
+        )
+    });
+    best.map(|(_, family)| family.to_owned())
 }
 
 /// `svg` as a PNG of `size` pixels, its text in `fonts`.
@@ -19,8 +69,9 @@ pub(crate) fn png(
 ) -> Result<Vec<u8>, ChartError> {
     let failed = |error: &dyn std::fmt::Display| ChartError::Png(error.to_string());
     let tree = parse(svg, fonts).map_err(|error| failed(&error))?;
-    // Text with no font to draw it is left out of the tree, without an error.
-    if texts(tree.root()) < svg.matches("<text ").count() {
+    // Text with no font to draw it is left out of the tree, without an error. All of ours is in the
+    // same font, and some of it, such as a name of the caller's, may be blank and left out too.
+    if svg.contains("<text ") && !has_text(tree.root()) {
         return Err(ChartError::NoFont);
     }
     let (width, height) = size;
@@ -28,7 +79,10 @@ pub(crate) fn png(
     let whole = tree.size();
     let across = f64::from(width) / f64::from(whole.width());
     let down = f64::from(height) / f64::from(whole.height());
-    #[allow(clippy::cast_possible_truncation)] // A scale of at most a few digits, such as 2.0
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a scale of a few digits, such as 2.0"
+    )]
     let transform = Transform::from_scale(across as f32, down as f32);
     resvg::render(&tree, transform, &mut pixels.as_mut());
     pixels.encode_png().map_err(|error| failed(&error))
@@ -60,20 +114,81 @@ fn parse(svg: &str, fonts: &dyn FontResolver) -> Result<Tree, usvg::Error> {
     Tree::from_str(svg, &Options::default(), &resolvers)
 }
 
-/// How many texts `group` draws.
-fn texts(group: &usvg::Group) -> usize {
-    let count = |node: &Node| match node {
-        Node::Text(_) => 1,
-        Node::Group(group) => texts(group),
-        _ => 0,
-    };
-    group.children().iter().map(count).sum()
+/// Whether `group` draws any text.
+fn has_text(group: &usvg::Group) -> bool {
+    group.children().iter().any(|node| match node {
+        Node::Text(_) => true,
+        Node::Group(group) => has_text(group),
+        _ => false,
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use resvg::usvg::fontdb::{FaceInfo, ID, Language, Source, Stretch};
+    use std::sync::Arc;
+
+    /// Fonts of which only the names are known.
+    fn fonts(faces: &[(&str, Style, Weight, bool)]) -> Database {
+        let mut fonts = Database::new();
+        for (family, style, weight, monospaced) in faces {
+            fonts.push_face_info(FaceInfo {
+                id: ID::dummy(),
+                source: Source::Binary(Arc::new(Vec::new())),
+                index: 0,
+                families: vec![((*family).to_owned(), Language::English_UnitedStates)],
+                post_script_name: String::new(),
+                style: *style,
+                weight: *weight,
+                stretch: Stretch::Normal,
+                monospaced: *monospaced,
+            });
+        }
+        fonts
+    }
+
+    #[test]
+    fn text_is_in_an_installed_font_whatever_the_settings_name() {
+        let plain = |family| (family, Style::Normal, Weight::NORMAL, false);
+        let sans_serif = |faces: &[_]| {
+            let mut fonts = fonts(faces);
+            fonts.set_sans_serif_family("Not installed");
+            let fonts = with_sans_serif(fonts);
+            fonts.family_name(&Family::SansSerif).to_owned()
+        };
+        for (faces, expected) in [
+            // One of those known to suit it, the first of them.
+            (
+                vec![plain("Aaa"), plain("Noto Sans"), plain("DejaVu Sans")],
+                "DejaVu Sans",
+            ),
+            // Else an upright one of usual weight, and not a typewriter's if there is another.
+            (
+                vec![
+                    ("Slanted", Style::Italic, Weight::NORMAL, false),
+                    ("Heavy", Style::Normal, Weight::BLACK, false),
+                    ("Typed", Style::Normal, Weight::NORMAL, true),
+                    plain("Plain"),
+                ],
+                "Plain",
+            ),
+            (
+                vec![("Typed", Style::Normal, Weight::NORMAL, true)],
+                "Typed",
+            ),
+            // There is none to name.
+            (vec![], "Not installed"),
+        ] {
+            assert_eq!(sans_serif(&faces), expected);
+        }
+        // Settings that name an installed one are left as they are.
+        let mut fonts = fonts(&[plain("DejaVu Sans"), plain("Chosen")]);
+        fonts.set_sans_serif_family("Chosen");
+        let fonts = with_sans_serif(fonts);
+        assert_eq!(fonts.family_name(&Family::SansSerif), "Chosen");
+    }
 
     fn svg(content: &str) -> String {
         format!(
@@ -107,19 +222,26 @@ mod tests {
         assert!(matches!(drawn, Err(ChartError::NoFont)));
     }
 
-    /// The default would read the file. A tree with no image is the proof that ours does not.
     #[test]
     fn an_image_refers_to_no_file() {
         let file = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/assets/lightweight-charts/LICENSE"
+            "/tests/test_chart/images/total.svg"
         );
-        for place in [file, "data:image/svg+xml,%3Csvg/%3E"] {
+        let data = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' \
+                    height='9'%3E%3Cpath d='M0 0h9v9z'/%3E%3C/svg%3E";
+        for place in [file, data] {
             let svg = svg(&format!(
                 "<image href=\"{place}\" width=\"9\" height=\"9\"/>"
             ));
-            let tree = parse(&svg, Resolvers::default().font).unwrap();
-            assert!(tree.root().children().is_empty(), "{place}");
+            let drawn = |tree: Tree| !tree.root().children().is_empty();
+            // The default reads it, or this would show nothing about ours.
+            let usual = Tree::from_str(&svg, &Options::default(), &Resolvers::default());
+            assert!(drawn(usual.unwrap()), "{place}");
+            assert!(
+                !drawn(parse(&svg, Resolvers::default().font).unwrap()),
+                "{place}"
+            );
         }
     }
 

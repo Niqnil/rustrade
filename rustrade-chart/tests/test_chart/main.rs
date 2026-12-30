@@ -723,6 +723,32 @@ fn the_limit_is_on_each_view_and_is_never_met_by_thinning() {
     ));
 }
 
+/// The limit is met before what is within it is looked at, so a run far over it costs little.
+#[test]
+fn a_view_over_the_limit_is_refused_before_its_series_are_read() {
+    let recording = run(ROUND_TRIP);
+    let late = Indicator::new("Late", Panel::Price, [(at(9), 1.0)]);
+    let chart = Chart::new(&recording)
+        .with_candles(BBB, (1..=9).map(|minute| bar(minute, dec!(5))))
+        .with_indicator(
+            BBB,
+            Indicator::new("Bad", Panel::Price, [(at(1), f64::NAN)]),
+        )
+        .with_indicator(BBB, late);
+    assert!(matches!(
+        chart.clone().with_max_bars(8).to_html(),
+        Err(ChartError::TooManyBars {
+            bars: 9,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        chart.to_html(),
+        Err(ChartError::IndicatorNotFinite { .. })
+    ));
+}
+
 /// The total has a bar for each instant sampled, so only sampling less often makes it shorter.
 #[test]
 fn longer_candles_do_not_shorten_the_total() {

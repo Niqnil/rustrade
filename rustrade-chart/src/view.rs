@@ -125,19 +125,12 @@ pub(crate) fn entries(chart: &Chart<'_>) -> Result<Vec<Entry>, ChartError> {
         return Err(ChartError::Empty);
     }
     // One at a time, so that the unpacked series of one view at a time are in memory.
-    let entry = |view| entry(chart, Series::of(chart, &activity, view)?);
+    let limit = Some(chart.max_bars);
+    let entry = |view| entry(Series::of(chart, &activity, view, limit)?);
     views.into_iter().map(entry).collect()
 }
 
-fn entry(chart: &Chart<'_>, series: Series<'_>) -> Result<Entry, ChartError> {
-    let (bars, limit) = (series.slots.times.len(), chart.max_bars);
-    if bars > limit {
-        return Err(ChartError::TooManyBars {
-            view: series.name,
-            bars,
-            limit,
-        });
-    }
+fn entry(series: Series<'_>) -> Result<Entry, ChartError> {
     let view = series.name.as_str();
     let column = |values: &[Option<Decimal>], name| {
         column_if_any(values).map_err(|large| large.within(view, name))

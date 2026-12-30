@@ -35,6 +35,8 @@ const TIMES: u32 = 20;
 const AXIS_GUESS: u32 = 90;
 /// The least width of a bar. With more bars than fit at this, neighbours are merged.
 const LEAST_STEP: u32 = 3;
+/// The most decimal places a scale names a value with. One that needs more has a power of ten.
+const MOST_PLACES: usize = 15;
 /// The width of a line.
 const THIN: f64 = 1.3;
 /// Without this, a faint line shows between boxes side by side.
@@ -84,7 +86,7 @@ pub(crate) fn svg(
         return Err(ChartError::ImageSize { width, height });
     }
     let activity = Activity::of(chart.recording);
-    let series = Series::of(chart, &activity, view)?;
+    let series = Series::of(chart, &activity, view, None)?;
     if series.slots.times.is_empty() {
         return Err(ChartError::NothingToDraw { view: series.name });
     }
@@ -149,6 +151,8 @@ struct Mark<'a> {
     place: usize,
     fill: &'a Fill<'a>,
     price: f64,
+    /// Whether it is before the first candle, after the last, or there are none.
+    bare: bool,
 }
 
 /// One entry of a legend.
@@ -252,7 +256,11 @@ fn panels<'a>(
 
     if !series.quantity.is_empty() {
         let mut panel = Pane::new(5);
-        let held = points(&series.quantity, shown);
+        // Nothing was held before the first sample, which a merged place has to know.
+        let held = series.quantity[shown.clone()]
+            .iter()
+            .map(|held| held.map_or(0.0, number));
+        let held: Vec<_> = held.enumerate().collect();
         panel.cover([0.0]);
         panel.cover(held.iter().map(|(_, value)| *value));
         panel.key(Sign::Square, HELD, "Position");
@@ -337,6 +345,7 @@ fn price_panel<'a>(series: &'a Series<'a>, shown: &Range<usize>) -> Option<Pane<
         panel.line(points(&series.price, shown), LINES[0], "Price");
     }
 
+    let candled = first..first + series.candles.len();
     let marks: Vec<_> = series
         .fills
         .iter()
@@ -345,11 +354,10 @@ fn price_panel<'a>(series: &'a Series<'a>, shown: &Range<usize>) -> Option<Pane<
             place: fill.slot - shown.start,
             fill,
             price: number(fill.booked.trade.price),
+            bare: !candled.contains(&fill.slot),
         })
         .collect();
-    let candled = first..first + series.candles.len();
-    let bare = |mark: &&Mark<'_>| !candled.contains(&mark.fill.slot);
-    panel.cover(marks.iter().filter(bare).map(|mark| mark.price));
+    panel.cover(marks.iter().filter(|mark| mark.bare).map(|mark| mark.price));
     let mut kinds: Vec<_> = marks.iter().map(|mark| kind(mark.fill)).collect();
     kinds.sort_unstable_by_key(|(buy, action)| (!buy, *action));
     kinds.dedup();
@@ -415,6 +423,15 @@ fn plain_colour(colour: &str) -> bool {
         && !lower.contains("var(")
 }
 
+/// Where an entry of a legend is.
+#[derive(Debug, PartialEq, Eq)]
+struct Place {
+    left: u32,
+    /// Of its first line of text.
+    line: u32,
+    text: Vec<String>,
+}
+
 /// Where a panel is, and how its values are placed in it.
 struct Frame {
     /// The top of its legend.
@@ -427,13 +444,13 @@ struct Frame {
     above: f64,
     below: f64,
     ticks: Vec<(f64, String)>,
-    /// Each entry of the legend: its left and its line.
-    keys: Vec<(u32, u32)>,
+    keys: Vec<Place>,
 }
 
 impl Frame {
     fn y(&self, value: f64) -> f64 {
-        let share = (self.high - value) / (self.high - self.low);
+        // In halves, since the whole range may be more than a number holds.
+        let share = (self.high / 2.0 - value / 2.0) / (self.high / 2.0 - self.low / 2.0);
         self.plot + self.above + share * (self.height - self.above - self.below)
     }
 }
@@ -450,6 +467,8 @@ struct Drawing<'a> {
     frames: Vec<Frame>,
     right: f64,
     step: f64,
+    /// Whether any candle is drawn.
+    candles: bool,
     /// Whether a marker with no count beside it stands for several fills.
     crowded: bool,
     out: String,
@@ -473,14 +492,19 @@ impl<'a> Drawing<'a> {
             .map(|panel| legend(&panel.legend, room - AXIS_GUESS))
             .collect();
         let count = |items: usize| u32::try_from(items).unwrap_or(u32::MAX);
-        let lines = |keys: &[(u32, u32)]| keys.last().map_or(0, |(_, line)| line + 1);
+        let lines = |keys: &[Place]| {
+            // A blank entry has no text, and still its sign.
+            let end = |key: &Place| key.line + count(key.text.len().max(1));
+            keys.last().map_or(0, end)
+        };
         let fixed: u32 = legends
             .iter()
             .map(|keys| lines(keys) * LEADING + LEAST_PLOT + GAP)
             .sum();
         // Below the panels: the times, then the notes. How many bars are merged depends on what is
         // worked out below, so there is room for the longest notes there can be.
-        let candles = !series.candles.is_empty();
+        let first = series.slots.first_candle;
+        let candles = shown.start.max(first) < shown.end.min(first + series.candles.len());
         let notes = notes(candles, shown.len().max(2), shown.len(), true, width);
         let bottom = TIMES + count(notes.len()) * LEADING + MARGIN;
         let least = top.saturating_add(fixed).saturating_add(bottom);
@@ -521,6 +545,7 @@ impl<'a> Drawing<'a> {
             frames,
             right: f64::from(MARGIN + right),
             step: f64::from(right) / f64::from(count(places)),
+            candles,
             crowded: false,
             out: String::new(),
         })
@@ -599,8 +624,8 @@ impl<'a> Drawing<'a> {
     }
 
     fn legend(&mut self, panel: &Pane<'_>, frame: &Frame) -> std::fmt::Result {
-        for (key, (left, line)) in panel.legend.iter().zip(&frame.keys) {
-            let (x, y) = (MARGIN + left, frame.top + line * LEADING + TEXT);
+        for (key, place) in panel.legend.iter().zip(&frame.keys) {
+            let (x, y) = (MARGIN + place.left, frame.top + place.line * LEADING + TEXT);
             let middle = (f64::from(x) + 5.0, f64::from(y) - 4.0);
             if key.sign == Sign::Line {
                 let from = middle.0 - 5.0;
@@ -609,8 +634,10 @@ impl<'a> Drawing<'a> {
                 self.shape(key.sign, middle, key.colour)?;
             }
             let x = if key.sign == Sign::None { x } else { x + 14 };
-            let text = escape(&key.text);
-            writeln!(self.out, "<text x=\"{x}\" y=\"{y}\">{text}</text>")?;
+            for (line, text) in (0_u32..).zip(&place.text) {
+                let (y, text) = (y + line * LEADING, escape(text));
+                writeln!(self.out, "<text x=\"{x}\" y=\"{y}\">{text}</text>")?;
+            }
         }
         Ok(())
     }
@@ -818,19 +845,19 @@ impl<'a> Drawing<'a> {
         for (place, bars) in groups(bars, self.merged) {
             candles.insert(place / self.merged, merge(bars));
         }
-        let mut shared: BTreeMap<_, Vec<f64>> = BTreeMap::new();
+        let mut shared: BTreeMap<_, Vec<&Mark<'_>>> = BTreeMap::new();
         for mark in marks {
             let (buy, action) = kind(mark.fill);
             let key = (mark.place / self.merged, buy, action);
-            shared.entry(key).or_default().push(mark.price);
+            shared.entry(key).or_default().push(mark);
         }
         let mut stacked: BTreeMap<_, f64> = BTreeMap::new();
-        for ((across, buy, action), prices) in shared {
+        for ((across, buy, action), fills) in shared {
+            // Clear of the candle, if there is one, and of the price of each fill outside it.
             let candle = candles.get(&across).copied().flatten();
-            let [mut low, mut high] = extremes(prices.iter().copied());
-            if let Some(candle) = candle {
-                (low, high) = (candle.low, candle.high);
-            }
+            let candle = candle.iter().flat_map(|candle| [candle.low, candle.high]);
+            let bare = fills.iter().filter(|fill| fill.bare).map(|fill| fill.price);
+            let [low, high] = extremes(candle.chain(bare.clone()));
             let above = stacked.entry((across, buy)).or_insert(0.0);
             let away = MARK * (*above + 0.8);
             *above += 1.0;
@@ -841,21 +868,19 @@ impl<'a> Drawing<'a> {
             } else {
                 (frame.y(high) - away).max(frame.plot + 4.0)
             };
-            if candle.is_none() {
+            let [lowest, highest] = extremes(bare);
+            if lowest <= highest {
                 let soft = self.palette.soft;
-                for price in [low, high] {
+                for price in [lowest, highest] {
                     let at = frame.y(price);
-                    self.filled(
-                        &format!("M{:.1} {:.1}h2v2h-2z", x - 1.0, at - 1.0),
-                        soft,
-                        "",
-                    )?;
+                    let dot = format!("M{:.1} {:.1}h2v2h-2z", x - 1.0, at - 1.0);
+                    self.filled(&dot, soft, "")?;
                 }
             }
             let (sign, colour) = sign(buy, action);
             self.shape(sign, (x, y), colour)?;
-            if prices.len() > 1 {
-                let count = format!("×{}", prices.len());
+            if fills.len() > 1 {
+                let count = format!("×{}", fills.len());
                 if f64::from(text_width(&count, TEXT)) + 2.0 * MARK <= self.step {
                     let (x, y) = (x + 6.0, y + 4.0);
                     writeln!(self.out, "<text x=\"{x:.1}\" y=\"{y:.1}\">{count}</text>")?;
@@ -913,9 +938,8 @@ impl<'a> Drawing<'a> {
 
     /// What a reader has to know, at the bottom.
     fn notes(&mut self) -> std::fmt::Result {
-        let candles = !self.series.candles.is_empty();
         let lines = notes(
-            candles,
+            self.candles,
             self.merged,
             self.shown.len(),
             self.crowded,
@@ -1017,18 +1041,26 @@ fn wrap(text: &str, room: u32, size: u32) -> Vec<String> {
     lines
 }
 
-/// Where each entry of a legend goes: its left, and its line.
-fn legend(keys: &[Key<'_>], room: u32) -> Vec<(u32, u32)> {
+/// Where each entry of a legend goes. One too long for a line has as many as it needs to itself.
+fn legend(keys: &[Key<'_>], room: u32) -> Vec<Place> {
+    // The sign before the text, and what keeps it from the next entry.
+    const AROUND: u32 = 30;
     let (mut left, mut line) = (0, 0);
     keys.iter()
         .map(|key| {
-            let wide = text_width(&key.text, TEXT) + 30;
+            let wide = text_width(&key.text, TEXT) + AROUND;
             if left > 0 && left + wide > room {
                 (left, line) = (0, line + 1);
             }
-            let at = (left, line);
-            left += wide;
-            at
+            let text = wrap(&key.text, room - AROUND, TEXT);
+            let more = u32::try_from(text.len())
+                .unwrap_or(u32::MAX)
+                .saturating_sub(1);
+            let place = Place { left, line, text };
+            line += more;
+            // After the last line of a long entry there may be room, but not at a place known here.
+            left += if more > 0 { room } else { wide };
+            place
         })
         .collect()
 }
@@ -1050,16 +1082,18 @@ fn letter_width(letter: char, size: u32) -> u32 {
     (size * tenths).div_ceil(10)
 }
 
-fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<(u32, u32)>) -> Frame {
-    // Nothing to draw leaves no range, and one value a range of nothing.
+fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<Place>) -> Frame {
+    // One value leaves a range of nothing. With none there is nothing to place, and no scale to
+    // name values on.
     let (mut low, mut high) = (panel.low, panel.high);
-    if low > high {
+    let empty = low > high;
+    if empty {
         (low, high) = (0.0, 1.0);
     }
     let least = low.abs().max(high.abs()) * 1e-9;
     if high - low <= least {
         let around = if high == 0.0 { 1.0 } else { high.abs() * 0.01 };
-        (low, high) = (low - around, high + around);
+        (low, high) = ((low - around).max(f64::MIN), (high + around).min(f64::MAX));
     }
     let height = f64::from(height);
     // The least plot is not much more than what the markers want.
@@ -1080,28 +1114,37 @@ fn frame(panel: &Pane<'_>, top: u32, plot: u32, height: u32, keys: Vec<(u32, u32
         high,
         above: panel.above.min(most),
         below,
-        ticks: ticks(low, high, (height / 28.0).max(1.0)),
+        ticks: if empty {
+            vec![]
+        } else {
+            ticks(low, high, (height / 28.0).clamp(1.0, 50.0))
+        },
         keys,
     }
 }
 
 /// Round values from `low` to `high`, about `count` of them and at least two, with their labels.
+/// `count` is at most 50.
 fn ticks(low: f64, high: f64, count: f64) -> Vec<(f64, String)> {
-    let rough = (high - low) / count;
+    // Divided first, since the whole range may be more than a number holds.
+    let rough = high / count - low / count;
     let unit = 10_f64.powf(rough.log10().floor());
     let steps = [1.0, 2.0, 5.0, 10.0].map(|times| times * unit);
     let within = |step: f64| {
         // An amount is seldom round to its last digit: one of -199.99999 still reaches -200.
         let hair = step * 1e-6;
-        let first = ((low - hair) / step).ceil();
+        let (low, high) = ((low - hair).max(f64::MIN), (high + hair).min(f64::MAX));
+        let first = (low / step).ceil();
         std::iter::successors(Some(first), |at| Some(at + 1.0))
             .map(move |at| at * step)
-            .take_while(move |value| *value <= high + hair)
+            .take_while(move |value| *value <= high)
             .take(100)
     };
     // One value alone does not say how far another is, so a scale has two or more. The last step is
     // at most half of the range, which always holds two.
-    let step = steps.into_iter().find(|step| *step >= rough);
+    let step = steps
+        .into_iter()
+        .find(|step| *step >= rough && step.is_finite());
     let step = step
         .into_iter()
         .chain([5.0, 2.0, 1.0].map(|times| times * unit))
@@ -1111,15 +1154,29 @@ fn ticks(low: f64, high: f64, count: f64) -> Vec<(f64, String)> {
     // As many decimal places as the step has.
     let mut places = 0;
     let mut scaled = step;
-    while scaled < 0.999 && places < 300 {
+    while scaled < 0.999 && places <= MOST_PLACES {
         scaled *= 10.0;
         places += 1;
+    }
+    let largest = low.abs().max(high.abs());
+    // And of a value written as a power of ten, as many as tell one from the next.
+    let mut digits = 0;
+    let mut told = step;
+    let first_digit = 10_f64.powf(largest.log10().floor());
+    while told < first_digit * 0.999 && digits < MOST_PLACES {
+        told *= 10.0;
+        digits += 1;
     }
     within(step)
         .map(|value| {
             // Not "-0".
             let value = if value.abs() < step / 2.0 { 0.0 } else { value };
-            (value, format!("{value:.places$}"))
+            let label = if largest >= 1e15 || places > MOST_PLACES {
+                format!("{value:.digits$e}")
+            } else {
+                format!("{value:.places$}")
+            };
+            (value, label)
         })
         .collect()
 }
@@ -1261,9 +1318,56 @@ mod tests {
             assert!((frame.y(value) - 60.0).abs() < 1.0, "{value}");
             assert!(!frame.ticks.is_empty(), "{value}");
         }
-        // With no value at all it still has a scale.
-        let empty = frame(&Pane::new(1), 0, 10, 100, vec![]);
-        assert_eq!((empty.low, empty.high), (0.0, 1.0));
+        // With no value there is nothing to name, and a scale would be made up.
+        assert!(frame(&Pane::new(1), 0, 10, 100, vec![]).ticks.is_empty());
+    }
+
+    #[test]
+    fn any_number_has_a_place() {
+        for values in [
+            [f64::MIN, f64::MAX],
+            [f64::MAX, f64::MAX],
+            [f64::MIN, f64::MIN],
+            [1e308, -1e308],
+            [0.0, f64::MIN_POSITIVE],
+            [1e-300, 2e-300],
+        ] {
+            let mut panel = Pane::new(1);
+            panel.cover(values);
+            let frame = frame(&panel, 0, 10, 100, vec![]);
+            for value in values {
+                let y = frame.y(value);
+                assert!((10.0..=110.0).contains(&y), "{values:?} {y}");
+            }
+            for (value, label) in &frame.ticks {
+                assert!((10.0..=110.0).contains(&frame.y(*value)), "{values:?}");
+                assert!(label.len() < 24, "{values:?} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_of_many_digits_have_a_power_of_ten() {
+        let labels = |low, high| -> Vec<_> {
+            let ticks = ticks(low, high, 2.0).into_iter();
+            ticks.map(|(_, label)| label).collect()
+        };
+        assert_eq!(labels(0.0, 2e15), ["0e0", "1e15", "2e15"]);
+        assert_eq!(
+            labels(0.0, 2e14),
+            ["0", "100000000000000", "200000000000000"]
+        );
+        // As many digits as tell one from the next.
+        assert_eq!(labels(1e20, 1.02e20), ["1.00e20", "1.01e20", "1.02e20"]);
+        assert_eq!(
+            labels(0.0, 2e-15),
+            [
+                "0.000000000000000",
+                "0.000000000000001",
+                "0.000000000000002"
+            ]
+        );
+        assert_eq!(labels(0.0, 2e-16), ["0e0", "1e-16", "2e-16"]);
     }
 
     #[test]
@@ -1341,11 +1445,23 @@ mod tests {
             colour: UP,
             text: text.to_owned(),
         };
+        let places = |keys: &[Key<'_>], room| -> Vec<_> {
+            let places = legend(keys, room).into_iter();
+            places
+                .map(|place| (place.left, place.line, place.text.len()))
+                .collect()
+        };
         // Each entry takes 30 more than its text, of 8 a letter.
         let keys = [key("aa"), key("aa"), key("aa")];
-        assert_eq!(legend(&keys, 92), [(0, 0), (46, 0), (0, 1)]);
-        assert_eq!(legend(&keys, 91), [(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(places(&keys, 92), [(0, 0, 1), (46, 0, 1), (0, 1, 1)]);
+        assert_eq!(places(&keys, 91), [(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
         assert!(legend(&[], 92).is_empty());
+        // One of 160 with room for 70 has three lines to itself, broken where it must be.
+        let keys = [key("aa"), key(&"a".repeat(20)), key("aa"), key("")];
+        assert_eq!(
+            places(&keys, 100),
+            [(0, 0, 1), (0, 1, 3), (0, 4, 1), (46, 4, 0)]
+        );
     }
 
     #[test]

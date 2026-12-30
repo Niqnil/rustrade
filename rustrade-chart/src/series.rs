@@ -11,7 +11,10 @@ use rustrade::{
     recording::{PnlSample, PositionSample, Recording},
 };
 use rustrade_data::subscription::candle::Candle;
-use rustrade_instrument::{asset::AssetIndex, instrument::InstrumentIndex};
+use rustrade_instrument::{
+    asset::{AssetIndex, name::AssetNameInternal},
+    instrument::InstrumentIndex,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +50,7 @@ pub(crate) struct Fill<'a> {
     pub(crate) action: Action,
     pub(crate) booked: &'a FillBooked,
     /// The name of the asset its fee was in.
-    pub(crate) fee_asset: String,
+    pub(crate) fee_asset: &'a AssetNameInternal,
 }
 
 /// An indicator, with at most one value for each slot, in their order.
@@ -142,14 +145,17 @@ pub(crate) fn views(chart: &Chart<'_>, activity: &Activity<'_>) -> Vec<View> {
 
 impl<'a> Series<'a> {
     /// The series of `view`, which need not be one of [`views`]: they are then all empty.
+    ///
+    /// More slots than `limit` is an error, found before any series is worked out.
     pub(crate) fn of(
         chart: &'a Chart<'_>,
         activity: &Activity<'a>,
         view: View,
+        limit: Option<usize>,
     ) -> Result<Self, ChartError> {
         match view {
-            View::Total(asset) => Self::total(chart, activity, asset),
-            View::Instrument(instrument) => Self::instrument(chart, activity, instrument),
+            View::Total(asset) => Self::total(chart, activity, asset, limit),
+            View::Instrument(instrument) => Self::instrument(chart, activity, instrument, limit),
         }
     }
 
@@ -158,12 +164,14 @@ impl<'a> Series<'a> {
         chart: &'a Chart<'_>,
         activity: &Activity<'a>,
         asset: AssetIndex,
+        limit: Option<usize>,
     ) -> Result<Self, ChartError> {
         let total = activity.totals.get(&asset);
         let samples = total.map_or(&[][..], |total| &total.samples);
         let asset = asset_name(chart.recording, asset)?;
         let name = format!("Total PnL in {asset}");
         let slots = Slots::of(samples.iter().map(|sample| millis(sample.time)));
+        check_length(&name, &slots, limit)?;
         Ok(Self {
             asset,
             figures: total.map_or_else(Vec::new, |total| total.figures.clone()),
@@ -184,6 +192,7 @@ impl<'a> Series<'a> {
         chart: &'a Chart<'_>,
         activity: &Activity<'a>,
         instrument: InstrumentIndex,
+        limit: Option<usize>,
     ) -> Result<Self, ChartError> {
         let recording = chart.recording;
         let recorded =
@@ -230,6 +239,7 @@ impl<'a> Series<'a> {
             name: name.clone(),
             time,
         })?;
+        check_length(&name, &slots, limit)?;
         let last = samples.iter().max_by_key(|sample| sample.time);
         let closed = activity.exits.get(&instrument).copied().unwrap_or(0);
         let mut figures = vec![
@@ -283,6 +293,18 @@ impl<'a> Series<'a> {
     }
 }
 
+fn check_length(view: &str, slots: &Slots, limit: Option<usize>) -> Result<(), ChartError> {
+    let bars = slots.times.len();
+    match limit {
+        Some(limit) if bars > limit => Err(ChartError::TooManyBars {
+            view: view.to_owned(),
+            bars,
+            limit,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// `values`, or none at all if each is a gap.
 fn some_or_empty<T>(values: Vec<Option<T>>) -> Vec<Option<T>> {
     if values.iter().any(Option::is_some) {
@@ -309,7 +331,7 @@ fn drawdowns(
 
 /// `None` only for a fill in no slot, and every fill of the view's instrument was given one.
 fn fill<'a>(
-    recording: &Recording,
+    recording: &'a Recording,
     booked: &'a FillBooked,
     slots: &Slots,
 ) -> Result<Option<Fill<'a>>, ChartError> {
@@ -326,7 +348,7 @@ fn fill<'a>(
         slot,
         action: Action::of(booked.quantity_before, booked.quantity_after),
         booked,
-        fee_asset: fee_asset.asset.to_string(),
+        fee_asset: &fee_asset.asset,
     }))
 }
 

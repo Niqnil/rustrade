@@ -271,6 +271,25 @@ fn a_position_held_for_part_of_a_merged_place_is_faint() {
     }
 }
 
+/// Nor one that had not opened yet.
+#[test]
+fn a_position_opened_within_a_merged_place_is_faint_there() {
+    let recording = run(&[(3, Side::Buy, dec!(10))]);
+    let chart = Chart::new(&recording).with_candles(AAA, long());
+    let svg = svg(&chart, View::Instrument(AAA));
+    let paths = paths(&svg, "fill", HELD);
+    let paths: Vec<_> = paths.iter().filter(|p| p.contains("crispEdges")).collect();
+    let [solid, faint] = paths[..] else {
+        panic!("{paths:?}");
+    };
+    let (solid, faint) = (boxes_of(solid), boxes_of(faint));
+    assert_eq!(faint.len(), 1);
+    assert!(near(faint[0][0], 12.0));
+    // Solid from the next place on, and as tall.
+    assert!(near(solid[0][0], faint[0][0] + faint[0][2]));
+    assert!(near(solid[0][3], faint[0][3]));
+}
+
 /// A position that only grew is solid as far as it was held throughout.
 #[test]
 fn a_position_added_to_in_a_merged_place_is_solid_up_to_what_it_was() {
@@ -317,6 +336,116 @@ fn a_range_shows_the_bars_that_close_in_it() {
             matches!(&error, ChartError::EmptyRange { view, .. } if view == "aaausd"),
             "{error}"
         );
+    }
+}
+
+/// Of a range that has bars, but nothing for some of the panels.
+#[test]
+fn a_panel_with_nothing_in_the_range_names_no_values() {
+    let recording = run(ROUND_TRIP);
+    let early = Indicator::new("Early", Panel::Named("Own".into()), [(at(1), 7.0)]);
+    let chart = Chart::new(&recording)
+        .with_candles(AAA, [bar(1, dec!(100))])
+        .with_indicator(AAA, early);
+    // The candle, the fill on it and the indicator are before it, and the last fill is after it.
+    let options = ImageOptions::default().with_range(at(2), at(3));
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    let all = texts(&svg);
+    // Each panel's values come before its legend, and the times before both. The price has neither.
+    let own = all.iter().position(|text| *text == "Own").unwrap();
+    assert_eq!(all[own - 1], "11-14 22:17", "{all:?}");
+    let scale = ["0.0", "0.2", "0.5", "1.0"];
+    assert!(!all.iter().any(|text| scale.contains(text)), "{all:?}");
+}
+
+/// Without a candle drawn, there is none to say that bars were merged into.
+#[test]
+fn merged_bars_without_a_candle_are_not_called_one() {
+    let mut recording = run(ROUND_TRIP);
+    let sample = *recording.positions.last().unwrap();
+    recording.positions.extend((10..2_010).map(|minute| {
+        let mut later = sample;
+        later.time = at(minute);
+        later
+    }));
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let options = ImageOptions::default().with_range(at(5), at(3_000));
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    let notes = texts(&svg);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("of the 2000 instants")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|note| note.contains("candle")),
+        "{notes:?}"
+    );
+    // One candle in it is enough.
+    let options = ImageOptions::default().with_range(at(4), at(3_000));
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    assert!(
+        texts(&svg)
+            .iter()
+            .any(|note| note.starts_with("Each candle is"))
+    );
+}
+
+#[test]
+fn a_tall_image_names_values_up_to_its_highest() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let options = ImageOptions::default().with_size(400, 16_384);
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    // The highest high is 122 and the lowest low 87.
+    let named: Vec<f64> = texts(&svg)
+        .iter()
+        .filter_map(|text| text.parse().ok())
+        .filter(|value| (86.0..=123.0).contains(value))
+        .collect();
+    let near = |to: f64| named.iter().any(|value| (value - to).abs() <= 1.0);
+    assert!(near(87.0) && near(122.0), "{named:?}");
+}
+
+#[test]
+fn a_long_name_goes_on_in_another_line() {
+    let recording = run(ROUND_TRIP);
+    let name =
+        "One of a great many words that go on and on past the end of a narrow image, ".repeat(3);
+    let chart = Chart::new(&recording)
+        .with_title(name.as_str())
+        .with_candles(AAA, bars())
+        .with_indicator(AAA, Indicator::new(&*name, Panel::Price, [(at(1), 100.0)]));
+    let options = ImageOptions::default().with_size(300, 1_200);
+    let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+    let texts = texts(&svg);
+    assert!(
+        texts.iter().all(|text| text.chars().count() < 60),
+        "{texts:?}"
+    );
+    // All of it is there, for the title and the indicator.
+    assert_eq!(
+        texts.concat().matches(name.as_str()).count(),
+        2,
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn a_huge_value_is_drawn() {
+    let recording = run(ROUND_TRIP);
+    for values in [[1e308, -1e308], [f64::MAX, f64::MAX], [f64::MIN, 0.0]] {
+        let points = [(at(1), values[0]), (at(2), values[1])];
+        let chart = Chart::new(&recording)
+            .with_candles(AAA, bars())
+            .with_indicator(
+                AAA,
+                Indicator::new("Huge", Panel::Named("Own".into()), points),
+            );
+        let svg = svg(&chart, View::Instrument(AAA));
+        assert!(!svg.contains("NaN") && !svg.contains("inf"), "{values:?}");
+        assert_eq!(line(&svg, FIRST_LINE).len(), 2);
     }
 }
 
@@ -445,6 +574,31 @@ fn a_fill_outside_the_candles_is_drawn_at_its_price() {
         (last[1] + 1.0 - at(120.0)).abs() < 0.5,
         "{dots:?} {candles:?}"
     );
+}
+
+/// Even when its place is merged with that of a candle.
+#[test]
+fn a_fill_outside_the_candles_is_drawn_at_its_price_beside_merged_ones() {
+    let recording = run(ROUND_TRIP);
+    // Bought at 100 at the first minute, before candles at about 500.
+    let candles = (3..3_000).map(|minute| bar(minute, dec!(500)));
+    let svg = svg(
+        &Chart::new(&recording).with_candles(AAA, candles),
+        View::Instrument(AAA),
+    );
+    let first = boxes(&svg, UP)[0];
+    let dots: Vec<_> = paths(&svg, "fill", "#69707d")
+        .into_iter()
+        .map(|path| boxes_of(path)[0])
+        .collect();
+    // One price, marked by two dots in one place. The sale was on a candle.
+    assert_eq!(dots.len(), 2, "{dots:?}");
+    assert_eq!(dots[0], dots[1]);
+    // From 502, the high of the first candle, to 497, its low.
+    let unit = first[3] / 5.0;
+    let price = 502.0 - (dots[0][1] + 1.0 - first[1]) / unit;
+    // A pixel is most of a unit here.
+    assert!((price - 100.0).abs() < 25.0, "{price}");
 }
 
 /// Repeats the first fill of `recording`, a buy that enters, `times` over.
@@ -644,7 +798,32 @@ fn the_images_are_the_ones_last_looked_at() {
         )
         .unwrap();
 
+    // What the others do not have: a range, a candle that closes where it opened, several markers
+    // on one side of a bar, a count beside one, and the worst drawdown at the very edge.
+    let mut recording = run(&[(1, Side::Buy, dec!(10)), (3, Side::Sell, dec!(10))]);
+    let mut again = recording.fills[0].clone();
+    again.trade.time_exchange = at(4);
+    again.quantity_before = dec!(-4);
+    let mut covered = again.clone();
+    covered.quantity_after = dec!(-1);
+    recording
+        .fills
+        .extend([again.clone(), again.clone(), again, covered]);
+    let mut even = waves(9);
+    even[3].close = even[3].open;
+    let ranged = Chart::new(&recording)
+        .with_candles(AAA, even)
+        .with_indicator(AAA, Indicator::new("Signal", own("Own"), signal(2, 9)))
+        .to_svg(
+            View::Instrument(AAA),
+            &ImageOptions::default()
+                .with_size(640, 560)
+                .with_range(at(3), at(8)),
+        )
+        .unwrap();
+
     for (name, svg) in [
+        ("ranged", ranged),
         ("few", whole),
         ("total", total),
         ("priced", priced),
@@ -690,13 +869,51 @@ mod png {
     fn a_png_too_large_is_refused_at_its_scale() {
         let recording = run(ROUND_TRIP);
         let chart = Chart::new(&recording);
-        for (scale, pixels) in [(0, 0), (20, 24_000), (u32::MAX, u32::MAX)] {
-            let options = ImageOptions::default().with_scale(scale);
+        for (size, scale) in [
+            ((1_200, 700), 0),
+            ((1_200, 700), 14),
+            ((1_200, 700), u32::MAX),
+        ] {
+            let options = ImageOptions::default()
+                .with_size(size.0, size.1)
+                .with_scale(scale);
             let error = chart.to_png(View::Instrument(AAA), &options).unwrap_err();
             assert!(
-                matches!(&error, ChartError::ImageSize { width, .. } if *width == pixels),
+                matches!(
+                    error,
+                    ChartError::PngScale { width, height, scale: s }
+                        if (width, height) == size && s == scale
+                ),
                 "{error}"
             );
+        }
+        // Too small before it is scaled, though not after.
+        let options = ImageOptions::default().with_size(100, 100).with_scale(4);
+        assert!(matches!(
+            chart.to_png(View::Instrument(AAA), &options),
+            Err(ChartError::ImageSize {
+                width: 100,
+                height: 100
+            })
+        ));
+    }
+
+    /// The renderer leaves out blank text, as it does text it has no font for.
+    #[test]
+    fn a_blank_name_is_no_missing_font() {
+        let recording = run(ROUND_TRIP);
+        for blank in ["", "  ", "\u{a0}", "\u{200b}"] {
+            let points = [(at(1), 1.0), (at(2), 2.0)];
+            let chart = Chart::new(&recording)
+                .with_title(blank)
+                .with_candles(AAA, bars())
+                .with_indicator(
+                    AAA,
+                    Indicator::new(blank, Panel::Named(blank.into()), points),
+                );
+            let options = ImageOptions::default().with_scale(1);
+            let png = chart.to_png(View::Instrument(AAA), &options);
+            assert!(png.is_ok(), "{blank:?}: {png:?}");
         }
     }
 }
