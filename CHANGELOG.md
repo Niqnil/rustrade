@@ -281,7 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     instrument, in the new `InstrumentState::retired_without_position`.
   - Any other fill held is booked once no answer still to come can claim it, and counted. That can
     be late when requests of an instrument overlap for long. One naming the client order id of a
-    working order with a `PositionId` waits for the report that names its venue order id.
+    working order with a `PositionId` waits for the report that names its venue order id, or for the
+    order to end. Fills on one venue order id wait together, so they are not split over positions.
   - A fill still held when its instrument expires is logged at ERROR and counted on
     `TearSheet::fills_unallocated`.
   - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
