@@ -7,8 +7,12 @@ use crate::{
 };
 use jiff::Timestamp;
 use rustrade_data::error::DataError;
-use rustrade_instrument::{exchange::ExchangeId, index::error::IndexError};
+use rustrade_execution::exchange::mock::CorporateActionRefusal;
+use rustrade_instrument::{
+    exchange::ExchangeId, index::error::IndexError, instrument::name::InstrumentNameExchange,
+};
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 use thiserror::Error;
 
 /// Every error this crate returns.
@@ -153,6 +157,27 @@ pub enum RustradeError {
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
     #[error("venue feed: {0}")]
     VenueFeed(#[from] VenueFeedError),
+    /// A simulated venue refused a corporate action that the engine would have applied, such as a
+    /// split it cannot settle. The run ended before the engine was shown the action.
+    ///
+    /// Applied by the engine alone, a split leaves the two on different share scales, and every
+    /// holding, order and price after it is wrong on one side. So there is no result. The `refusal`
+    /// says what to change: often, close the options on the equity or cancel the order that holds
+    /// it before the split.
+    ///
+    /// # Appended deliberately
+    /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
+    #[error(
+        "simulated venue {exchange} refused corporate action {id} on {instrument} at {time}, which \
+         the engine would have applied: {refusal}"
+    )]
+    CorporateActionRefused {
+        exchange: ExchangeId,
+        instrument: InstrumentNameExchange,
+        id: SmolStr,
+        time: Timestamp,
+        refusal: CorporateActionRefusal,
+    },
 }
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 #[error("RxDropped")]

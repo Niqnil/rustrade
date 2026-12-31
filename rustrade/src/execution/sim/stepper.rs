@@ -1,8 +1,8 @@
 //! Drives a simulation from outside, one instant at a time.
 
 use super::{
-    CLASS_VENUE, DEFAULT_FEEDBACK_LIMIT, RequestDrain, SimCore, SimFault, SimVenue, Step,
-    VenueMarketUpdate, source_class,
+    CLASS_VENUE, DEFAULT_FEEDBACK_LIMIT, RequestDrain, RouteFault, SimCore, SimFault, SimVenue,
+    Step, VenueMarketUpdate, source_class,
 };
 use crate::{
     EngineEvent,
@@ -454,6 +454,8 @@ where
     /// - [`SimStepError::WrongEngine`] if `engine` was not built with this stepper's clock, and
     ///   [`SimStepError::StartMismatch`] if its positions on the venues' instruments differ from
     ///   the venues' [`SimStart`](super::SimStart). Both are checked on the first call only.
+    /// - [`RustradeError::CorporateActionRefused`] if a venue refuses a corporate action the
+    ///   `Engine` would have applied.
     /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills faster
     ///   than the source supplies events — see [`with_feedback_limit`](Self::with_feedback_limit).
     /// - [`SimStepError::EngineStopped`] if the `Engine` reports a terminal audit.
@@ -670,7 +672,7 @@ where
             // Routed before the Engine sees the event, so an order it sends in reply is matched
             // against the market as of this instant. A bar that released a held market order is
             // held back instead, and shown once its fill is out.
-            if let Some(event) = self.core.route_source(time, event).map_err(misconfigured)? {
+            if let Some(event) = self.core.route_source(time, event).map_err(unroutable)? {
                 process(engine, event, audits)?;
             }
         }
@@ -772,6 +774,14 @@ fn check_start<GlobalData, InstrumentData>(
 /// How a [`SimStepper`] reports a [`SimFault`], which [`SimRunner`](super::SimRunner) panics on.
 fn misconfigured(reason: SimFault) -> RustradeError {
     SimStepError::Misconfigured(format!("SimStepper {reason}")).into()
+}
+
+/// How [`SimStepper`] reports a [`RouteFault`].
+fn unroutable(fault: RouteFault) -> RustradeError {
+    match fault {
+        RouteFault::Misconfigured(reason) => misconfigured(reason),
+        RouteFault::Diverged(error) => error,
+    }
 }
 
 /// A `SimStepper` and the `Engine` it drives can be held in a map and moved between threads.
