@@ -1750,13 +1750,16 @@ where
 /// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
 /// then change nothing, and the run can go on.
 ///
-/// Any other refusal depends on what the venue holds. A reason added later is taken as one of
-/// those, so that it ends a run rather than let the two sides part.
+/// Any other refusal ends the run, a reason added later included, so that the two sides never
+/// part. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
+/// index lists the instrument is asked, so a venue that does not know it is out of step with the
+/// `Engine`.
+///
+/// `KindNotSupported` belongs here only while the `Engine` and the venue model the same kinds.
 fn engine_refuses_too(refusal: CorporateActionRefusal) -> bool {
     matches!(
         refusal,
-        CorporateActionRefusal::UnknownInstrument
-            | CorporateActionRefusal::InstrumentKindNotSupported
+        CorporateActionRefusal::InstrumentKindNotSupported
             | CorporateActionRefusal::KindNotSupported
             | CorporateActionRefusal::AmbiguousSplitTarget
     )
@@ -3352,7 +3355,6 @@ mod tests {
     fn only_a_refusal_the_engine_shares_lets_a_run_go_on() {
         use CorporateActionRefusal::*;
         for shared in [
-            UnknownInstrument,
             InstrumentKindNotSupported,
             KindNotSupported,
             AmbiguousSplitTarget,
@@ -3360,6 +3362,7 @@ mod tests {
             assert!(engine_refuses_too(shared), "{shared:?}");
         }
         for venue_alone in [
+            UnknownInstrument,
             HeldByAnotherInstrument,
             FractionalShortUnderFloor,
             NoPriceForCashInLieu,

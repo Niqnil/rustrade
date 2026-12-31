@@ -93,10 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the venue still 10. `backtest`, `SimRunner` and `SimStepper` now report the new
   `RustradeError::CorporateActionRefused`, with the venue, the instrument, the action and the
   `CorporateActionRefusal`, before the engine is shown the split. A split both refuse, such as one
-  of an option, still changes nothing and the run goes on. To migrate: close the options on the
-  equity and cancel the orders that hold it before such a split, and add an arm to an exhaustive
-  `match` on `RustradeError`. With a paper venue, give the engine the split only once
-  `PaperVenue::apply_corporate_action` answers `Applied`.
+  of an option, still changes nothing and the run goes on. To migrate, settle what the
+  `CorporateActionRefusal` names before such a split, as its docs say for each reason: often, close
+  the options on the equity, or cancel an order that holds it. Add an arm to an exhaustive `match`
+  on `RustradeError`. With a paper venue, give the engine the split only once
+  `PaperVenue::apply_corporate_action` has applied it.
 - **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
   reason. It also gains `Ord`, `Hash` and the serde impls.
 

@@ -594,7 +594,16 @@ impl PaperVenue {
     /// **Check the answer before feeding the `Engine`.** On
     /// [`Refused`](rustrade_execution::exchange::mock::CorporateActionResponse::Refused) the venue
     /// changed nothing. Give the `Engine` the action only once the venue has applied it, or the two
-    /// go on with different share counts. A backtest ends the run there instead.
+    /// go on with different share counts. It has when it answers `Applied`, or `AlreadyApplied` to
+    /// a retry of a call whose answer was lost. A backtest ends the run on a refusal the `Engine`
+    /// would not share.
+    ///
+    /// **Known limitation under
+    /// [`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust):** the
+    /// venue's report of an order it adjusted can reach the `Engine` before the action does. The
+    /// `Engine` then rescales the order a second time, and holds the wrong price and quantity for
+    /// it until the venue next reports them. Under `Cancel`, the default, no order is left to
+    /// rescale.
     ///
     /// # The market after a split
     /// `effective_time` is the first instant the instrument trades at the new scale: give the

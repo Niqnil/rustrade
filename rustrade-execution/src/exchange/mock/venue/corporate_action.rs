@@ -58,7 +58,8 @@ pub enum CorporateActionResponse {
 
 /// Why [`SimulatedVenue::apply_corporate_action`] refused an action.
 ///
-/// `#[non_exhaustive]`, so a reason can be added without breaking a caller.
+/// `#[non_exhaustive]`, so a reason can be added without breaking a caller. Add it at the end:
+/// `Ord`, and a serializer that writes a variant by its index, follow the order of declaration.
 #[non_exhaustive]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, Error,
