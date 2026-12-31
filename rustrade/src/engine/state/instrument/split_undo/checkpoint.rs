@@ -19,11 +19,13 @@ use thiserror::Error;
 /// [`EngineCheckpoint`](crate::engine::state::position::EngineCheckpoint) saves them: their ids,
 /// what the last split changed, and an option's strike as they left it.
 ///
-/// Made by [`EngineState::corporate_action_checkpoints`], and put back by
-/// [`EngineStateBuilder::restored_corporate_actions`](crate::engine::state::builder::EngineStateBuilder::restored_corporate_actions).
+/// Made by [`EngineState::corporate_action_checkpoints`], and put back with the positions by
+/// [`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint).
 ///
 /// The record of the last split leaves out what the state's own [`LastSplit`] also holds:
-/// - the instrument's data before the split, as a restored engine starts with none from then;
+/// - the instrument's data before the split, as a checkpoint holds no instrument data. See
+///   [`InstrumentDataState::undo_split`](crate::engine::state::instrument::data::InstrumentDataState::undo_split)
+///   for what an undo does without it;
 /// - the orders before it, as a restored engine takes its orders from the venue's report of them,
 ///   which an undo leaves as the venue states them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -106,12 +108,10 @@ impl CorporateActionsCheckpoint {
         })
     }
 
-    /// Puts the actions back on `state`, a new engine's state of the instrument. `data` gives the
-    /// instrument's data to a new engine, which stands for that from before the last split.
+    /// Puts the actions back on `state`, a new engine's state of the instrument.
     pub(crate) fn restore_into<InstrumentData>(
         self,
         state: &mut InstrumentState<InstrumentData>,
-        data: impl FnOnce() -> InstrumentData,
     ) -> Result<(), CorporateActionsRestoreError> {
         let Self {
             instrument,
@@ -119,11 +119,6 @@ impl CorporateActionsCheckpoint {
             strike,
             last_split,
         } = self;
-        if !state.corporate_actions_processed.is_empty() {
-            return Err(CorporateActionsRestoreError::DuplicateInstrument(
-                instrument,
-            ));
-        }
         // Undoing a split relies on its record holding a strike for an option and for nothing else.
         let is_option = matches!(state.instrument.kind, InstrumentKind::Option(_));
         let last_split_strike = last_split.as_ref().map(|split| split.strike.is_some());
@@ -137,14 +132,14 @@ impl CorporateActionsCheckpoint {
             contract.strike = strike;
         }
         state.corporate_actions_processed = applied.into_iter().collect();
-        state.last_split = last_split.map(|split| Box::new(split.with_data(data())));
+        state.last_split = last_split.map(|split| Box::new(split.into_record()));
         Ok(())
     }
 }
 
 impl LastSplitCheckpoint {
-    // Destructures every field, as `with_data` names each, so a field added to `LastSplit` fails to
-    // compile here until it is saved or left out on purpose.
+    // Destructures every field, as `into_record` names each, so a field added to `LastSplit` fails
+    // to compile here until it is saved or left out on purpose.
     fn of<InstrumentData>(split: &LastSplit<InstrumentData>) -> Self {
         let LastSplit {
             id,
@@ -168,8 +163,8 @@ impl LastSplitCheckpoint {
         }
     }
 
-    /// The record, with `data` as the instrument's data from before the split.
-    fn with_data<InstrumentData>(self, data: InstrumentData) -> LastSplit<InstrumentData> {
+    /// The record, with no orders and no instrument data from before the split.
+    fn into_record<InstrumentData>(self) -> LastSplit<InstrumentData> {
         let Self {
             id,
             ratio,
@@ -188,7 +183,7 @@ impl LastSplitCheckpoint {
             strike,
             positions,
             orders: Vec::new(),
-            data,
+            data: None,
         }
     }
 }

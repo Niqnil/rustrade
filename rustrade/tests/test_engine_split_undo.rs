@@ -155,8 +155,7 @@ impl Pair {
         })
         .time_engine_start(at(0))
         .trading_state(TradingState::Disabled)
-        .restored_positions(checkpoint.positions)
-        .restored_corporate_actions(checkpoint.corporate_actions)
+        .restored_checkpoint(&checkpoint)
         .build();
         Self::from_state(state)
     }
@@ -859,11 +858,12 @@ fn a_checkpoint_without_corporate_actions_restores_none() {
 /// The actions are listed in instrument order, with what each holds readable, and those that do
 /// not fit the instruments the engine is built with are refused.
 #[test]
-fn restored_corporate_actions_must_fit_the_instruments() {
+fn a_checkpoint_s_corporate_actions_must_fit_the_instruments() {
     let mut saved = holding();
     saved.process(split(10, "s", dec!(2)));
     saved.process(split(11, "r", dec!(2)));
-    let actions = saved.checkpoint().corporate_actions;
+    let checkpoint = saved.checkpoint();
+    let actions = checkpoint.corporate_actions.clone();
     let listed = actions
         .iter()
         .map(|saved| {
@@ -887,11 +887,13 @@ fn restored_corporate_actions_must_fit_the_instruments() {
         []
     );
 
-    let build = |actions| {
+    let build = |corporate_actions| {
+        let mut checkpoint = checkpoint.clone();
+        checkpoint.corporate_actions = corporate_actions;
         EngineState::builder(&Pair::instruments(), DefaultGlobalData, |_| {
             DefaultInstrumentMarketData::default()
         })
-        .restored_corporate_actions(actions)
+        .restored_checkpoint(&checkpoint)
         .try_build::<DefaultInstrumentMarketData>()
         .map(|_| ())
     };
@@ -907,12 +909,16 @@ fn restored_corporate_actions_must_fit_the_instruments() {
     let name = |saved: &CorporateActionsCheckpoint| saved.instrument().clone();
 
     assert_eq!(build(actions.clone()), Ok(()));
-    assert_eq!(
-        build(vec![equity.clone(), equity.clone()]),
-        refused(CorporateActionsRestoreError::DuplicateInstrument(name(
-            equity
-        )))
-    );
+    // The first of two is refused a second whatever it holds.
+    let empty = edited(equity, |json| json["applied"] = serde_json::json!([]));
+    for first in [equity.clone(), empty] {
+        assert_eq!(
+            build(vec![first, equity.clone()]),
+            refused(CorporateActionsRestoreError::DuplicateInstrument(name(
+                equity
+            )))
+        );
+    }
     let unknown = edited(equity, |json| json["instrument"] = "qqq".into());
     assert_eq!(
         build(vec![unknown.clone()]),
@@ -935,6 +941,35 @@ fn restored_corporate_actions_must_fit_the_instruments() {
         assert_eq!(
             build(vec![edited(saved, edit)]),
             refused(CorporateActionsRestoreError::StrikeMismatch(name(saved)))
+        );
+    }
+}
+
+/// A checkpoint of another format version is refused, whichever of those given it is.
+#[test]
+fn a_checkpoint_of_another_format_version_is_refused() {
+    let checkpoint = holding().checkpoint();
+    let mut later = serde_json::to_value(&checkpoint).unwrap();
+    later["version"] = (EngineCheckpoint::VERSION + 1).into();
+    let later = serde_json::from_value::<EngineCheckpoint>(later).unwrap();
+
+    for given in [[&later, &checkpoint], [&checkpoint, &later]] {
+        let built = given
+            .into_iter()
+            .fold(
+                EngineState::builder(&Pair::instruments(), DefaultGlobalData, |_| {
+                    DefaultInstrumentMarketData::default()
+                }),
+                |builder, checkpoint| builder.restored_checkpoint(checkpoint),
+            )
+            .try_build::<DefaultInstrumentMarketData>()
+            .map(|_| ());
+        assert_eq!(
+            built,
+            Err(EngineStateBuildError::UnsupportedCheckpoint {
+                found: EngineCheckpoint::VERSION + 1,
+                supported: EngineCheckpoint::VERSION,
+            })
         );
     }
 }

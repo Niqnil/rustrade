@@ -2607,7 +2607,8 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
         applied: AccountEventApplied<AssetIndex, InstrumentKey>,
     },
 
-    /// A simulated venue's checkpoint, answered with the engine's positions. See
+    /// A simulated venue's checkpoint, answered with the engine's positions and applied corporate
+    /// actions. See
     /// [`EngineOutput::Checkpoint`].
     Checkpoint(Box<EngineCheckpoint>),
 }

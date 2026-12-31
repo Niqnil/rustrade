@@ -58,9 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
     also takes the state. `before` is the state as it was just before the split, which the engine
     and the venue's feed keep until the next split or the undo. To migrate, take from `before` each
-    value nothing has replaced since the split, and keep the rest. A state that wraps
-    `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One whose
-    `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
+    value nothing has replaced since the split, and keep the rest. For `InstrumentDataState` it is
+    an `Option`, `None` in an engine restored from a checkpoint since the split: the state then
+    keeps what it observed since, and scales back what it was itself restored with (#1436). A state
+    that wraps `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One
+    whose `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
     `Clone`.
 
 ### Changed
@@ -133,11 +135,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   option's current strike. `PaperOptions::with_checkpoint` in a `SystemBuilder` restores them.
   - An older checkpoint still loads, without them. If it was taken after a split, see "After a
     split" on `EngineCheckpoint`.
-  - New: `EngineStateBuilder::restored_corporate_actions`, to be called beside `restored_positions`
-    by code that builds the engine itself, `EngineState::corporate_action_checkpoints` and
-    `CorporateActionsCheckpoint`.
+  - **Breaking:** `EngineStateBuilder::restored_checkpoint(&checkpoint)` replaces
+    `restored_positions`, for code that builds the engine itself. It restores the whole of the
+    engine's half, so none of it is forgotten, and refuses a checkpoint of another format version
+    (`EngineStateBuildError::UnsupportedCheckpoint`).
   - **Breaking:** `EngineCheckpoint` has a new field, `corporate_actions`, which
-    `EngineCheckpoint::new` takes as its third argument: pass what
+    `EngineCheckpoint::new` takes as its third argument: pass what the new
     `EngineState::corporate_action_checkpoints` returns.
 - **One corporate action id used for two instruments is applied to both by a simulated venue**
   (`rustrade-execution`, #1431), as by the engine. The venue took the second split for a repeat of

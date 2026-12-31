@@ -876,7 +876,7 @@ impl PositionSeed {
 /// [`EngineStateBuildError::Position`](crate::engine::state::builder::EngineStateBuildError::Position).
 ///
 /// A position restored from a checkpoint
-/// ([`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions))
+/// ([`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint))
 /// is checked the same way and refused with the same variants, which then say "seed" of it, except
 /// for [`DuplicateOrder`](Self::DuplicateOrder), which restore never returns.
 ///

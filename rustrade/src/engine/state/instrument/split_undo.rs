@@ -59,8 +59,9 @@ pub struct LastSplit<InstrumentData> {
     positions: Vec<HeldThroughSplit>,
     /// The orders tracked through the split, as they were before it, by client order id.
     orders: Vec<OrderBeforeSplit>,
-    /// The instrument's data state before the split.
-    data: InstrumentData,
+    /// The instrument's data state before the split, or `None` in an engine restored since from a
+    /// checkpoint, which holds none.
+    data: Option<InstrumentData>,
 }
 
 /// A position a split rescaled.
@@ -118,7 +119,7 @@ impl<InstrumentData> LastSplit<InstrumentData> {
             },
             positions: positions.iter().map(held).collect(),
             orders: state.orders.before_split(),
-            data: state.data.clone(),
+            data: Some(state.data.clone()),
         }
     }
 

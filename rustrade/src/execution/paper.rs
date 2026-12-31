@@ -403,9 +403,7 @@ impl PaperOptions {
     /// `initial_state`.
     ///
     /// Restore the `Engine`'s half from the same checkpoint, with
-    /// [`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions)
-    /// and
-    /// [`EngineStateBuilder::restored_corporate_actions`](crate::engine::state::builder::EngineStateBuilder::restored_corporate_actions),
+    /// [`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint),
     /// so the two agree. The venue is given the same configuration and [`venue`](Self::venue)
     /// models as before: the checkpoint holds state, not configuration. See
     /// [`SimulatedVenueSnapshot`](rustrade_execution::exchange::mock::venue::SimulatedVenueSnapshot)
@@ -550,9 +548,9 @@ impl PaperVenue {
 impl PaperVenue {
     /// Asks the venue for a checkpoint: it sends its state on its account stream, after every
     /// account event it sent before, and the `Engine` answers it with an
-    /// [`EngineOutput::Checkpoint`](crate::engine::EngineOutput::Checkpoint) holding that state
-    /// and the engine's positions at the same point. Keep that output to restore from, with
-    /// [`PaperOptions::with_checkpoint`].
+    /// [`EngineOutput::Checkpoint`](crate::engine::EngineOutput::Checkpoint) holding that state and
+    /// the engine's positions and applied corporate actions at the same point. Keep that output to
+    /// restore from, with [`PaperOptions::with_checkpoint`].
     ///
     /// Returns the checkpoint's [`id`](EngineCheckpoint::id) once the venue has sent it, so the
     /// output answering this call can be told from an earlier one. When the venue takes it is

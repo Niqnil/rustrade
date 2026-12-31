@@ -351,9 +351,15 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
         }
     }
 
-    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp) {
+        let Some(before) = before else {
+            // This example never restores an engine from a checkpoint. A state that does would
+            // scale the positions it was restored with back by `ratio` here.
+            warn!("no state from before the split: the strategies' positions stay as they are");
+            return self.market_data.undo_split(None, ratio, effective_time);
+        };
         self.market_data
-            .undo_split(before.market_data, ratio, effective_time);
+            .undo_split(Some(before.market_data), ratio, effective_time);
         let price = self.market_data.price();
         self.strategy_a.undo_split(before.strategy_a, price);
         self.strategy_b.undo_split(before.strategy_b, price);

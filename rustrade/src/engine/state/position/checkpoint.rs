@@ -1,5 +1,6 @@
-//! An engine's positions on one simulated venue, saved where a [`VenueCheckpoint`] reached it, so a
-//! new engine and a restored venue start from one consistent point.
+//! An engine's positions on one simulated venue, and the corporate actions it applied there, saved
+//! where a [`VenueCheckpoint`] reached it, so a new engine and a restored venue start from one
+//! consistent point.
 
 use super::{AssetCarry, OmsMode, Position, PositionId, PositionManager, PositionSeedError};
 use crate::engine::state::{
@@ -23,8 +24,8 @@ use rustrade_instrument::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// A simulated venue's [`VenueCheckpoint`], and the engine's open positions on that venue at the
-/// point the checkpoint reached it in the account stream.
+/// A simulated venue's [`VenueCheckpoint`], and the engine's open positions and applied corporate
+/// actions on that venue at the point the checkpoint reached it in the account stream.
 ///
 /// The `Engine` returns one as an
 /// [`EngineOutput::Checkpoint`](crate::engine::EngineOutput::Checkpoint) when it processes a
@@ -34,11 +35,10 @@ use thiserror::Error;
 ///
 /// Restore both halves from the same value: the venue from [`venue`](Self::venue), and the engine's
 /// half with
-/// [`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions)
-/// and
-/// [`EngineStateBuilder::restored_corporate_actions`](crate::engine::state::builder::EngineStateBuilder::restored_corporate_actions).
-/// For a paper venue, `PaperOptions::with_checkpoint` restores the venue and checks the two halves
-/// agree.
+/// [`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint).
+/// For a paper venue, `PaperOptions::with_checkpoint` restores the venue, and checks that both
+/// halves hold the same positions on cash-settled instruments. Nothing compares their corporate
+/// actions.
 ///
 /// Its positions and the corporate actions it applied are saved of the engine. Its order state
 /// comes back from the venue: a restored venue opens its account stream with a snapshot listing its
@@ -50,8 +50,13 @@ use thiserror::Error;
 /// restored, both skip a split delivered again, settle an adjusted option at its adjusted strike,
 /// and can undo the last split on the same terms as before the checkpoint.
 ///
-/// A checkpoint can be taken after the venue applied a split and before the engine was given it.
-/// Deliver the split to both again after the restore: the venue skips it and the engine applies it.
+/// A split does not reach the engine through the venue's account stream, so one given to the two
+/// around a checkpoint can be in one half alone. Deliver such a split to both again after the
+/// restore: the one that has it skips it, and the other applies it. But where only the venue has it
+/// and adjusted open orders for it
+/// ([`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust), not the
+/// default), the engine takes those orders up as adjusted and then rescales them a second time. It
+/// holds the wrong price and quantity for them until the venue next reports them.
 ///
 /// A checkpoint written before [`corporate_actions`](Self::corporate_actions) existed (0.27.0 and
 /// earlier) reads with none, though its venue half holds the venue's. If it was taken after a
@@ -60,10 +65,10 @@ use thiserror::Error;
 ///
 /// # Saving and reading it back
 /// Serialise it whole. It carries one format [`version`](Self::version) for both halves, which
-/// changes whenever either half's format does; `add_paper` refuses a checkpoint of another
-/// version. In a self-describing format such as JSON, fields a later release adds are read with
-/// defaults from an older checkpoint; a format such as bincode reads only the exact shape it
-/// wrote.
+/// changes whenever either half changes in a way that stops an older checkpoint being read;
+/// `add_paper` and `restored_checkpoint` refuse a checkpoint of another version. In a
+/// self-describing format such as JSON, fields a later release adds are read with defaults from an
+/// older checkpoint; a format such as bincode reads only the exact shape it wrote.
 ///
 /// A checkpoint whose shape a later format changed fails in the deserialiser, without saying why.
 /// In a self-describing format such as JSON, read it as a
@@ -75,7 +80,7 @@ use thiserror::Error;
 /// requires them, and are not a meaningful ranking.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct EngineCheckpoint {
-    version: u32,
+    pub(in crate::engine::state) version: u32,
     /// The venue's state at the checkpoint.
     pub venue: VenueCheckpoint,
     /// The engine's open positions on the venue's instruments at the checkpoint, in instrument
@@ -83,6 +88,9 @@ pub struct EngineCheckpoint {
     pub positions: Vec<PositionCheckpoint>,
     /// The corporate actions the engine applied to the venue's instruments, in instrument order.
     /// An instrument it applied none to is not listed.
+    ///
+    /// A release from before this field ignores it, so it restores an engine that applies each
+    /// action again, with every option at its listed strike.
     #[serde(default)]
     pub corporate_actions: Vec<CorporateActionsCheckpoint>,
 }
@@ -92,9 +100,10 @@ impl EngineCheckpoint {
     ///
     /// A release raises it whenever it raises
     /// [`SimulatedVenueSnapshot::VERSION`](rustrade_execution::exchange::mock::venue::SimulatedVenueSnapshot::VERSION)
-    /// or changes the engine half's format, so that the checkpoint's version says whether both
-    /// halves read. A checkpoint whose venue half is of another version anyway, such as one edited
-    /// by hand, is refused when the venue is restored.
+    /// or changes the engine's half so that an older one cannot be read, so that the checkpoint's
+    /// version says whether both halves read. A field added with a default does not raise it. A
+    /// checkpoint whose venue half is of another version anyway, such as one edited by hand, is
+    /// refused when the venue is restored.
     pub const VERSION: u32 = 1;
 
     /// A checkpoint of `venue`, and the engine's `positions` and `corporate_actions` at it, in this

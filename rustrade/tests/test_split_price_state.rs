@@ -27,6 +27,7 @@ use rustrade::{
                 filter::InstrumentFilter,
             },
             order::in_flight_recorder::InFlightRequestRecorder,
+            position::EngineCheckpoint,
             trading::TradingState,
         },
     },
@@ -55,6 +56,7 @@ use rustrade_data::{
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, CashFlow,
     client::mock::{MockExecutionConfig, VenueLatency},
+    exchange::mock::SimulatedVenue,
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, StrategyId},
@@ -139,7 +141,7 @@ fn split(ratio: Decimal, effective_time: Timestamp) -> EngineEvent<DataKind> {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SplitsSeen(
     Vec<(Decimal, SplitRoundingPolicy, Timestamp)>,
-    Option<(Box<SplitsSeen>, Decimal, Timestamp)>,
+    Option<(Option<Box<SplitsSeen>>, Decimal, Timestamp)>,
 );
 
 impl InstrumentDataState for SplitsSeen {
@@ -158,8 +160,8 @@ impl InstrumentDataState for SplitsSeen {
         self.0.push((ratio.get(), policy, effective_time));
     }
 
-    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.1 = Some((Box::new(before), ratio.get(), effective_time));
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp) {
+        self.1 = Some((before.map(Box::new), ratio.get(), effective_time));
     }
 }
 
@@ -182,13 +184,26 @@ impl InFlightRequestRecorder for SplitsSeen {
 /// The state of the equity, then of the option, after `actions`, checked to be the same in the
 /// engine and in a replica fed its audit.
 fn splits_seen(actions: &[EngineEvent<DataKind>]) -> [SplitsSeen; 2] {
+    splits_seen_by(None, actions).0
+}
+
+/// As [`splits_seen`], by an engine restored from `checkpoint` if there is one, with the
+/// checkpoint the engine then gives.
+fn splits_seen_by(
+    checkpoint: Option<EngineCheckpoint>,
+    actions: &[EngineEvent<DataKind>],
+) -> ([SplitsSeen; 2], EngineCheckpoint) {
     type State = EngineState<DefaultGlobalData, SplitsSeen>;
     let start = time("2026-01-14T00:00:00Z");
-    let state: State =
-        EngineStateBuilder::new(&instruments(), DefaultGlobalData, |_| SplitsSeen::default())
+    let instruments = instruments();
+    let builder =
+        EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| SplitsSeen::default())
             .time_engine_start(start)
-            .trading_state(TradingState::Disabled)
-            .build();
+            .trading_state(TradingState::Disabled);
+    let state: State = checkpoint
+        .iter()
+        .fold(builder, EngineStateBuilder::restored_checkpoint)
+        .build();
     let (tx, _rx) = mpsc_unbounded::<ExecutionRequest>();
     let mut engine = Engine::new(
         HistoricalClock::new(start),
@@ -219,7 +234,21 @@ fn splits_seen(actions: &[EngineEvent<DataKind>]) -> [SplitsSeen; 2] {
         replica.update_from_event::<(), ()>(action.clone(), &NoneOneOrMany::None);
     }
 
-    [SPY, CALL].map(|instrument| {
+    let config = MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
+            exchange: EXCHANGE,
+            balances: vec![],
+            instruments: vec![],
+        },
+        VenueLatency::ZERO,
+    );
+    let checkpoint = EngineCheckpoint::new(
+        SimulatedVenue::new(&config, Default::default()).checkpoint(),
+        engine.state.position_checkpoints(ExchangeIndex(0)),
+        engine.state.corporate_action_checkpoints(ExchangeIndex(0)),
+    );
+    let seen = [SPY, CALL].map(|instrument| {
         let seen = &engine.state.instruments.instrument_index(&instrument).data;
         let replayed = &replica
             .replica_engine_state()
@@ -228,7 +257,8 @@ fn splits_seen(actions: &[EngineEvent<DataKind>]) -> [SplitsSeen; 2] {
             .data;
         assert_eq!(seen, replayed);
         seen.clone()
-    })
+    });
+    (seen, checkpoint)
 }
 
 /// Each state is told how the engine rounds that instrument's positions, which for an option is
@@ -267,9 +297,17 @@ fn an_undone_split_gives_each_state_it_adjusted_its_own_copy_back() {
     };
     for (ratio, option_adjusted) in [(dec!(10), true), (dec!(0.1), false)] {
         let [equity, option] = splits_seen(&[split(ratio, at), undo.clone()]);
-        let undone = Some((Box::new(SplitsSeen::default()), ratio, at));
+        let undone = Some((Some(Box::default()), ratio, at));
         assert_eq!(equity.1, undone, "{ratio}");
         assert_eq!(option.1, undone.filter(|_| option_adjusted), "{ratio}");
+
+        // Restored in between, the engine has no copy to give.
+        let (_, checkpoint) = splits_seen_by(None, &[split(ratio, at)]);
+        let ([equity, option], _) = splits_seen_by(Some(checkpoint), std::slice::from_ref(&undo));
+        let undone = Some((None, ratio, at));
+        assert_eq!(equity, SplitsSeen(vec![], undone.clone()), "{ratio}");
+        let undone = undone.filter(|_| option_adjusted);
+        assert_eq!(option, SplitsSeen(vec![], undone), "{ratio}");
     }
 }
 
