@@ -604,7 +604,9 @@ impl PaperVenue {
     /// [`CorporateActionKind::UndoStockSplit`], given to both in the same way. `effective_time` is
     /// not used then, as the split's own is on record. Undo it only once the `Engine` has the
     /// fills the venue made before the split: one that reached the `Engine` after the split was
-    /// injected makes the `Engine` refuse the undo, as traded since, while the venue applies it.
+    /// injected makes the `Engine` refuse the undo, as traded since, while the venue applies it. An
+    /// `Engine` holding several positions in one instrument can part from the venue at a split too:
+    /// see the known limitation on [`SimRunner`](crate::execution::sim::SimRunner).
     ///
     /// **Known limitation under
     /// [`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust):** the
