@@ -1373,6 +1373,13 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_interval_error_gives_back_the_input_and_names_it_in_its_message() {
+        let error = "7m".parse::<CandleInterval>().unwrap_err();
+        assert_eq!(error.input(), "7m");
+        assert_eq!(error.to_string(), "invalid candle interval: \"7m\"");
+    }
+
+    #[test]
     fn candle_interval_serde_round_trips_every_variant() {
         for interval in CandleInterval::ALL {
             let json = serde_json::to_string(&interval).unwrap();
