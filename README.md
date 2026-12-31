@@ -38,7 +38,7 @@ rustrade is a collection of Rust libraries for live-trading, paper-trading, and 
 | [`rustrade-instrument`][rustrade-instrument-crate] | Exchange, instrument, and asset data structures |
 | [`rustrade-integration`][rustrade-integration-crate] | Low-level REST/WebSocket integration framework |
 | [`rustrade-pricing`][rustrade-pricing-crate] | Option pricing: American and European prices, implied volatility and Greeks |
-| [`rustrade-chart`][rustrade-chart-crate] | Interactive HTML charts of a recorded run |
+| [`rustrade-chart`][rustrade-chart-crate] | Charts of a recorded run: interactive HTML, SVG and PNG |
 
 [rustrade-crate]: https://crates.io/crates/rustrade
 [rustrade-data-crate]: https://crates.io/crates/rustrade-data

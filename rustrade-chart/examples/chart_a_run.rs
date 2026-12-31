@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
 //! Runs a moving-average crossover over made-up prices of two instruments, records the run, and
-//! writes its chart to an HTML file:
+//! writes its chart to an HTML file, or one image of the first instrument:
 //!
 //! ```text
 //! cargo run -p rustrade-chart --example chart_a_run -- run.html [bars]
+//! cargo run -p rustrade-chart --example chart_a_run -- run.svg [bars]
+//! cargo run -p rustrade-chart --example chart_a_run --features png -- run.png [bars]
 //! ```
 
 use jiff::{SignedDuration, Timestamp};
@@ -28,7 +30,7 @@ use rustrade::{
     risk::DefaultRiskManager,
     strategy::DefaultStrategy,
 };
-use rustrade_chart::{Chart, Indicator, Panel};
+use rustrade_chart::{Chart, ImageOptions, Indicator, Panel, View};
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
@@ -179,7 +181,18 @@ fn main() {
             )
             .with_candles(instrument, candles);
     }
-    std::fs::write(&path, chart.to_html().unwrap()).unwrap();
+    let view = View::Instrument(InstrumentIndex::new(0));
+    let options = ImageOptions::default();
+    let kind = std::path::Path::new(&path).extension();
+    let content = match kind.and_then(|kind| kind.to_str()) {
+        Some("svg") => chart.to_svg(view, &options).unwrap().into_bytes(),
+        #[cfg(feature = "png")]
+        Some("png") => chart.to_png(view, &options).unwrap(),
+        #[cfg(not(feature = "png"))]
+        Some("png") => panic!("a PNG needs `--features png`"),
+        _ => chart.to_html().unwrap().into_bytes(),
+    };
+    std::fs::write(&path, content).unwrap();
     println!("Wrote {path}: {} fills", recording.fills.len());
 }
 
