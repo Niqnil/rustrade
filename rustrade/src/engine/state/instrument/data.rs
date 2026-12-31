@@ -187,6 +187,12 @@ pub trait InstrumentDataState<
     /// multiplies their entry prices by `ratio` and divides their quantities by it, which can miss
     /// by the last decimal place.
     ///
+    /// Nor does that bring back a fraction of a share or contract which
+    /// [`SplitRoundingPolicy::Floor`] rounded away from one of those positions. The `Engine`
+    /// refuses to undo a split that disposed of a fraction of its own position, and that does not
+    /// cover this: two strategies with 1 share each hold 0 each after a 1-for-2 split, while the
+    /// `Engine`'s 2 shares became 1 with nothing disposed of.
+    ///
     /// # Why there is no default body
     ///
     /// Taking the whole of `before` would lose what was observed since, and doing nothing would
@@ -488,7 +494,8 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
 
     /// Takes each input back from `before`, exactly, unless a newer one has replaced it since the
     /// split. An input the split dropped, as it overflowed, is taken back too. With no `before`,
-    /// every input held came since a restore, and stays.
+    /// it changes nothing: what it holds came since a restore, or from `instrument_data_init`, and
+    /// stays.
     fn undo_split(&mut self, before: Option<Self>, _: SplitRatio, _: Timestamp) {
         let Some(before) = before else {
             return;

@@ -139,9 +139,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `restored_positions`, for code that builds the engine itself. It restores the whole of the
     engine's half, so none of it is forgotten, and refuses a checkpoint of another format version
     (`EngineStateBuildError::UnsupportedCheckpoint`).
-  - **Breaking:** `EngineCheckpoint` has a new field, `corporate_actions`, which
-    `EngineCheckpoint::new` takes as its third argument: pass what the new
-    `EngineState::corporate_action_checkpoints` returns.
+  - **Breaking:** `EngineCheckpoint` has a new field, `corporate_actions`, a list of the new
+    `CorporateActionsCheckpoint`, which `EngineCheckpoint::new` takes as its third argument: pass
+    what the new `EngineState::corporate_action_checkpoints` returns.
 - **One corporate action id used for two instruments is applied to both by a simulated venue**
   (`rustrade-execution`, #1431), as by the engine. The venue took the second split for a repeat of
   the first, so the engine held twice the shares the venue did and could not sell them. The
