@@ -319,11 +319,13 @@ mod tests {
     #[test]
     fn text_is_found_however_deep_it_is() {
         for content in [
-            "<text y=\"9\">a</text>",
-            "<g opacity=\"0.5\"><text y=\"9\">a</text></g>",
-            "<g opacity=\"0.5\"><path d=\"M1 1h7v7z\"/><g opacity=\"0.5\"><text y=\"9\">a</text></g></g>",
+            "<text>a</text>",
+            "<g opacity=\"0.5\"><text>a</text></g>",
+            "<g opacity=\"0.5\"><path d=\"M1 1h7v7z\"/><g opacity=\"0.5\"><text>a</text></g></g>",
         ] {
-            let tree = parse(&svg(content), system_fonts()).unwrap();
+            // In the family our images name last. Unnamed, it is one that may not be installed.
+            let content = content.replace("<text>", "<text y=\"9\" font-family=\"sans-serif\">");
+            let tree = parse(&svg(&content), system_fonts()).unwrap();
             assert!(has_text(tree.root()), "{content}");
         }
         let tree = parse(
