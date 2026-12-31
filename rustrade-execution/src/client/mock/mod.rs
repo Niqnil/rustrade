@@ -484,8 +484,9 @@ pub enum VenueOptionsPolicy {
 ///   estimating fill rates against other participants.
 /// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
 /// - On a feed of bars, an order sent on a bar's close reaches the venue after the next bar began,
-///   so that bar's low and high do not count for it if it rests: see
-///   [`RestingFill`]'s "Which bars count for an order".
+///   where that one begins at that close, as within a session or around the clock. So that bar's
+///   low and high do not count for it if it rests: see [`RestingFill`]'s "Which bars count for an
+///   order".
 /// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
 ///   with no delay; data replayed at the times it was recorded as received already carries the
 ///   recorder's delay, so adding to it would count that delay twice.
@@ -1033,9 +1034,10 @@ impl SessionCalendarConfig {
 ///   observation in a session that releases held orders: the first fresh one, or the next bar
 ///   under [`MarketOrderTiming::NextBar`], and fills at its price. A held limit order rests on the
 ///   book, and the first observation in a session that crosses it fills it at the order's own
-///   limit, as every resting order fills here, so a buy queued overnight gains nothing from an
-///   open below its limit. Neither fills at an opening auction's single price, which this venue
-///   does not model.
+///   limit, as every resting order fills here. The exception is a session whose first observation
+///   is a bar that opens through the limit, if the bar states its period, or is stamped in the
+///   session and is not the instrument's first: its open, the nearest this venue has to an opening
+///   auction's single price, fills the order.
 /// - **[`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) and
 ///   [`FillOrKill`](TimeInForce::FillOrKill) are refused**, since neither waits for the open.
 /// - **An amend of an order that arrived while closed is refused until its session opens**, as a

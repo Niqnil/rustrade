@@ -299,28 +299,112 @@ fn a_bar_that_began_before_the_order_arrived_still_fills_it_on_its_close() {
     );
 }
 
+/// [`minute_bar`], which does not say how long it lasted.
+fn bar_of_unknown_length(open: &str, high: &str, low: &str, close: &str) -> MarketObservation {
+    MarketObservation::new(traded(close)).with_bar(Some(MarketBar::new(
+        d(open),
+        d(high),
+        d(low),
+        d(close),
+    )))
+}
+
+/// A tick since the last bar, before the order or after it, says nothing of when a bar began.
 #[test]
-fn a_bar_of_unknown_length_is_taken_to_begin_at_the_previous_observation() {
-    let bar = || {
-        MarketObservation::new(traded("100")).with_bar(Some(MarketBar::new(
-            d("100"),
-            d("101"),
-            d("94"),
-            d("100"),
-        )))
-    };
+fn a_bar_of_unknown_length_began_where_the_last_bar_ended_whatever_ticks_came_since() {
+    let bar = || bar_of_unknown_length("100", "101", "94", "100");
+    for tick in [None, Some(20), Some(40)] {
+        for (sent, counts) in [(0, true), (30, false)] {
+            let mut venue = venue_under(RestingFill::TradeThrough);
+            let last = bar_of_unknown_length("100", "100", "100", "100");
+            assert!(observe(&mut venue, last, time(0)).is_empty());
+            let mut events: Vec<_> = tick.into_iter().map(|at| (at, false)).collect();
+            events.push((sent, true));
+            events.sort_unstable();
+            for (at, order_sent) in events {
+                advance(&mut venue, time(at));
+                if order_sent {
+                    order(&mut venue, "buy", Side::Buy, "95");
+                } else {
+                    let tick = MarketObservation::new(traded("100"));
+                    assert!(observe(&mut venue, tick, time(at)).is_empty());
+                }
+            }
 
-    // Queued after the observation at 0, so inside the bar that ends at 60.
-    let mut venue = venue_under(RestingFill::TradeThrough);
-    advance(&mut venue, time(30));
-    order(&mut venue, "buy", Side::Buy, "95");
-    assert!(observe(&mut venue, bar(), time(60)).is_empty());
-    assert_eq!(observe(&mut venue, bar(), time(120)), filled("buy", "95"));
+            let first = observe(&mut venue, bar(), time(60));
+            let expected = if counts { filled("buy", "95") } else { vec![] };
+            assert_eq!(first, expected, "sent at {sent}, tick at {tick:?}");
+            if !counts {
+                assert_eq!(observe(&mut venue, bar(), time(120)), filled("buy", "95"));
+            }
+        }
+    }
+}
 
-    // Queued at the observation at 0 itself, so before the bar began.
-    let mut venue = venue_under(RestingFill::TradeThrough);
-    order(&mut venue, "buy", Side::Buy, "95");
-    assert_eq!(observe(&mut venue, bar(), time(60)), filled("buy", "95"));
+/// Nothing says when the first bar of an instrument began, if it does not. Its close still counts.
+#[test]
+fn the_first_bar_counts_for_no_order_on_its_extreme_if_it_is_of_unknown_length() {
+    for (close, expected) in [("100", vec![]), ("94", filled("buy", "95"))] {
+        // A last trade at 0, and an order as it was seen.
+        let mut venue = venue_under(RestingFill::TradeThrough);
+        order(&mut venue, "buy", Side::Buy, "95");
+        let first = bar_of_unknown_length("100", "101", "94", close);
+        assert_eq!(observe(&mut venue, first, time(60)), expected, "{close}");
+    }
+}
+
+/// Such as one that corrects it. It began where the last one did, not where that one ended, and if
+/// it is of unknown length, however late it comes.
+#[test]
+fn a_second_bar_at_the_instant_of_the_last_counts_for_the_orders_that_one_did() {
+    type Bar = fn(&str, &str, &str, &str) -> MarketObservation;
+    for (bar, late) in [
+        (minute_bar as Bar, false),
+        (bar_of_unknown_length, false),
+        (bar_of_unknown_length, true),
+    ] {
+        for (sent, counts) in [(0, true), (30, false)] {
+            let mut venue = venue_under(RestingFill::TradeThrough);
+            assert!(observe(&mut venue, bar("100", "100", "100", "100"), time(0)).is_empty());
+            advance(&mut venue, time(sent));
+            order(&mut venue, "buy", Side::Buy, "95");
+            assert!(observe(&mut venue, bar("100", "101", "96", "100"), time(60)).is_empty());
+            if late {
+                advance(&mut venue, time(90));
+            }
+            // Twice, as a feed may correct a bar more than once.
+            assert!(observe(&mut venue, bar("100", "101", "95.5", "100"), time(60)).is_empty());
+            assert_eq!(
+                observe(&mut venue, bar("100", "101", "94", "100"), time(60)),
+                if counts { filled("buy", "95") } else { vec![] },
+                "sent at {sent}, late: {late}"
+            );
+        }
+    }
+}
+
+/// A bar labelled from inside the bar before it began where that one ended, and so did its
+/// correction.
+#[test]
+fn a_correction_of_a_bar_cut_short_begins_where_the_bar_before_it_ended() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    for (sent, counts) in [(60 * 60, true), (60 * 60 + 1, false)] {
+        let mut venue = venue_under(RestingFill::TradeThrough);
+        let first = bar_lasting(HOUR, ["100", "100", "100", "100"]);
+        assert!(observe(&mut venue, first, time(60 * 60)).is_empty());
+        advance(&mut venue, time(sent));
+        order(&mut venue, "buy", Side::Buy, "95");
+        // Half an hour later, labelled an hour.
+        let end = time(90 * 60);
+        let short = bar_lasting(HOUR, ["100", "101", "96", "100"]);
+        assert!(observe(&mut venue, short, end).is_empty());
+        let corrected = bar_lasting(HOUR, ["100", "101", "94", "100"]);
+        assert_eq!(
+            observe(&mut venue, corrected, end),
+            if counts { filled("buy", "95") } else { vec![] },
+            "sent at {sent}"
+        );
+    }
 }
 
 #[test]
@@ -511,6 +595,141 @@ fn an_order_placed_during_the_session_first_bar_is_not_filled_at_its_open() {
         filled("during", "95"),
         "the open traded before it arrived; the close, after, fills it at its limit"
     );
+}
+
+/// A bar of `open`, `high`, `low` and `close` lasting `period`, with its close as the last trade.
+fn bar_lasting(period: Duration, [open, high, low, close]: [&str; 4]) -> MarketObservation {
+    MarketObservation::new(traded(close)).with_bar(Some(
+        MarketBar::new(d(open), d(high), d(low), d(close)).with_period(period),
+    ))
+}
+
+/// What a buy at 95 and a sell at 105, sent at `sent`, fill at in `bar`, observed at `end` after a
+/// bar as long that ended at Tuesday's close.
+fn fills_in(
+    venue: &mut SimulatedVenue,
+    period: Duration,
+    sent: &str,
+    bar: [&str; 4],
+    end: &str,
+) -> Vec<(String, Decimal)> {
+    let last = bar_lasting(period, ["100", "100", "100", "100"]);
+    assert!(observe(venue, last, at(TUE_CLOSE)).is_empty());
+    advance(venue, at(sent));
+    order(venue, "buy", Side::Buy, "95");
+    order(venue, "sell", Side::Sell, "105");
+    observe(venue, bar_lasting(period, bar), at(end))
+}
+
+/// A daily bar is a day long by its label, so it begins at the close before, and all it holds
+/// traded in its session.
+#[test]
+fn a_daily_bar_counts_for_an_order_sent_before_its_session_opened() {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const WED_CLOSE: &str = "2023-11-15T21:00:00Z";
+    let both = [filled("buy", "95"), filled("sell", "105")].concat();
+    let reaches_both = ["100", "106", "94", "100"];
+    for when_closed in [ClosedSessionPolicy::Off, ClosedSessionPolicy::Hold] {
+        for (sent, bar, expected) in [
+            (TUE_CLOSE, reaches_both, both.clone()),
+            // Sent on the close, and there after its latency.
+            ("2023-11-14T21:00:00.05Z", reaches_both, both.clone()),
+            ("2023-11-15T02:00:00Z", reaches_both, both.clone()),
+            (WED_OPEN, reaches_both, both.clone()),
+            // The low and the high may have traded before it, and the close did not reach it.
+            ("2023-11-15T14:30:01Z", reaches_both, vec![]),
+            // Opened through, it fills at the open.
+            (
+                "2023-11-15T02:00:00Z",
+                ["90", "101", "89", "100"],
+                filled("buy", "90"),
+            ),
+            (
+                "2023-11-15T02:00:00Z",
+                ["110", "111", "99", "100"],
+                filled("sell", "110"),
+            ),
+        ] {
+            let mut venue =
+                session_venue_when_closed(RestingFill::TradeThrough, TUE_LAST_MINUTE, when_closed);
+            assert_eq!(
+                fills_in(&mut venue, DAY, sent, bar, WED_CLOSE),
+                expected,
+                "{when_closed:?}, sent {sent}, {bar:?}"
+            );
+        }
+    }
+
+    // With no calendar, the bar is taken to trade all day.
+    for (sent, expected) in [(TUE_CLOSE, both), ("2023-11-15T02:00:00Z", vec![])] {
+        let config = spot_config("10", "10000", FeeModelConfig::default());
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        assert_eq!(
+            fills_in(&mut venue, DAY, sent, reaches_both, WED_CLOSE),
+            expected,
+            "no calendar, sent {sent}"
+        );
+    }
+}
+
+/// Stamped after the session, it does not say that it holds its open, so an order it opens through
+/// fills at its own limit.
+#[test]
+fn a_bar_of_unknown_length_opens_a_session_only_if_stamped_in_it() {
+    // Midnight in New York, after Wednesday's session.
+    const WED_MIDNIGHT: &str = "2023-11-16T05:00:00Z";
+    for when_closed in [ClosedSessionPolicy::Off, ClosedSessionPolicy::Hold] {
+        for (end, price) in [("2023-11-15T21:00:00Z", "90"), (WED_MIDNIGHT, "95")] {
+            let mut venue =
+                session_venue_when_closed(RestingFill::TradeThrough, TUE_LAST_MINUTE, when_closed);
+            let last = bar_of_unknown_length("100", "100", "100", "100");
+            assert!(observe(&mut venue, last, at(TUE_CLOSE)).is_empty());
+            advance(&mut venue, at("2023-11-15T02:00:00Z"));
+            order(&mut venue, "buy", Side::Buy, "95");
+            let bar = bar_of_unknown_length("90", "101", "89", "100");
+            assert_eq!(
+                observe(&mut venue, bar, at(end)),
+                filled("buy", price),
+                "{when_closed:?}, stamped {end}"
+            );
+        }
+    }
+}
+
+/// An hourly bar over the open is labelled from before it.
+#[test]
+fn a_bar_over_the_open_counts_for_an_order_sent_before_it() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    for (sent, expected) in [
+        ("2023-11-15T14:15:00Z", filled("buy", "95")),
+        ("2023-11-15T14:45:00Z", vec![]),
+    ] {
+        let mut venue = session_venue(RestingFill::TradeThrough, TUE_LAST_MINUTE);
+        let bar = ["100", "101", "94", "100"];
+        assert_eq!(
+            fills_in(&mut venue, HOUR, sent, bar, "2023-11-15T15:00:00Z"),
+            expected,
+            "sent {sent}"
+        );
+    }
+}
+
+/// A bar of several sessions begins at the first of them, not at each.
+#[test]
+fn a_bar_of_several_sessions_does_not_count_for_an_order_sent_between_them() {
+    const TWO_DAYS: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+    for (sent, expected) in [
+        ("2023-11-15T02:00:00Z", filled("buy", "95")),
+        ("2023-11-16T02:00:00Z", vec![]),
+    ] {
+        let mut venue = session_venue(RestingFill::TradeThrough, TUE_LAST_MINUTE);
+        let bar = ["100", "101", "94", "100"];
+        assert_eq!(
+            fills_in(&mut venue, TWO_DAYS, sent, bar, "2023-11-16T21:00:00Z"),
+            expected,
+            "sent {sent}"
+        );
+    }
 }
 
 #[test]

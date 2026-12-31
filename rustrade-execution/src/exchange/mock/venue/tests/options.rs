@@ -3416,7 +3416,7 @@ fn a_resting_call_sale_filled_after_a_buy_in_one_bar_reports_the_shares_it_gives
     rest(&mut venue, Side::Sell, "3", "closes");
     assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
 
-    let bar = MarketBar::new(d("2"), d("4"), d("0.5"), d("2"));
+    let bar = MarketBar::new(d("2"), d("4"), d("0.5"), d("2")).with_period(Duration::from_secs(1));
     let events = venue.apply_market(
         &option_name(),
         MarketObservation::new(traded("2")).with_bar(Some(bar)),

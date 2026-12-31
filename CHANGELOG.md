@@ -103,6 +103,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A simulated venue dates a bar one way for every order waiting for it** (`rustrade-execution`,
+  #1411), as it did for held ones only. A bar's low and high fill a resting limit order only if the
+  bar began once the order was queued, and that was misjudged. **Results of some backtests change:**
+  - With a session calendar, a daily bar now counts for a limit order sent overnight, or sent on
+    the close before and delayed by the venue's latency. It was taken to begin at that close, so
+    such an order missed the whole next day but for its close. One that the day opens through fills
+    at the open. The same goes for any bar labelled from before its session, such as an hourly one
+    over a 09:30 open.
+  - A bar with no period no longer fills an order from a price that traded before it was sent, where
+    a tick came between the order and the bar. It begins where the last bar ended, whatever ticks
+    came since, so the first such bar's low and high count for no resting order.
+  - Nor does a correction of the last bar, observed at the same instant, for an order that arrived
+    partway through it. It begins where that bar did, not where it ended.
+
+  The historical clients and streams in `rustrade-data` state each candle's period.
 - **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,
   #1421): one of an equity listed beside another on the same pair, where nothing says which of the
   two the pair's options are written on. The venue applied it, so its balances, orders, option

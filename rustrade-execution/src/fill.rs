@@ -850,11 +850,26 @@ pub enum PostOnlyCrossing {
 /// bar's close, which traded after it arrived, and against the low and high of the bars after it.
 ///
 /// With [`VenueLatency`](crate::client::mock::VenueLatency) above zero, that includes an order
-/// sent on a bar's close: it reaches the venue just after the next bar began, so the next bar
-/// tests it on its close alone, and its low and high count from the bar after that. A strategy
+/// sent on a bar's close where the next bar begins at that close, as within a session or around the
+/// clock: it reaches the venue just after the next bar began, so the next bar tests it on its close
+/// alone, and its low and high count from the bar after that. A strategy
 /// that rests limit orders in reaction to bars sees that one-bar delay on a feed of bars. It
 /// errs towards fewer fills: live, such an order misses only what traded in the first moments of
 /// the next bar, before it arrived.
+///
+/// [`NextBarPrice::Open`]'s `# When a bar began` says when that is. So where the instrument has a
+/// session calendar, the next day's bar counts for an order sent on a daily close, latency
+/// included, or overnight. Without one it counts only for an order there by the instant its period
+/// says it began: from one trading day to the next, the close before if bars are stamped at the
+/// close. Give the calendar the hours the bars cover: if a bar holds trading from before its
+/// session, as on a feed of extended hours, an order sent before the open can fill from a price
+/// that traded before it was sent.
+///
+/// A resting order is judged by the same instant as a market order held for the bar, with two
+/// differences. Under [`NextBarPrice::Open`], a held order still trades at the open if it arrived
+/// up to [`next_bar_grace`](crate::client::mock::MockExecutionConfig::next_bar_grace) after it. And
+/// where nothing says when a bar began, as for an instrument's first one if it states no period, a
+/// held order is taken as on time, while the bar's low and high count for no resting order.
 ///
 /// # A feed of more than one timeframe
 /// A bar repeats the trades, or the finer bars, that it was built from. So a bar that says its
