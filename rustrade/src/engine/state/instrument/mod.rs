@@ -96,17 +96,17 @@ pub struct InstrumentStates<
 /// partially-applied split is impossible. Both the live
 /// handler and the audit replica build the plan from the same single-sourced pass, so they reach the
 /// identical accept/reject decision and identical committed values.
-pub(crate) struct SplitPlan {
+pub(crate) struct SplitPlan<InstrumentData> {
     /// Pre-computed rescale for every open position on the splitting equity, in position-map order.
     pub(crate) equity_positions: Vec<(PositionId, PreparedSplit)>,
     /// Every order the splitting equity tracks, rescaled (see "After a split" on
     /// [`TrackedOrder`](crate::engine::state::order::TrackedOrder)).
     pub(crate) equity_orders: PreparedOrdersSplit<ExchangeIndex, InstrumentIndex>,
     /// What the splitting equity records of the split, for it to be undone.
-    pub(crate) equity_record: LastSplit,
+    pub(crate) equity_record: LastSplit<InstrumentData>,
     /// One entry per registered option on the underlying (held OR unheld) for a **standard** split;
     /// empty for a non-standard split (which touches no option state).
-    pub(crate) options: Vec<OptionSplitPlan>,
+    pub(crate) options: Vec<OptionSplitPlan<InstrumentData>>,
     /// Registered options on the underlying that already carry this action's `id` in their own
     /// `corporate_actions_processed` set, and are therefore **excluded** from `options` — this
     /// action already adjusted them, so re-adjusting would double-divide the strike.
@@ -118,7 +118,7 @@ pub(crate) struct SplitPlan {
 
 /// The pre-computed standard-split adjustment for a single option instrument on the splitting
 /// underlying: its checked post-split strike plus a [`PreparedSplit`] for each held position.
-pub(crate) struct OptionSplitPlan {
+pub(crate) struct OptionSplitPlan<InstrumentData> {
     /// The option instrument to adjust in place.
     pub(crate) key: InstrumentIndex,
     /// `strike ÷ ratio`, pre-checked for `Decimal` overflow. Applied to the option whether it is
@@ -130,7 +130,7 @@ pub(crate) struct OptionSplitPlan {
     /// Every order this option tracks, rescaled: contracts × ratio, premium ÷ ratio.
     pub(crate) orders: PreparedOrdersSplit<ExchangeIndex, InstrumentIndex>,
     /// What this option records of the split, for it to be undone.
-    pub(crate) record: LastSplit,
+    pub(crate) record: LastSplit<InstrumentData>,
 }
 
 impl<InstrumentData> InstrumentStates<InstrumentData> {
@@ -298,7 +298,10 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         policy: SplitRoundingPolicy,
         effective_time: Timestamp,
         adjust_options_in_place: bool,
-    ) -> Result<SplitPlan, UnsupportedCorporateActionReason> {
+    ) -> Result<SplitPlan<InstrumentData>, UnsupportedCorporateActionReason>
+    where
+        InstrumentData: Clone,
+    {
         let equity_state = self.target;
 
         // The underlying identity every option scan below (and the handler's non-standard signal)
@@ -1199,8 +1202,12 @@ pub struct InstrumentState<
     ///
     /// `None` too in a state restored from a snapshot taken before this field existed, so a split
     /// applied before that cannot be undone, though it is still not applied twice.
-    #[serde(default)]
-    pub last_split: Option<LastSplit>,
+    ///
+    /// Boxed, as most instruments never split.
+    // Named, as a bare `default` would require `InstrumentData: Default` to deserialise this
+    // struct.
+    #[serde(default = "Option::default")]
+    pub last_split: Option<Box<LastSplit<InstrumentData>>>,
 
     /// Maps `ClientOrderId` → `PositionId` for hedging-mode fill routing.
     ///

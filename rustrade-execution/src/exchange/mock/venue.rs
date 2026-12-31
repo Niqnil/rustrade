@@ -3018,7 +3018,7 @@ impl SimulatedVenue {
     ) -> Trade<AssetNameExchange, InstrumentNameExchange> {
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(instrument),
+            id: self.trade_id_for_fill(instrument),
             order_id,
             instrument: instrument.clone(),
             strategy: StrategyId::unknown(),
@@ -5994,7 +5994,7 @@ impl SimulatedVenue {
         self.record_fill(terms, &order.key.instrument, order.side, fill);
 
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(&order.key.instrument),
+            id: self.trade_id_for_fill(&order.key.instrument),
             order_id: order.state.id.or_client_id(&order.key.cid),
             instrument: order.key.instrument.clone(),
             strategy: order.key.strategy.clone(),
@@ -9853,7 +9853,7 @@ impl SimulatedVenue {
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(&request.key.instrument),
+            id: self.trade_id_for_fill(&request.key.instrument),
             order_id: order_id.clone(),
             instrument: request.key.instrument.clone(),
             strategy: request.key.strategy.clone(),
@@ -11111,7 +11111,7 @@ impl SimulatedVenue {
     ///
     /// Every trade of `instrument` passes here, so this is also where a split that adjusted it is
     /// marked as one that can no longer be undone.
-    fn trade_id_sequence_fetch_add(&mut self, instrument: &InstrumentNameExchange) -> TradeId {
+    fn trade_id_for_fill(&mut self, instrument: &InstrumentNameExchange) -> TradeId {
         self.actions.note_trade(instrument);
         let sequence = self.trade_sequence;
         self.trade_sequence += 1;

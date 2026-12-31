@@ -595,7 +595,7 @@ impl SimulatedVenue {
         position: Option<NetPosition>,
     ) -> Option<Decimal> {
         let InstrumentKind::Option(contract) = &self.instruments[option].kind else {
-            unreachable!("options_on lists only options");
+            unreachable!("a split adjusts only options, and a restore checks it");
         };
         let short = position.filter(|position| position.quantity.is_sign_negative());
         let (OptionKind::Put, Some(position)) = (contract.kind, short) else {

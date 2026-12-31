@@ -298,7 +298,8 @@ pub enum VenueRestoreError {
     #[error("venue snapshot lists {0} twice")]
     DuplicateAsset(AssetNameExchange),
 
-    /// The snapshot records a strike a split restated for an instrument that is not an option.
+    /// The snapshot records a strike a split restated, or an option a split adjusted, for an
+    /// instrument that is not an option.
     /// A snapshot the venue wrote never does.
     #[error("venue snapshot records a restated strike for {0}, which is not an option")]
     RestatedStrikeOfNonOption(InstrumentNameExchange),
@@ -551,8 +552,8 @@ impl SimulatedVenue {
     ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
     ///   lists one instrument or asset twice in a list that holds each once.
-    /// - [`VenueRestoreError::RestatedStrikeOfNonOption`] if it records a restated strike for an
-    ///   instrument that is not an option.
+    /// - [`VenueRestoreError::RestatedStrikeOfNonOption`] if it records a restated strike, or a
+    ///   split's adjustment, for an instrument that is not an option.
     /// - [`VenueRestoreError::OptionShortUnsecurable`] if it holds a short cash-settled call.
     /// - [`VenueRestoreError::OptionCollateralNotHeld`] if its balances do not hold the collateral
     ///   its short options secure.
@@ -658,6 +659,16 @@ impl SimulatedVenue {
                 return Err(VenueRestoreError::RestatedStrikeOfNonOption(option.clone()));
             };
             contract.strike = *strike;
+        }
+        // An undo puts back the strike and the collateral of each.
+        let adjusted = snapshot
+            .corporate_actions_by_instrument
+            .iter()
+            .flat_map(|(_, applied)| applied.options());
+        for option in adjusted {
+            if !matches!(instruments[option].kind, InstrumentKind::Option(_)) {
+                return Err(VenueRestoreError::RestatedStrikeOfNonOption(option.clone()));
+            }
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))

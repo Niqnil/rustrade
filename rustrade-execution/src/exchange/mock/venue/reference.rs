@@ -124,22 +124,26 @@ impl ReferenceInputs {
         })
     }
 
-    /// Takes back a split that [`rescaled`](Self::rescaled) `before` to `after`, keeping what was
-    /// recorded since, which no split restated.
-    pub(super) fn undo_split(&mut self, before: Self, after: &Self) {
-        if self.reported == after.reported {
+    /// The reference the feed last reported.
+    pub(super) fn reported(&self) -> Option<VenueReferencePrice> {
+        self.reported
+    }
+
+    /// Takes back a split that [`rescaled`](Self::rescaled) `before`, leaving `reported` as the
+    /// feed's reference, and keeps what was recorded since, which no split restated.
+    pub(super) fn undo_split(&mut self, before: Self, reported: Option<VenueReferencePrice>) {
+        if self.reported == reported {
             self.reported = before.reported;
         }
         // A feed that reports a reference keeps no trades.
         let Some((oldest, _)) = self.trades.front().copied() else {
             return;
         };
-        let since = self
-            .trades
-            .iter()
-            .filter(|trade| !after.trades.contains(trade));
-        // What the window forgot since stays forgotten.
-        let kept = before.trades.iter().filter(|(at, _)| *at >= oldest);
+        // The window forgets every trade of an instant together, so it still holds the trades from
+        // before the split of the oldest instant it holds and later, ahead of those since.
+        let forgotten = before.trades.partition_point(|(at, _)| *at < oldest);
+        let kept = before.trades.range(forgotten..);
+        let since = self.trades.range(kept.len()..);
         self.trades = kept.chain(since).copied().collect();
         self.sum = self
             .trades
@@ -267,14 +271,28 @@ mod tests {
         let mut inputs = after.clone();
         inputs.record_trade(at(305), dec!(120), window);
 
-        inputs.undo_split(before.clone(), &after);
+        inputs.undo_split(before.clone(), after.reported);
 
         assert_eq!(inputs.trades, [(at(10), dec!(110)), (at(305), dec!(120))]);
         assert_eq!(inputs.sum, Some(dec!(230)));
 
         let mut nothing_since = after.clone();
-        nothing_since.undo_split(before.clone(), &after);
+        nothing_since.undo_split(before.clone(), after.reported);
         assert_eq!(nothing_since, before);
+
+        // Told from the split's own trades by when it was recorded, not by its time and price.
+        let mut alike = after.clone();
+        alike.record_trade(at(10), dec!(11), window);
+        alike.undo_split(before.clone(), after.reported);
+        assert_eq!(
+            alike.trades,
+            [(at(0), dec!(100)), (at(10), dec!(110)), (at(10), dec!(11))]
+        );
+
+        let mut all_forgotten = after.clone();
+        all_forgotten.record_trade(at(400), dec!(120), window);
+        all_forgotten.undo_split(before, after.reported);
+        assert_eq!(all_forgotten.trades, [(at(400), dec!(120))]);
     }
 
     #[test]
@@ -286,12 +304,12 @@ mod tests {
         assert_eq!(after.reported, price(dec!(10)));
 
         let mut unreported = after.clone();
-        unreported.undo_split(before.clone(), &after);
+        unreported.undo_split(before.clone(), after.reported);
         assert_eq!(unreported.reported, before.reported);
 
         let mut reported = after.clone();
         reported.report(VenueReferencePrice::Price(dec!(101)));
-        reported.undo_split(before, &after);
+        reported.undo_split(before, after.reported);
         assert_eq!(reported.reported, price(dec!(101)));
     }
 

@@ -52,8 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders or market from before it. Either refuses once the equity or an option on it has traded
   since, as such a fill is on the market's own scale: see `EngineEvent::CorporateAction`. A
   backtest whose venue refuses ends with an error. `EngineOutput::SplitUndone` reports an undone
-  split, and `SplitRatio::inverse` is new. `SplitHistory::from_actions` refuses an action that
-  undoes one.
+  split. `SplitHistory::from_actions` refuses an action that undoes one.
+  - **Breaking:** `InstrumentDataState` has a new required method,
+    `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
+    also takes the state. `before` is the state as it was just before the split, which the engine
+    and the venue's feed keep until the next split or the undo. To migrate, take from `before` each
+    value nothing has replaced since the split, and keep the rest. A state that wraps
+    `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One whose
+    `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
+    `Clone`.
 
 ### Changed
 

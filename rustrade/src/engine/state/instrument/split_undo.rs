@@ -2,7 +2,9 @@
 //!
 //! A split is recorded as it is applied, with what it changed as it was before: see [`LastSplit`].
 //! The action [`CorporateActionKind::UndoStockSplit`] then puts that back rather than working it
-//! out, because dividing a strike by 3 and multiplying it by 3 again need not give the strike.
+//! out, because dividing a strike by 3 and multiplying it by 3 again need not give the strike. The
+//! held market is put back by the instrument's own data state, from a copy of itself taken before
+//! the split: see [`InstrumentDataState::undo_split`].
 //!
 //! [`CorporateActionKind::UndoStockSplit`]:
 //! rustrade_instrument::corporate_action::CorporateActionKind::UndoStockSplit
@@ -18,14 +20,15 @@ use crate::engine::{
         instrument::{
             InstrumentState, InstrumentStates, SplitEligibleTarget, data::InstrumentDataState,
         },
-        order::{split::PreparedOrdersSplit, terms::OrderTerms},
-        position::{Position, PreparedSplit, SplitError, SplitRoundingPolicy},
+        order::split::{OrderBeforeSplit, PreparedOrdersSplit},
+        position::{Position, PreparedSplit, SplitError},
     },
 };
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use rustrade_execution::order::id::{ClientOrderId, PositionId};
+use rustrade_execution::order::id::PositionId;
 use rustrade_instrument::{
+    Side,
     corporate_action::SplitRatio,
     exchange::ExchangeIndex,
     instrument::{InstrumentIndex, kind::InstrumentKind},
@@ -39,7 +42,7 @@ use smol_str::SmolStr;
 /// [`UndoStockSplit`](rustrade_instrument::corporate_action::CorporateActionKind::UndoStockSplit)
 /// can put it back. The next split replaces it, so only the last one can be undone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct LastSplit {
+pub struct LastSplit<InstrumentData> {
     id: SmolStr,
     ratio: SplitRatio,
     effective_time: Timestamp,
@@ -51,39 +54,52 @@ pub struct LastSplit {
     strike: Option<Decimal>,
     /// The positions held through the split, in position-map order.
     positions: Vec<HeldThroughSplit>,
-    /// The orders tracked through the split, with their terms before it.
-    orders: Vec<(ClientOrderId, OrderTerms)>,
+    /// The orders tracked through the split, as they were before it, by client order id.
+    orders: Vec<OrderBeforeSplit>,
+    /// The instrument's data state before the split.
+    data: InstrumentData,
 }
 
 /// A position a split rescaled.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct HeldThroughSplit {
     id: PositionId,
+    side: Side,
     quantity_before: Decimal,
     quantity_max_before: Decimal,
     price_entry_before: Decimal,
     quantity_after: Decimal,
+    price_entry_after: Decimal,
 }
 
-impl LastSplit {
+impl<InstrumentData> LastSplit<InstrumentData> {
     /// The record of the split `id` on `state`, whose positions `positions` rescales, taken before
     /// it is applied.
-    pub(super) fn new<InstrumentData>(
+    pub(super) fn new(
         id: SmolStr,
         ratio: SplitRatio,
         effective_time: Timestamp,
         state: &InstrumentState<InstrumentData>,
         positions: &[(PositionId, PreparedSplit)],
-    ) -> Self {
+    ) -> Self
+    where
+        InstrumentData: Clone,
+    {
         let held = |(id, prepared): &(PositionId, PreparedSplit)| {
-            let position = state.position.positions.get(id)?;
-            Some(HeldThroughSplit {
+            let Some(position) = state.position.positions.get(id) else {
+                unreachable!(
+                    "a split prepared position {id:?}, which its instrument does not hold"
+                );
+            };
+            HeldThroughSplit {
                 id: id.clone(),
+                side: position.side,
                 quantity_before: position.quantity_abs,
                 quantity_max_before: position.quantity_abs_max,
                 price_entry_before: position.price_entry_average,
                 quantity_after: prepared.quantity_abs(),
-            })
+                price_entry_after: prepared.price_entry_average(),
+            }
         };
         Self {
             id,
@@ -97,12 +113,9 @@ impl LastSplit {
                 InstrumentKind::Option(contract) => Some(contract.strike),
                 _ => None,
             },
-            positions: positions.iter().filter_map(held).collect(),
-            orders: state
-                .orders
-                .iter()
-                .map(|(cid, order)| (cid.clone(), OrderTerms::of(order)))
-                .collect(),
+            positions: positions.iter().map(held).collect(),
+            orders: state.orders.before_split(),
+            data: state.data.clone(),
         }
     }
 
@@ -127,16 +140,19 @@ impl LastSplit {
         self.traded = true;
     }
 
-    /// Whether `state` still holds the positions the split left, in the sizes it left them.
+    /// Whether `state` still holds the positions the split left, as it left them.
     ///
     /// [`traded`](Self::traded) misses what moves a position other than by a fill, such as an
-    /// expiry the engine settles.
-    fn still_held<InstrumentData>(&self, state: &InstrumentState<InstrumentData>) -> bool {
+    /// expiry the engine settles, or a correction by the state's owner.
+    fn still_held(&self, state: &InstrumentState<InstrumentData>) -> bool {
         let held = &state.position.positions;
         held.len() == self.positions.len()
             && self.positions.iter().all(|before| {
-                held.get(&before.id)
-                    .is_some_and(|position| position.quantity_abs == before.quantity_after)
+                held.get(&before.id).is_some_and(|position| {
+                    position.side == before.side
+                        && position.quantity_abs == before.quantity_after
+                        && position.price_entry_average == before.price_entry_after
+                })
             })
     }
 }
@@ -148,9 +164,6 @@ pub(crate) struct SplitUndoPlan {
     pub(crate) undone: SmolStr,
     /// The ratio it was applied with.
     pub(crate) ratio: SplitRatio,
-    /// `ratio`'s inverse, which takes the held market back.
-    inverse: SplitRatio,
-    effective_time: Timestamp,
     /// The equity, then each option the split adjusted.
     legs: Vec<SplitUndoLeg>,
 }
@@ -191,10 +204,6 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
             return Err(UnsupportedCorporateActionReason::SplitNotApplied);
         }
         let last = undoable(equity, undone)?;
-        let inverse = last
-            .ratio
-            .inverse()
-            .ok_or(UnsupportedCorporateActionReason::ArithmeticOverflow)?;
 
         let underlying = &equity.instrument.underlying;
         let options = self.states.0.values().filter(|state| {
@@ -211,8 +220,6 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         Ok(SplitUndoPlan {
             undone: undone.clone(),
             ratio: last.ratio,
-            inverse,
-            effective_time: last.effective_time,
             legs,
         })
     }
@@ -222,10 +229,10 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
 fn undoable<'a, InstrumentData>(
     state: &'a InstrumentState<InstrumentData>,
     undone: &SmolStr,
-) -> Result<&'a LastSplit, UnsupportedCorporateActionReason> {
+) -> Result<&'a LastSplit<InstrumentData>, UnsupportedCorporateActionReason> {
     let last = state
         .last_split
-        .as_ref()
+        .as_deref()
         .filter(|last| last.id == *undone)
         .ok_or(UnsupportedCorporateActionReason::SplitNotLast)?;
     if last.fraction_disposed {
@@ -239,7 +246,7 @@ fn undoable<'a, InstrumentData>(
 
 fn undo_leg<InstrumentData>(
     state: &InstrumentState<InstrumentData>,
-    last: &LastSplit,
+    last: &LastSplit<InstrumentData>,
 ) -> Result<SplitUndoLeg, UnsupportedCorporateActionReason> {
     let orders = state
         .orders
@@ -277,22 +284,30 @@ where
         let SplitUndoPlan {
             undone: _,
             ratio,
-            inverse,
-            effective_time,
             legs,
         } = plan;
         legs.into_iter()
             .map(|leg| {
                 let state = self.instrument_index_mut(&leg.key);
-                if let (InstrumentKind::Option(contract), Some(strike)) =
-                    (&mut state.instrument.kind, leg.strike)
-                {
-                    contract.strike = strike;
+                let Some(last) = state.last_split.take() else {
+                    unreachable!(
+                        "the plan undoes the split recorded on {:?}, which records none (id={id})",
+                        leg.key
+                    );
+                };
+                match (&mut state.instrument.kind, leg.strike) {
+                    (InstrumentKind::Option(contract), Some(strike)) => contract.strike = strike,
+                    (InstrumentKind::Option(_), None) | (_, Some(_)) => unreachable!(
+                        "a split records a strike for an option and for nothing else, unlike on \
+                         {:?} (id={id}, ratio={ratio})",
+                        leg.key
+                    ),
+                    (_, None) => {}
                 }
                 let orders = state.orders.commit_split(leg.orders);
                 state
                     .data
-                    .apply_split(inverse, SplitRoundingPolicy::Fractional, effective_time);
+                    .undo_split(last.data, last.ratio, last.effective_time);
                 let price = state.data.price();
                 let mut pnl_overflowed = Vec::new();
                 for (position_id, prepared) in leg.positions {
@@ -313,7 +328,6 @@ where
                         pnl_overflowed.push(position_id);
                     }
                 }
-                state.last_split = None;
                 state.corporate_actions_processed.insert(id.clone());
                 UndoneLeg {
                     instrument: leg.key,

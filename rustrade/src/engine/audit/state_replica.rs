@@ -580,7 +580,7 @@ where
                         // let the replica double-divide a strike the live engine skipped. Written
                         // before the unheld early-out, exactly as the live handler does.
                         option_state.corporate_actions_processed.insert(id.clone());
-                        option_state.last_split = Some(opt_plan.record);
+                        option_state.last_split = Some(Box::new(opt_plan.record));
 
                         // Rescale the option's tracked orders, held or unheld (mirrors the live
                         // handler, which does so before its unheld early-out).
@@ -629,7 +629,7 @@ where
                     .instruments
                     .instrument_index_mut(&instrument);
                 instrument_state.corporate_actions_processed.insert(id);
-                instrument_state.last_split = Some(split_plan.equity_record);
+                instrument_state.last_split = Some(Box::new(split_plan.equity_record));
             }
         }
     }

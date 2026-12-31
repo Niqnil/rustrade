@@ -48,17 +48,6 @@ impl SplitRatio {
     pub const fn get(self) -> Decimal {
         self.0
     }
-
-    /// The ratio that takes a price or a size back across this split, `1 / self`, or `None` where
-    /// that does not fit a [`Decimal`] or rounds to zero.
-    ///
-    /// Rounded to [`Decimal`]'s 28 significant digits, so the inverse of 3 does not take a value
-    /// back exactly. Good enough for a market price held only until the next one; restore what an
-    /// account holds from what it was.
-    #[must_use]
-    pub fn inverse(self) -> Option<Self> {
-        Decimal::ONE.checked_div(self.0).and_then(Self::new)
-    }
 }
 
 impl From<SplitRatio> for Decimal {
@@ -495,23 +484,6 @@ mod tests {
                 d(shares)
             );
         }
-    }
-
-    #[test]
-    fn the_inverse_of_a_ratio_takes_a_price_back() {
-        let ratio = |value: Decimal| SplitRatio::new(value).unwrap();
-        let inverse = ratio(Decimal::from(4)).inverse().unwrap();
-        assert_eq!(inverse.get(), Decimal::new(25, 2));
-        assert_eq!(
-            Decimal::from(25) / inverse.get(),
-            Decimal::from(25) * Decimal::from(4)
-        );
-        // Below the smallest `Decimal`, where a ratio of zero would be left.
-        assert_eq!(ratio(Decimal::MAX).inverse(), None);
-        // Above the largest one.
-        assert_eq!(ratio(Decimal::new(1, 28)).inverse().map(SplitRatio::get), {
-            Decimal::ONE.checked_div(Decimal::new(1, 28))
-        });
     }
 
     #[test]

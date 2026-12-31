@@ -40,6 +40,17 @@ use thiserror::Error;
 /// venue opens its account stream with a snapshot listing its open orders, which the engine takes
 /// up as it does on any connect. Statistics and tear sheets start afresh from the restore.
 ///
+/// # After a split
+/// **Known limitation:** the engine's half does not say which corporate actions the engine applied,
+/// while the venue's half does for the venue. So in an engine restored from a checkpoint taken
+/// after a split:
+/// - an option the split adjusted has the strike of the instrument the engine is built with, while
+///   the venue restores the adjusted one. Build the engine with the option at the adjusted strike;
+/// - the same split, delivered again, is applied again, though the venue skips it. Do not deliver
+///   one from before the checkpoint;
+/// - the split cannot be undone, though the venue would undo it: the engine refuses, with
+///   [`SplitNotApplied`](crate::engine::UnsupportedCorporateActionReason::SplitNotApplied).
+///
 /// # Saving and reading it back
 /// Serialise it whole. It carries one format [`version`](Self::version) for both halves, which
 /// changes whenever either half's format does; `add_paper` refuses a checkpoint of another

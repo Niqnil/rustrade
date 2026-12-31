@@ -1455,7 +1455,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         instrument_state
             .corporate_actions_processed
             .insert(id.clone());
-        instrument_state.last_split = Some(split_plan.equity_record);
+        instrument_state.last_split = Some(Box::new(split_plan.equity_record));
 
         outputs
     }
@@ -1472,11 +1472,18 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     {
         let (undone, ratio) = (plan.undone.clone(), plan.ratio);
         let legs = self.state.instruments.commit_split_undo(id, plan);
-        let mut options = Vec::with_capacity(legs.len().saturating_sub(1));
+        // First, so that the orders listed after it read as put back, not as split.
+        outputs.push(EngineOutput::SplitUndone {
+            instrument: *key,
+            id: undone,
+            ratio,
+            options: legs
+                .iter()
+                .map(|leg| leg.instrument)
+                .filter(|instrument| instrument != key)
+                .collect(),
+        });
         for leg in legs {
-            if leg.instrument != *key {
-                options.push(leg.instrument);
-            }
             for position_id in leg.pnl_overflowed {
                 warn!(
                     %id,
@@ -1493,12 +1500,6 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 });
             }
         }
-        outputs.push(EngineOutput::SplitUndone {
-            instrument: *key,
-            id: undone,
-            ratio,
-            options,
-        });
     }
 
     /// Commit the **standard**-split option leg: adjust every registered option on the splitting
@@ -1529,7 +1530,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         id: &SmolStr,
         ratio: SplitRatio,
         effective_time: Timestamp,
-        options: Vec<OptionSplitPlan>,
+        options: Vec<OptionSplitPlan<InstrumentData>>,
         outputs: &mut Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>,
     ) where
         InstrumentData: InstrumentDataState,
@@ -1557,7 +1558,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             // an unheld option, whose adjustment is otherwise a silent registry fix with no
             // position event, carries the same evidence a held one does.
             option_state.corporate_actions_processed.insert(id.clone());
-            option_state.last_split = Some(opt_plan.record);
+            option_state.last_split = Some(Box::new(opt_plan.record));
 
             // Rescale the option's tracked orders BEFORE the unheld early-out and before adjusting
             // any positions, keeping each one's terms for the observable — the engine cancels
@@ -2070,21 +2071,6 @@ pub enum EngineOutput<
         affected_options: Vec<InstrumentKey>,
     },
 
-    /// Observable record that a split was undone by an
-    /// [`UndoStockSplit`](CorporateActionKind::UndoStockSplit): every position it rescaled, and
-    /// the strike of every option it adjusted, is back to what it was before the split. Follows an
-    /// [`OpenOrdersAtSplit`](Self::OpenOrdersAtSplit) for each instrument with an order put back.
-    SplitUndone {
-        /// The equity whose split was undone.
-        instrument: InstrumentKey,
-        /// The id the split was applied under, not the undo's own.
-        id: SmolStr,
-        /// The ratio the split was applied with.
-        ratio: SplitRatio,
-        /// The options the split had adjusted, and which are back on their terms before it.
-        options: Vec<InstrumentKey>,
-    },
-
     /// Observable signal that a [`CorporateAction`](crate::EngineEvent::CorporateAction) could
     /// **not** be processed. The action was **not** applied and its `id` was **not** recorded, so
     /// it remains retryable once the blocking condition is resolved — a corrected instrument key, a
@@ -2315,6 +2301,21 @@ pub enum EngineOutput<
     ///
     /// **Boxed**, because it carries a whole trade.
     FillBooked(Box<FillBooked<AssetIndex, InstrumentKey>>),
+
+    /// Observable record that a split was undone by an
+    /// [`UndoStockSplit`](CorporateActionKind::UndoStockSplit): every position it rescaled, and the
+    /// strike of every option it adjusted, is back to what it was before the split. Followed by an
+    /// [`OpenOrdersAtSplit`](Self::OpenOrdersAtSplit) for each instrument with an order put back.
+    SplitUndone {
+        /// The equity whose split was undone.
+        instrument: InstrumentKey,
+        /// The id the split was applied under, not the undo's own.
+        id: SmolStr,
+        /// The ratio the split was applied with.
+        ratio: SplitRatio,
+        /// The options the split had adjusted, and which are back on their terms before it.
+        options: Vec<InstrumentKey>,
+    },
 }
 
 /// One order an instrument tracked when a split was applied, carried by an

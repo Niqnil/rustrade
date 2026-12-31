@@ -15,6 +15,7 @@ use super::{
 use crate::{
     UnindexedAccountEvent,
     balance::Balance,
+    market::VenueReferencePrice,
     order::{id::ClientOrderId, state::EndReason},
 };
 use fnv::{FnvHashMap, FnvHashSet};
@@ -89,7 +90,12 @@ struct RestatedMarkets {
         VenueInstrumentMarket,
         VenueInstrumentMarket,
     )>,
-    references: Vec<(InstrumentNameExchange, ReferenceInputs, ReferenceInputs)>,
+    /// Each with the inputs before, and the reported reference after.
+    references: Vec<(
+        InstrumentNameExchange,
+        ReferenceInputs,
+        Option<VenueReferencePrice>,
+    )>,
 }
 
 /// Everything undoing a split changes, worked out by [`SimulatedVenue::plan_split_undo`] and made
@@ -235,7 +241,7 @@ impl SimulatedVenue {
             if let (Some(held), Some(restated)) = (self.reference_inputs.get(name), reference) {
                 before
                     .references
-                    .push((name.clone(), held.clone(), restated.clone()));
+                    .push((name.clone(), held.clone(), restated.reported()));
             }
         }
         self.actions.markets.insert(instrument.clone(), before);
@@ -262,19 +268,22 @@ impl SimulatedVenue {
         if split.paid_in_lieu {
             return Err(CorporateActionRefusal::SplitPaidOutFraction);
         }
-        let options = split
+        let mut options = split
             .options
             .iter()
             .map(|adjusted| &adjusted.option)
             .collect::<Vec<_>>();
+        // Sorted when recorded, but a snapshot can be edited.
+        options.sort_unstable();
         let traded = |name| self.actions.traded.contains(name);
         if traded(instrument) || options.iter().any(|option| traded(option)) {
             return Err(CorporateActionRefusal::TradedSinceSplit);
         }
 
         let underlying = &self.instruments[instrument].underlying;
-        let of_split =
-            |name: &InstrumentNameExchange| name == instrument || options.contains(&name);
+        let of_split = |name: &InstrumentNameExchange| {
+            name == instrument || options.binary_search(&name).is_ok()
+        };
         if self.holds_elsewhere(&underlying.base, of_split) {
             return Err(CorporateActionRefusal::HeldByAnotherInstrument);
         }
@@ -384,7 +393,7 @@ impl SimulatedVenue {
         }
         for (name, before, after) in before.references {
             if let Some(inputs) = self.reference_inputs.get_mut(&name) {
-                inputs.undo_split(before, &after);
+                inputs.undo_split(before, after);
             }
         }
 
@@ -413,11 +422,26 @@ fn undo_market(
         };
         return;
     }
-    // A tick replaces neither, so either may still be the split's.
-    if market.bar == after.bar {
-        market.bar = before.bar;
-    }
-    if market.band == after.band {
-        market.band = before.band;
+    // An observation need not replace all of it: a tick brings no bar or band, and a trade comes
+    // beside the book held before it. What still equals the split's own value is taken back.
+    take_back(&mut market.bar, before.bar, after.bar);
+    take_back(&mut market.band, before.band, after.band);
+    let (held, before_split, restated) = (&mut market.snapshot, before.snapshot, after.snapshot);
+    take_back(&mut held.best_bid, before_split.best_bid, restated.best_bid);
+    take_back(&mut held.best_ask, before_split.best_ask, restated.best_ask);
+    take_back(
+        &mut held.last_price,
+        before_split.last_price,
+        restated.last_price,
+    );
+    let (held, before_split, restated) = (&mut market.depth, before.depth, after.depth);
+    take_back(&mut held.best_bid, before_split.best_bid, restated.best_bid);
+    take_back(&mut held.best_ask, before_split.best_ask, restated.best_ask);
+}
+
+/// Sets `held` to what it was `before` a split, if it is still what the split made of it.
+fn take_back<T: PartialEq>(held: &mut T, before: T, restated: T) {
+    if *held == restated {
+        *held = before;
     }
 }

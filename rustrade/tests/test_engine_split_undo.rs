@@ -26,7 +26,7 @@ use rustrade::{
                 InstrumentState,
                 data::{DefaultInstrumentMarketData, InstrumentDataState},
             },
-            position::SplitRoundingPolicy,
+            position::{OmsMode, Position, SplitRoundingPolicy},
             trading::TradingState,
         },
     },
@@ -99,6 +99,10 @@ struct Pair {
 
 impl Pair {
     fn new() -> Self {
+        Self::with_mode(OmsMode::Netting)
+    }
+
+    fn with_mode(mode: OmsMode) -> Self {
         let pair = || Underlying::new("spy", "usd");
         let instruments = IndexedInstruments::builder()
             .add_instrument(Instrument::new(
@@ -130,6 +134,7 @@ impl Pair {
             DefaultInstrumentMarketData::default()
         })
         .time_engine_start(at(0))
+        .oms_mode(mode)
         .trading_state(TradingState::Disabled)
         .build();
         Self::from_state(state)
@@ -382,7 +387,7 @@ fn an_undone_split_leaves_everything_as_it_was() {
         [(EQUITY, 1, Some(dec!(98))), (CALL, 1, Some(dec!(19)))]
     );
     assert_eq!(
-        outputs.last(),
+        outputs.first(),
         Some(&EngineOutput::SplitUndone {
             instrument: EQUITY,
             id: "wrong".into(),
@@ -576,17 +581,79 @@ fn a_split_is_not_undone_once_an_option_on_it_has_expired() {
 }
 
 /// The state is public, so its owner may correct a position with no fill. As many positions are
-/// held as the split left, but not in the sizes it left them.
+/// held as the split left, but not as it left them.
 #[test]
-fn a_split_is_not_undone_once_a_position_was_set_to_another_size() {
-    let mut pair = holding();
-    pair.process(split(10, "wrong", dec!(10)));
-    let mut state = pair.engine.state.clone();
-    let equity = state.instruments.instrument_index_mut(&EQUITY);
-    let position = equity.position.positions.values_mut().next().unwrap();
-    position.quantity_abs = dec!(100);
+fn a_split_is_not_undone_once_a_position_was_corrected_by_hand() {
+    let corrections: [fn(&mut Position); 3] = [
+        |position| position.quantity_abs = dec!(100),
+        |position| position.price_entry_average = dec!(11),
+        |position| position.side = Side::Sell,
+    ];
+    for correct in corrections {
+        let mut pair = holding();
+        pair.process(split(10, "wrong", dec!(10)));
+        let mut state = pair.engine.state.clone();
+        let equity = state.instruments.instrument_index_mut(&EQUITY);
+        correct(equity.position.positions.values_mut().next().unwrap());
 
-    Pair::from_state(state).refused("undo", "wrong", Reason::TradedSinceSplit);
+        Pair::from_state(state).refused("undo", "wrong", Reason::TradedSinceSplit);
+    }
+}
+
+/// A long and a short of one call, each in its own slot.
+#[test]
+fn an_undone_split_puts_back_each_hedged_position() {
+    let mut pair = Pair::with_mode(OmsMode::Hedging);
+    pair.process(price(1, EQUITY, dec!(100)));
+    pair.process(price(1, CALL, dec!(20)));
+    pair.process(fill(2, CALL, Side::Buy, dec!(2), dec!(20)));
+    pair.process(fill(3, CALL, Side::Sell, dec!(5), dec!(19)));
+    let held = |pair: &Pair| {
+        let positions = &pair.state(CALL).position.positions;
+        positions
+            .iter()
+            .map(|(id, held)| {
+                let entry = held.price_entry_average;
+                (id.clone(), held.side, held.quantity_abs, entry)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = held(&pair);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    pair.process(split(10, "wrong", dec!(3)));
+    assert_eq!(
+        held(&pair).iter().map(|held| held.2).collect::<Vec<_>>(),
+        [dec!(6), dec!(15)]
+    );
+    pair.process(undo(20, "undo", "wrong"));
+
+    assert_eq!(held(&pair), before);
+}
+
+/// 24 by a third and back is 23.999999999999999999999999999. The orders are kept by their ids,
+/// whatever order the engine's map holds them in.
+#[test]
+fn an_undone_split_puts_back_what_each_order_had_filled() {
+    let mut pair = Pair::new();
+    let cids = ["d", "a", "c", "b"];
+    for cid in cids {
+        pair.process(order(3, EQUITY, cid, dec!(98), dec!(48), dec!(24)));
+    }
+    pair.process(split(10, "wrong", Decimal::ONE / dec!(3)));
+    let record = serde_json::to_value(&pair.state(EQUITY).last_split).unwrap();
+    let kept = record["orders"].as_array().unwrap();
+    let kept = kept.iter().map(|order| order["cid"].as_str().unwrap());
+    assert_eq!(kept.collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+
+    pair.process(undo(20, "undo", "wrong"));
+
+    for cid in cids {
+        assert_eq!(
+            pair.order(EQUITY, cid),
+            (Some(dec!(98)), dec!(48), dec!(24))
+        );
+    }
 }
 
 /// 11 shares by a tenth leave a fraction, which `Floor` takes off the position.

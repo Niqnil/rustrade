@@ -129,15 +129,6 @@ pub trait InstrumentDataState<
     /// whole contracts times a whole ratio leave nothing to round. Prices and sizes in the market
     /// are not rounded by it.
     ///
-    /// # When a split is undone
-    ///
-    /// The `Engine` calls this again, with the split's own `effective_time` and
-    /// [`ratio.inverse()`](SplitRatio::inverse), under
-    /// [`Fractional`](SplitRoundingPolicy::Fractional). What was observed before the split goes
-    /// back to its scale, within the rounding of the inverse, and what came since is left alone, as
-    /// it was at the split. A state that remembers a split, to restate what arrives late, forgets
-    /// it then.
-    ///
     /// # What it does not cover
     ///
     /// An observation from before the split that arrives after this call. The library's states hold
@@ -155,6 +146,42 @@ pub trait InstrumentDataState<
         policy: SplitRoundingPolicy,
         effective_time: Timestamp,
     );
+
+    /// Put back what [`apply_split`](Self::apply_split) changed for the last split of this
+    /// instrument, which was applied by mistake. `before` is this state as it was just before that
+    /// split, and `ratio` and `effective_time` are those the split was applied with.
+    ///
+    /// The `Engine` calls this once for each split it undoes: on the equity, and on each option the
+    /// split adjusted. It then marks the instrument's open positions at [`price`](Self::price). It
+    /// keeps `before` itself, as a clone taken at each split, until the next one or the undo. An
+    /// audit [`StateReplicaManager`](crate::engine::audit::state_replica::StateReplicaManager)
+    /// makes the same calls on its own copy, so the result must depend only on the state and the
+    /// arguments.
+    ///
+    /// # What to put back
+    ///
+    /// Take from `before` every value that nothing has replaced since the split, and keep every
+    /// value that something has. One observed since is on the scale the market really trades at,
+    /// whatever its time: a value from before `effective_time` that arrived late was never
+    /// restated, so it must not be scaled either. Where a newer observation is the only thing that
+    /// replaces a value, one that still has the time it has in `before` has not been replaced.
+    ///
+    /// Taking the value from `before` is exact, while multiplying the held one by `ratio` is not:
+    /// dividing by 3 and multiplying by 3 again need not give what was there. `ratio` is for what
+    /// cannot be taken whole, such as a sum that holds sizes from both before the split and after.
+    /// Reset one that cannot be told apart.
+    ///
+    /// The `Engine` refuses to undo a split once the instrument has traded, so a state that keeps
+    /// positions itself, such as one for each of several strategies, takes those from `before`
+    /// whole, then marks them at the price now held. A state that wraps
+    /// [`DefaultInstrumentMarketData`] or [`OptionInstrumentMarketData`] delegates to it.
+    ///
+    /// # Why there is no default body
+    ///
+    /// Taking the whole of `before` would lose what was observed since, and doing nothing would
+    /// leave the state on the scale of a split that never took place. A state for which
+    /// [`apply_split`](Self::apply_split) does nothing implements this empty too.
+    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp);
 }
 
 /// Basic [`InstrumentDataState`] implementation that tracks the [`OrderBookL1`], last traded price,
@@ -447,6 +474,33 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
             }
         }
     }
+
+    /// Takes each input back from `before`, exactly, unless a newer one has replaced it since the
+    /// split. An input the split dropped, as it overflowed, is taken back too.
+    fn undo_split(&mut self, before: Self, _: SplitRatio, _: Timestamp) {
+        let time = |trade: &Option<Timed<Decimal>>| trade.as_ref().map(|trade| trade.time);
+        if outlived_split(
+            time(&self.last_traded_price),
+            time(&before.last_traded_price),
+        ) {
+            self.last_traded_price = before.last_traded_price;
+        }
+        // A book the split dropped keeps its time.
+        if self.l1.last_update_time == before.l1.last_update_time {
+            self.l1 = before.l1;
+        }
+        let time = |candle: Option<Candle>| candle.map(|candle| candle.close_time);
+        if outlived_split(time(self.candle), time(before.candle)) {
+            self.candle = before.candle;
+        }
+    }
+}
+
+/// Whether an input held with the time `held` is still the one held with the time `before` when a
+/// split restated it, where only a newer input replaces one. Also if none is held: the split then
+/// dropped it, or there was none.
+fn outlived_split(held: Option<Timestamp>, before: Option<Timestamp>) -> bool {
+    held.is_none() || held == before
 }
 
 /// Log that [`DefaultInstrumentMarketData`] dropped `input` at a split, because it overflowed
@@ -934,6 +988,18 @@ impl InstrumentDataState for OptionInstrumentMarketData {
             && greeks.time < effective_time
         {
             greeks.value = greeks.value.after_split(ratio);
+        }
+    }
+
+    /// Undoes the split of [`market`](Self::market) as [`DefaultInstrumentMarketData`] does, and
+    /// takes the greeks back from `before` unless some of another time have replaced them.
+    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
+        self.market.undo_split(before.market, ratio, effective_time);
+        let time = |greeks: &Option<Timed<OptionGreeks>>| greeks.as_ref().map(|held| held.time);
+        // Greeks of the same time do replace those held. Taking back the earlier of two for one
+        // instant is on the right scale, which keeping restated ones would not be.
+        if outlived_split(time(&self.greeks), time(&before.greeks)) {
+            self.greeks = before.greeks;
         }
     }
 }
@@ -1834,6 +1900,31 @@ mod tests {
             assert_eq!(stamped(9), Some(2.0));
             assert_eq!(stamped(10), Some(0.5));
         }
+
+        /// Greeks that came since stay, and so does the market.
+        #[test]
+        fn undoing_a_split_takes_back_the_market_and_the_greeks_nothing_replaced() {
+            let with_gamma = |gamma| {
+                let mut greeks = OptionGreeks::default();
+                greeks.gamma = Some(gamma);
+                DataKind::OptionGreeks(greeks)
+            };
+            let mut before = OptionInstrumentMarketData::default();
+            before.process(&event(at(5), trade(dec!(12))));
+            before.process(&event(at(6), with_gamma(0.5)));
+            let mut split = before.clone();
+            split.apply_split(ratio(dec!(7)), SplitRoundingPolicy::Fractional, at(10));
+            assert_ne!(split, before);
+
+            let mut undone = split.clone();
+            undone.undo_split(before.clone(), ratio(dec!(7)), at(10));
+            assert_eq!(undone, before);
+
+            split.process(&event(at(8), with_gamma(0.7)));
+            split.undo_split(before.clone(), ratio(dec!(7)), at(10));
+            assert_eq!(split.greeks().unwrap().value.gamma, Some(0.7));
+            assert_eq!(split.market, before.market);
+        }
     }
 
     fn ratio(ratio: Decimal) -> SplitRatio {
@@ -1889,6 +1980,67 @@ mod tests {
 
         data.process(&event(at(10), candle(at(10), dec!(103))));
         assert_eq!(data.price(), Some(dec!(103)));
+    }
+
+    /// The last trade at 100, the book at 90 and 110, and the candle at 120, in that order.
+    fn traded_quoted_and_closed() -> DefaultInstrumentMarketData {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(5), trade(dec!(100))));
+        data.process(&event(at(6), l1(at(6), dec!(100))));
+        data.process(&event(at(7), candle(at(7), dec!(120))));
+        data
+    }
+
+    /// By 7, no multiplication gives back what the division left.
+    #[test]
+    fn undoing_a_split_takes_every_input_back_exactly() {
+        let before = traded_quoted_and_closed();
+        // From before the split, at it, and after it, so all, one and none are restated.
+        for effective in [10, 7, 4] {
+            let mut data = before.clone();
+            data.apply_split(
+                ratio(dec!(7)),
+                SplitRoundingPolicy::Fractional,
+                at(effective),
+            );
+            assert_eq!(data == before, effective == 4, "{effective}");
+            data.undo_split(before.clone(), ratio(dec!(7)), at(effective));
+            assert_eq!(data, before, "{effective}");
+        }
+    }
+
+    /// An input that came since the split was never restated, whether it is from after the split or
+    /// from before it and late. Each is judged alone.
+    #[test]
+    fn undoing_a_split_keeps_each_input_observed_since() {
+        let before = traded_quoted_and_closed();
+        for time in [9, 10, 11] {
+            for since in [
+                trade(dec!(50)),
+                l1(at(time), dec!(50)),
+                candle(at(time), dec!(50)),
+            ] {
+                let mut data = before.clone();
+                data.apply_split(ratio(dec!(7)), SplitRoundingPolicy::Fractional, at(10));
+                data.process(&event(at(time), since.clone()));
+                data.undo_split(before.clone(), ratio(dec!(7)), at(10));
+
+                let mut never_split = before.clone();
+                never_split.process(&event(at(time), since));
+                assert_eq!(data, never_split, "{time}");
+            }
+        }
+    }
+
+    #[test]
+    fn undoing_a_split_takes_back_the_inputs_it_dropped() {
+        let tiny = ratio(Decimal::new(1, 28));
+        let before = traded_quoted_and_closed();
+        let mut data = before.clone();
+        data.apply_split(tiny, SplitRoundingPolicy::Fractional, at(10));
+        assert_eq!(data.price(), None);
+        data.undo_split(before.clone(), tiny, at(10));
+        assert_eq!(data, before);
     }
 
     /// An input that overflows on the new scale is dropped and said so, rather than kept on the

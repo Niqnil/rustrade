@@ -28,6 +28,7 @@ use rustrade_execution::order::{
     state::{ActiveOrderState, AmendInFlight, CancelInFlight, Open, UnansweredAmend},
 };
 use rustrade_instrument::corporate_action::SplitRatio;
+use serde::{Deserialize, Serialize};
 
 /// Which way a split takes an order's sizes and prices.
 ///
@@ -54,6 +55,15 @@ impl Scale {
             Self::Undo(ratio) => price.checked_mul(ratio),
         }
     }
+}
+
+/// A tracked order as it was before a split, for the split to be undone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct OrderBeforeSplit {
+    cid: ClientOrderId,
+    terms: OrderTerms,
+    /// What had filled, or `None` for an order the venue had not yet reported open.
+    filled_quantity: Option<Decimal>,
 }
 
 /// The tracked orders of one instrument, rescaled for a split but not yet written back: built by
@@ -87,8 +97,32 @@ where
             .map(PreparedOrdersSplit)
     }
 
+    /// Every tracked order as it is now, by client order id: what
+    /// [`prepare_split_undo`](Self::prepare_split_undo) puts back.
+    pub(crate) fn before_split(&self) -> Vec<OrderBeforeSplit> {
+        let mut orders = self
+            .0
+            .iter()
+            .map(|(cid, tracked)| OrderBeforeSplit {
+                cid: cid.clone(),
+                terms: OrderTerms::of(&tracked.order),
+                filled_quantity: tracked
+                    .order
+                    .state
+                    .open_meta()
+                    .map(|open| open.filled_quantity),
+            })
+            .collect::<Vec<_>>();
+        // The map has no order, and two states that hold the same orders must compare equal.
+        orders.sort_unstable_by(|a, b| a.cid.cmp(&b.cid));
+        orders
+    }
+
     /// The tracked orders a split of `ratio` rescaled, put back on the scale before it, mutating
-    /// nothing. `before` holds each order the split rescaled, with its terms before.
+    /// nothing. `before` holds each order the split rescaled, as it was before.
+    ///
+    /// The values of an amend still unanswered are divided back, so they can differ in the last
+    /// decimal place from what was sent.
     ///
     /// Only an order the venue has not reported since is put back. A report since states the
     /// venue's own word on the order, and an order sent since was never rescaled.
@@ -98,20 +132,25 @@ where
     pub(crate) fn prepare_split_undo(
         &self,
         ratio: SplitRatio,
-        before: &[(ClientOrderId, OrderTerms)],
+        before: &[OrderBeforeSplit],
     ) -> Result<PreparedOrdersSplit<ExchangeKey, InstrumentKey>, SplitError> {
         before
             .iter()
-            .filter_map(|(cid, terms)| {
-                let tracked = self.0.get(cid)?;
-                tracked.split_unreported().then_some((tracked, terms))
+            .filter_map(|before| {
+                let tracked = self.0.get(&before.cid)?;
+                tracked.split_unreported().then_some((tracked, before))
             })
-            .map(|(tracked, terms)| {
+            .map(|(tracked, before)| {
                 let mut undone = tracked
                     .split(Scale::Undo(ratio.get()))
                     .ok_or(SplitError::Overflow)?;
                 // As they were, rather than as dividing back gives them.
-                terms.apply_to(&mut undone.order);
+                before.terms.apply_to(&mut undone.order);
+                if let (Some(open), Some(filled)) =
+                    (undone.order.state.open_meta_mut(), before.filled_quantity)
+                {
+                    open.filled_quantity = filled;
+                }
                 Ok(undone)
             })
             .collect::<Result<_, _>>()

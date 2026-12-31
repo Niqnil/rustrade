@@ -293,12 +293,17 @@ pub enum EngineEvent<
     /// third `id` and with the split's true `effective_time`.
     ///
     /// The engine puts back what it recorded at the split: the positions, the strike of each option
-    /// it adjusted, and the terms of each order the venue has not reported since. A price held from
-    /// before the split is restated back, to the last of a [`Decimal`](rust_decimal::Decimal)'s 28
-    /// digits; one that arrived since is left alone. It reports
-    /// [`EngineOutput::SplitUndone`](engine::EngineOutput::SplitUndone). Give the undo the instant
-    /// it is injected at as its `effective_time`: the split's own is on record. `policy` is not
-    /// used.
+    /// it adjusted, and the terms of each order the venue has not reported since. Each instrument's
+    /// data state puts back the market it held before the split, but for what it observed since,
+    /// with
+    /// [`InstrumentDataState::undo_split`](engine::state::instrument::data::InstrumentDataState::undo_split).
+    /// The engine reports [`EngineOutput::SplitUndone`](engine::EngineOutput::SplitUndone). Give
+    /// the undo the instant it is injected at as its `effective_time`: the split's own is on
+    /// record. `policy` is not used.
+    ///
+    /// The record is part of the engine's state, but not of an
+    /// [`EngineCheckpoint`](engine::state::position::EngineCheckpoint): see its
+    /// `# After a split`.
     ///
     /// Undo a split before trading on it. The undo is refused, with an
     /// [`EngineOutput::UnsupportedCorporateAction`](engine::EngineOutput::UnsupportedCorporateAction)

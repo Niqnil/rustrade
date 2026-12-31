@@ -158,7 +158,8 @@ pub enum RustradeError {
     #[error("venue feed: {0}")]
     VenueFeed(#[from] VenueFeedError),
     /// A simulated venue refused a corporate action that the engine would have applied, such as a
-    /// split it cannot settle. The run ended before the engine was shown the action.
+    /// split it cannot settle, or would have undone a split that the engine will not. The run ended
+    /// before the engine was shown the action.
     ///
     /// Applied by the engine alone, a split leaves the two on different share scales, and every
     /// holding, order and price after it is wrong on one side. So there is no result. The `refusal`
@@ -168,8 +169,8 @@ pub enum RustradeError {
     /// # Appended deliberately
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
     #[error(
-        "simulated venue {exchange} refused corporate action {id} on {instrument} at {time}, which \
-         the engine would have applied: {refusal}"
+        "simulated venue {exchange} and the engine would not both apply corporate action {id} on \
+         {instrument} at {time}: {refusal}"
     )]
     CorporateActionRefused {
         exchange: ExchangeId,

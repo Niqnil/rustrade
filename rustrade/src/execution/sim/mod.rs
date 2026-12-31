@@ -460,7 +460,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// the method's `# What a split does to the options on the equity`.
 ///
 /// The market this runner holds for the instrument and those options is restated with
-/// [`VenueMarketUpdate::apply_split`], so the venue goes on pricing them as the `Engine` does.
+/// [`VenueMarketUpdate::apply_split`], and put back with [`VenueMarketUpdate::undo_split`] when the
+/// split is undone, so the venue goes on pricing them as the `Engine` does.
 ///
 /// A venue can refuse a split it cannot settle, such as a reverse split while the account holds an
 /// option on the equity: see [`CorporateActionRefusal`]. The run then ends with
@@ -1201,7 +1202,7 @@ where
     /// only way they cannot disagree.
     market: FnvHashMap<InstrumentIndex, MarketKind::State>,
     /// The splits `market` is restated for.
-    splits: FoldedSplits,
+    splits: FoldedSplits<MarketKind::State>,
     /// Each venue's queued wake-up for its own next deadline.
     pub(crate) wakeups: Wakeups,
     /// The opens of each cancel-then-open group held for each venue, as its `ExecutionManager`
@@ -1541,7 +1542,7 @@ where
 fn route_market<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
-    splits: &mut FoldedSplits,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
@@ -1686,13 +1687,14 @@ where
 /// back when the split is undone. The next event then adds to a fold on the scale it is on.
 ///
 /// # Errors
-/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
-/// [`engine_refuses_too`].
+/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply (see
+/// [`engine_refuses_too`]), or undoes a split the `Engine` will not (see
+/// [`fill_shown_since_split`]).
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
-    splits: &mut FoldedSplits,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
@@ -1718,9 +1720,18 @@ where
         let outcome = slot
             .venue
             .apply_corporate_action(id, name, kind, policy, effective_time);
-        if let CorporateActionResponse::Refused(refusal) = outcome.response
-            && !engine_refuses_too(refusal)
-        {
+        let refusal = match outcome.response {
+            CorporateActionResponse::Refused(refusal) if !engine_refuses_too(refusal) => {
+                Some(refusal)
+            }
+            CorporateActionResponse::Applied
+                if fill_shown_since_split(splits, pending, instrument, kind) =>
+            {
+                Some(CorporateActionRefusal::TradedSinceSplit)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
             return Err(RouteFault::Diverged(
                 RustradeError::CorporateActionRefused {
                     exchange: slot.indexer.map.exchange.value,
@@ -1732,8 +1743,19 @@ where
             ));
         }
         if outcome.response == CorporateActionResponse::Applied
-            && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
+            && let Some(mut split) =
+                FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
         {
+            split.fills_undelivered = pending
+                .iter()
+                .filter(|Reverse(event)| event.exchange == *exchange)
+                .filter(|Reverse(event)| {
+                    fill_instrument(&event.payload)
+                        .and_then(|name| slot.indexer.map.find_instrument_index(name).ok())
+                        .is_some_and(|filled| split.adjusts(filled))
+                })
+                .map(|Reverse(event)| event.seq)
+                .collect();
             splits.restate::<MarketKind>(instrument, id, &split, market);
         }
 
@@ -1755,6 +1777,38 @@ where
     }
 
     Ok(())
+}
+
+/// The instrument `payload` tells the `Engine` a fill of, if it does.
+fn fill_instrument(payload: &Payload) -> Option<&InstrumentNameExchange> {
+    match payload {
+        Payload::Deliver(Deliverable::Account(event)) => match &event.kind {
+            AccountEventKind::Trade(trade) => Some(&trade.instrument),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `kind` undoes a split of `instrument` and the `Engine` has been shown, since that split,
+/// a fill the venue made before it.
+///
+/// To the venue the split came after the fill, so it can be undone. To the `Engine` the instrument
+/// has traded since, so it refuses. A fill still on its way when the split is undone is no such
+/// fill: neither side counts it, and it reaches the `Engine` on the scale it was made at.
+fn fill_shown_since_split<State>(
+    splits: &FoldedSplits<State>,
+    pending: &BinaryHeap<Reverse<ScheduledEvent>>,
+    instrument: InstrumentIndex,
+    kind: &CorporateActionKind,
+) -> bool {
+    let CorporateActionKind::UndoStockSplit { id } = kind else {
+        return false;
+    };
+    splits
+        .fills_undelivered_at(instrument, id)
+        .iter()
+        .any(|seq| !pending.iter().any(|Reverse(event)| event.seq == *seq))
 }
 
 /// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both

@@ -349,6 +349,65 @@ fn a_split_that_paid_cash_in_lieu_is_not_undone() {
     );
 }
 
+/// An order on another pair holds shares of the equity at the split's scale.
+#[test]
+fn a_split_is_not_undone_while_an_order_on_another_instrument_holds_the_equity() {
+    let btceur = InstrumentNameExchange::new("BTCEUR");
+    let eur = AssetNameExchange::new("EUR");
+    let mut instruments = spot_instruments();
+    let mut other = instruments[&instrument_name()].clone();
+    other.name_exchange = btceur.clone();
+    other.name_internal = InstrumentNameInternal::new("btceur");
+    other.underlying.quote = eur.clone();
+    instruments.insert(btceur.clone(), other);
+    let config = config_from_balances(
+        vec![
+            funded(base(), d("10")),
+            funded(quote(), d("1000000")),
+            funded(eur, d("1000000")),
+        ],
+        maker_taker_fee(),
+    );
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments);
+    observe(&mut venue, "49000", "49100", 1);
+    split(&mut venue, "wrong", &instrument_name(), "2", 5);
+    let mut sell = limit_request("eur-ask", Side::Sell, "1", "60000", gtc());
+    sell.key.instrument = btceur;
+    assert!(matches!(
+        venue.open_order(sell).response.state,
+        OrderState::Active(ActiveOrderState::Open(_))
+    ));
+
+    assert_refused(
+        &mut venue,
+        &instrument_name(),
+        "wrong",
+        6,
+        CorporateActionRefusal::HeldByAnotherInstrument,
+    );
+}
+
+/// By 122, the put holds a hair less cash than before, as its strike is rounded down, and an
+/// account with none left cannot hold the rest again.
+#[test]
+fn a_split_is_not_undone_without_the_cash_a_short_put_held_before_it() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |_| {});
+    feed(&mut venue, "100", "1.5", time(2));
+    sell(&mut venue, "1");
+    split(&mut venue, "wrong", &spy_name(), "122", 5);
+    let cash = &mut venue.account.balance_mut(&usd()).unwrap().balance;
+    cash.total -= cash.free;
+    cash.free = Decimal::ZERO;
+
+    assert_refused(
+        &mut venue,
+        &spy_name(),
+        "wrong",
+        6,
+        CorporateActionRefusal::OptionCollateralShortfall,
+    );
+}
+
 /// A market observed since is on its own scale, and one that was not is taken back.
 #[test]
 fn an_undo_takes_back_only_the_market_from_before_the_split() {
@@ -404,6 +463,58 @@ fn an_undo_takes_back_only_the_market_from_before_the_split() {
     let _ = undo(&mut replaced, "undo", &instrument_name(), "wrong", 7);
     let market = replaced.market(&instrument_name()).unwrap();
     assert_eq!((market.bar, market.band), (Some(newer), limits));
+}
+
+/// A trade is observed beside the book held before it, which is then still the split's.
+#[test]
+fn an_undo_takes_back_the_book_a_trade_was_observed_beside() {
+    let depth = |bid, ask| MarketDepth {
+        best_bid: Some(d(bid)),
+        best_ask: Some(d(ask)),
+    };
+    let config = spot_config("10", "1000000", FeeModelConfig::default());
+    let observed_since = |snapshot, sizes| {
+        let mut venue = spot_venue(&config);
+        advance(&mut venue, time(2));
+        let first = MarketObservation::new(book("49000", "49100")).with_depth(depth("3", "4"));
+        let _ = venue.apply_market(&instrument_name(), first, time(2));
+        split(&mut venue, "wrong", &instrument_name(), "10", 5);
+        advance(&mut venue, time(6));
+        let since = MarketObservation::new(snapshot).with_depth(sizes);
+        let _ = venue.apply_market(&instrument_name(), since, time(6));
+        let _ = undo(&mut venue, "undo", &instrument_name(), "wrong", 7);
+        let market = venue.market(&instrument_name()).unwrap();
+        (market.snapshot, market.depth)
+    };
+
+    let traded = MarketSnapshot {
+        last_price: Some(d("49070")),
+        ..book("4900", "4910")
+    };
+    let expected = MarketSnapshot {
+        last_price: Some(d("49070")),
+        ..book("49000", "49100")
+    };
+    assert_eq!(
+        observed_since(traded, depth("30", "40")),
+        (expected, depth("3", "4"))
+    );
+
+    // Each side by itself, and the price by itself.
+    let before = book("49000", "49100");
+    let half = MarketSnapshot {
+        best_bid: Some(d("49050")),
+        best_ask: Some(d("4910")),
+        last_price: before.last_price.map(|price| price / d("10")),
+    };
+    let expected = MarketSnapshot {
+        best_bid: Some(d("49050")),
+        ..before
+    };
+    assert_eq!(
+        observed_since(half, depth("5", "40")),
+        (expected, depth("5", "4"))
+    );
 }
 
 #[test]
@@ -525,6 +636,14 @@ fn a_snapshot_naming_an_unlisted_or_repeated_instrument_in_its_actions_is_refuse
         *edited.pointer_mut(path).expect(path) = serde_json::json!(unknown);
         assert_eq!(restore(edited), refused, "{path}");
     }
+
+    let mut not_an_option = json.clone();
+    let path = "/corporate_actions_by_instrument/0/1/last_split/options/0/option";
+    *not_an_option.pointer_mut(path).expect(path) = serde_json::json!(spy_name());
+    assert_eq!(
+        restore(not_an_option),
+        Some(VenueRestoreError::RestatedStrikeOfNonOption(spy_name()))
+    );
 
     let mut repeated = json;
     let entry = repeated["corporate_actions_by_instrument"][0].clone();

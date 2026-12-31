@@ -325,6 +325,11 @@ impl PreparedSplit {
         self.quantity_abs
     }
 
+    /// The entry price the split leaves.
+    pub(crate) fn price_entry_average(&self) -> Decimal {
+        self.price_entry_average
+    }
+
     /// The fraction of a share the split rounds off.
     pub(crate) fn remainder(&self) -> Decimal {
         self.remainder

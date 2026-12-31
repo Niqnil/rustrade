@@ -283,7 +283,7 @@ where
     splits_rx: mpsc::UnboundedReceiver<Arc<AppliedSplit>>,
     /// The splits `market` is already restated for, so one that several venues report is applied
     /// once.
-    splits_applied: FoldedSplits,
+    splits_applied: FoldedSplits<Kind::State>,
     /// Whether the wrapped stream has ended, so that its end is sent once however often the tap is
     /// polled after it.
     ended: bool,
@@ -602,7 +602,9 @@ impl PaperVenue {
     ///
     /// Undo a split with a
     /// [`CorporateActionKind::UndoStockSplit`], given to both in the same way. `effective_time` is
-    /// not used then, as the split's own is on record.
+    /// not used then, as the split's own is on record. Undo it only once the `Engine` has the
+    /// fills the venue made before the split: one that reached the `Engine` after the split was
+    /// injected makes the `Engine` refuse the undo, as traded since, while the venue applies it.
     ///
     /// **Known limitation under
     /// [`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust):** the
@@ -613,13 +615,15 @@ impl PaperVenue {
     ///
     /// # The market after a split
     /// `effective_time` is the first instant the instrument trades at the new scale: give the
-    /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what
-    /// it holds from before `effective_time` for the instrument and for each option the split
-    /// adjusts, with [`VenueMarketUpdate::apply_split`]. So from the instrument's next market event
-    /// the venue prices it as the `Engine` does, and until then it trades nothing on it. An event
-    /// of one of them that the tap was taking in as the venue booked the split may show the old
-    /// scale, so the venue skips it, with a warning. A trading state it reported reaches the venue
-    /// with the next event. A price band or a reference price does not, as its scale is unknown.
+    /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what it
+    /// holds from before `effective_time` for the instrument and for each option the split adjusts,
+    /// with [`VenueMarketUpdate::apply_split`], and puts it back with
+    /// [`VenueMarketUpdate::undo_split`] when the split is undone. So from the instrument's next
+    /// market event the venue prices it as the `Engine` does, and until then it trades nothing on
+    /// it. An event of one of them that the tap was taking in as the venue booked the split may
+    /// show the old scale, so the venue skips it, with a warning. A trading state it reported
+    /// reaches the venue with the next event. A price band or a reference price does not, as its
+    /// scale is unknown.
     ///
     /// - **A late call:** the venue itself restates the market it was last given whatever its age,
     ///   so in a call made after the first price at the new scale it divides that price too. Until

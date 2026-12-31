@@ -211,6 +211,16 @@ impl InstrumentDataState for CandleInstrumentData {
             }
         }
     }
+
+    /// The split was a mistake: take back the candle from before it, unless a newer one has come.
+    fn undo_split(&mut self, before: Self, _: SplitRatio, _: Timestamp) {
+        let close_time = |candle: Option<Candle>| candle.map(|candle| candle.close_time);
+        if self.last_candle.is_none()
+            || close_time(self.last_candle) == close_time(before.last_candle)
+        {
+            self.last_candle = before.last_candle;
+        }
+    }
 }
 
 impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>> for CandleInstrumentData {
