@@ -2,8 +2,9 @@
 //!
 //! Applied ids are kept by instrument, as an engine keeps them: one id used for the splits of two
 //! instruments is applied to both. Beside them, each equity keeps what its last split changed, as
-//! it was before, so that an [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) puts it back
-//! rather than working it out.
+//! it was before, so that an [`UndoStockSplit`] puts it back rather than working it out.
+//!
+//! [`UndoStockSplit`]: rustrade_instrument::corporate_action::CorporateActionKind::UndoStockSplit
 
 use super::{
     NetPosition, SimulatedVenue, VenueInstrumentMarket,

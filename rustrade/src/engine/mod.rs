@@ -1083,7 +1083,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     ///
     /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) takes steps 0 to 2, then puts
     /// back what the split it names recorded: see `# Correcting a split` on
-    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction).
+    /// [`EngineEvent::CorporateAction`].
     ///
     /// # Missing last price
     /// If the instrument's last price is unavailable the split is **still applied** and the `id`
