@@ -372,6 +372,14 @@ fn an_undo_takes_back_only_the_market_from_before_the_split() {
     assert_eq!(market.snapshot, book("49000", "49100"));
     assert_eq!((market.bar, market.band), (Some(bar), band));
     assert_eq!(market.split_at, Some(time(7)), "until it is observed again");
+    assert_eq!(market.stale_since, None);
+
+    let mut down = split_venue();
+    down.mark_market_stale(&instrument_name(), time(6));
+    let _ = undo(&mut down, "undo", &instrument_name(), "wrong", 7);
+    let market = down.market(&instrument_name()).unwrap();
+    assert_eq!(market.snapshot, book("49000", "49100"));
+    assert_eq!(market.stale_since, Some(time(6)), "the feed is still down");
 
     let mut observed = split_venue();
     observe(&mut observed, "49300", "49400", 6);

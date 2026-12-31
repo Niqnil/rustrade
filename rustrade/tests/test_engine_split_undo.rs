@@ -532,9 +532,21 @@ fn a_split_is_not_undone_once_the_equity_or_an_option_on_it_has_traded() {
     ] {
         let mut pair = holding();
         pair.process(split(10, "wrong", dec!(10)));
+        let traded = |pair: &Pair| {
+            [CALL, EQUITY].map(|key| pair.state(key).last_split.as_ref().unwrap().traded())
+        };
+        assert_eq!(traded(&pair), [false, false]);
+        let filled = match &since[0] {
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                kind: AccountEventKind::Trade(trade),
+                ..
+            })) => trade.instrument,
+            other => panic!("not a fill: {other:?}"),
+        };
         for event in since {
             pair.process(event);
         }
+        assert_eq!(traded(&pair), [filled == CALL, filled == EQUITY]);
         pair.refused("undo", "wrong", Reason::TradedSinceSplit);
     }
 }
@@ -561,6 +573,20 @@ fn a_split_is_not_undone_once_an_option_on_it_has_expired() {
     pair.process(EngineEvent::ContractExpiry(CALL));
     assert_eq!(pair.held(CALL), None, "the engine settled the expired call");
     pair.refused("undo", "wrong", Reason::TradedSinceSplit);
+}
+
+/// The state is public, so its owner may correct a position with no fill. As many positions are
+/// held as the split left, but not in the sizes it left them.
+#[test]
+fn a_split_is_not_undone_once_a_position_was_set_to_another_size() {
+    let mut pair = holding();
+    pair.process(split(10, "wrong", dec!(10)));
+    let mut state = pair.engine.state.clone();
+    let equity = state.instruments.instrument_index_mut(&EQUITY);
+    let position = equity.position.positions.values_mut().next().unwrap();
+    position.quantity_abs = dec!(100);
+
+    Pair::from_state(state).refused("undo", "wrong", Reason::TradedSinceSplit);
 }
 
 /// 11 shares by a tenth leave a fraction, which `Floor` takes off the position.
