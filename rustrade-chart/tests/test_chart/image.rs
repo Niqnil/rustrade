@@ -70,6 +70,29 @@ fn boxes_of(path: &str) -> Vec<[f64; 4]> {
         .collect()
 }
 
+/// The lines across the panels, a path for each panel: its bottom, and how far right it goes.
+fn panels(svg: &str) -> Vec<(f64, f64)> {
+    let across = |path: &&str| attribute(path, "d").unwrap().starts_with("M12 ");
+    paths(svg, "stroke", "#e3e6ea")
+        .into_iter()
+        .filter(across)
+        .map(|path| {
+            let first = attribute(path, "d").unwrap().split('M').nth(1).unwrap();
+            let (bottom, right) = first[3..].split_once('H').unwrap();
+            (bottom.parse().unwrap(), right.parse().unwrap())
+        })
+        .collect()
+}
+
+/// Where across the image the text that starts with `start` is.
+fn text_at(svg: &str, start: &str) -> f64 {
+    let of = |text: &&str| text.split_once('>').unwrap().1.starts_with(start);
+    let text = svg
+        .split("<text")
+        .find(|text| text.contains('>') && of(text));
+    attribute(text.unwrap(), "x").unwrap().parse().unwrap()
+}
+
 /// The points of the line drawn in `colour`, which is not the short one of its legend.
 fn line(svg: &str, colour: &str) -> Vec<(f64, f64)> {
     let lines = paths(svg, "stroke", colour);
@@ -632,6 +655,121 @@ fn fills_that_share_a_marker_are_counted_where_there_is_room() {
         View::Instrument(AAA),
     );
     assert!(!says(&crowded, "×3") && says(&crowded, several));
+}
+
+/// There is room for a count when it and the marker fit in the place of a bar.
+#[test]
+fn a_count_is_beside_its_marker_when_a_bar_is_wide_enough() {
+    let mut recording = run(ROUND_TRIP);
+    repeat(&mut recording, 3);
+    let mut counted = [0, 0];
+    for count in 10..60 {
+        let candles = (1..=count).map(|minute| bar(minute, dec!(100)));
+        let chart = Chart::new(&recording).with_candles(AAA, candles);
+        let svg = svg(&chart, View::Instrument(AAA));
+        let step = (panels(&svg)[0].1 - 12.0) / f64::from(i32::try_from(count).unwrap());
+        // About 20 for the count, and 9 on either side of the marker's middle.
+        let room = step >= 38.0;
+        assert_eq!(says(&svg, "×3"), room, "{count} bars of {step}");
+        counted[usize::from(room)] += 1;
+    }
+    assert!(counted.iter().all(|count| *count > 5), "{counted:?}");
+}
+
+#[test]
+fn markers_stay_in_their_panel_however_many_there_are() {
+    let mut recording = run(ROUND_TRIP);
+    // A buy of every kind on one bar, the lowest there is.
+    for (before, after) in [(-4, -1), (-4, 3), (0, 0)] {
+        let mut fill = recording.fills[0].clone();
+        (fill.quantity_before, fill.quantity_after) = (before.into(), after.into());
+        recording.fills.push(fill);
+    }
+    let chart = Chart::new(&recording).with_candles(AAA, bars()[..2].to_vec());
+    let svg = svg(&chart, View::Instrument(AAA));
+    // The square is the last of them, below the others.
+    assert!(says(&svg, "Buy with no change"));
+    let squares = paths(&svg, "fill", UP).into_iter();
+    let squares = squares.filter(|path| path.contains("h7v7h-7z"));
+    let square = boxes_of(squares.last().unwrap())[0];
+    let bottom = panels(&svg)[0].0;
+    assert!(near(square[1] + 3.5, bottom - 4.0), "{square:?} {bottom}");
+}
+
+#[test]
+fn a_run_of_which_nothing_was_sampled_is_its_candles() {
+    let mut recording = run(ROUND_TRIP);
+    recording.positions.clear();
+    recording.pnl.clear();
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let svg = svg(&chart, View::Instrument(AAA));
+    assert_eq!(boxes(&svg, UP).len(), 8);
+    assert_eq!(panels(&svg).len(), 1);
+}
+
+#[test]
+fn bars_that_traded_nothing_have_no_volume() {
+    let recording = run(ROUND_TRIP);
+    let still = bars().into_iter();
+    let still = still.map(|bar| bar.with_volume(Some(Decimal::ZERO)));
+    let svg = svg(
+        &Chart::new(&recording).with_candles(AAA, still),
+        View::Instrument(AAA),
+    );
+    assert!(paths(&svg, "fill", "#8a93a0").is_empty());
+    assert!(!svg.contains("NaN"));
+}
+
+#[test]
+fn the_worst_drawdown_is_named_within_the_image_if_there_was_one() {
+    // It is at the third minute.
+    let recording = run(ROUND_TRIP);
+    let label = "worst -200";
+    // About half as wide as the label is.
+    let half = 39.5;
+    for (minutes, first) in [(1..=5_000, true), (-4_995..=4, false)] {
+        let candles = minutes.map(|minute| bar(minute, dec!(100)));
+        let chart = Chart::new(&recording).with_candles(AAA, candles);
+        let svg = svg(&chart, View::Instrument(AAA));
+        let right = panels(&svg)[0].1;
+        let at = if first { 12.0 + half } else { right - half };
+        let named = text_at(&svg, label);
+        assert!(near(named, at), "{named} {at}");
+    }
+    // From 100 to 110 there was none.
+    let recording = run(&[(1, Side::Buy, dec!(10)), (2, Side::Sell, dec!(10))]);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    let svg = svg(&chart, View::Instrument(AAA));
+    assert!(says(&svg, "Drawdown of the total, usd"));
+    assert!(!texts(&svg).iter().any(|text| text.starts_with("worst")));
+}
+
+#[test]
+fn every_bar_has_its_time_where_there_is_room() {
+    let recording = run(ROUND_TRIP);
+    let chart = Chart::new(&recording).with_candles(AAA, bars());
+    // About as wide as a date and time to the millisecond, with a gap.
+    let wide = 184.0;
+    let mut just_enough = false;
+    for width in 760..=860 {
+        let options = ImageOptions::default().with_size(width, 700);
+        let svg = chart.to_svg(View::Instrument(AAA), &options).unwrap();
+        let step = (panels(&svg)[0].1 - 12.0) / 4.0;
+        let times = texts(&svg).into_iter();
+        let times = times.filter(|text| text.starts_with("11-14 22:")).count();
+        assert_eq!(times == 4, step >= wide, "{times} times {step} apart");
+        just_enough |= (step - wide).abs() < 1e-9;
+    }
+    assert!(just_enough);
+}
+
+#[test]
+fn times_a_day_or_more_apart_are_dates() {
+    let recording = run(ROUND_TRIP);
+    let days = (0..4).map(|day| bar(day * 24 * 60, dec!(100)));
+    let chart = Chart::new(&recording).with_candles(AAA, days);
+    let svg = svg(&chart, View::Instrument(AAA));
+    assert!(says(&svg, "2023-11-15"), "{:?}", texts(&svg));
 }
 
 #[test]

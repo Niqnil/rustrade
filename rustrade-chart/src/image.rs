@@ -917,17 +917,17 @@ impl<'a> Drawing<'a> {
         let named = if named.is_empty() { vec![0] } else { named };
         let least = named.windows(2).map(|two| close(two[1]) - close(two[0]));
         let format = time_format(least.min(), named.iter().map(|across| close(*across)));
-        let half = f64::from(text_width("2026-01-05 14:31", TEXT)) / 2.0;
 
         let Palette { line, soft, .. } = self.palette;
         let [mut lines, mut labels] = [String::new(), String::new()];
         for across in named {
+            // Its label is clear of the left edge: the first one named is half of `wide` or more from
+            // it, or in the middle of an image of one place.
             let x = self.x(across * self.merged);
             write!(lines, "M{x:.1} {top:.1}V{bottom:.1}")?;
             let label = Timestamp::from_millisecond(close(across))
                 .map(|time| time.strftime(format).to_string())
                 .unwrap_or_default();
-            let x = x.max(f64::from(MARGIN) + half);
             let y = bottom + 15.0;
             write!(labels, "<text x=\"{x:.1}\" y=\"{y:.1}\">{label}</text>")?;
         }
@@ -1060,8 +1060,8 @@ fn legend(keys: &[Key<'_>], room: u32) -> Vec<Place> {
                 .saturating_sub(1);
             let place = Place { left, line, text };
             line += more;
-            // After the last line of a long entry there may be room, but not at a place known here.
-            left += if more > 0 { room } else { wide };
+            // One of several lines is wider than the room, so the next entry starts a line.
+            left += wide;
             place
         })
         .collect()

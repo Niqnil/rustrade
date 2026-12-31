@@ -315,6 +315,24 @@ mod tests {
         assert!(matches!(drawn, Err(ChartError::NoFont)));
     }
 
+    /// Needs a font on the machine, as a caller does.
+    #[test]
+    fn text_is_found_however_deep_it_is() {
+        for content in [
+            "<text y=\"9\">a</text>",
+            "<g opacity=\"0.5\"><text y=\"9\">a</text></g>",
+            "<g opacity=\"0.5\"><path d=\"M1 1h7v7z\"/><g opacity=\"0.5\"><text y=\"9\">a</text></g></g>",
+        ] {
+            let tree = parse(&svg(content), system_fonts()).unwrap();
+            assert!(has_text(tree.root()), "{content}");
+        }
+        let tree = parse(
+            &svg("<g opacity=\"0.5\"><path d=\"M1 1h7v7z\"/></g>"),
+            system_fonts(),
+        );
+        assert!(!has_text(tree.unwrap().root()));
+    }
+
     #[test]
     fn an_image_refers_to_no_file() {
         let file = concat!(
