@@ -10,10 +10,10 @@ use crate::{
     engine::state::position::EngineCheckpoint,
     execution::sim::{
         SimVenueOptions,
-        market::{FoldSplit, VenueMarketUpdate, observe},
+        market::{FoldSplit, FoldedSplits, VenueMarketUpdate, observe},
     },
 };
-use fnv::{FnvHashMap, FnvHashSet};
+use fnv::FnvHashMap;
 use futures::Stream;
 use jiff::Timestamp;
 use rustrade_data::streams::{consumer::MarketStreamEvent, reconnect};
@@ -255,7 +255,7 @@ impl PaperMarketFeed {
             market: FnvHashMap::default(),
             tx: tx.clone(),
             splits_rx,
-            splits_applied: FnvHashSet::default(),
+            splits_applied: FoldedSplits::default(),
             ended: false,
         };
         (tap, Self { tx, splits_tx })
@@ -283,7 +283,7 @@ where
     splits_rx: mpsc::UnboundedReceiver<Arc<AppliedSplit>>,
     /// The splits `market` is already restated for, so one that several venues report is applied
     /// once.
-    splits_applied: FnvHashSet<(InstrumentIndex, SmolStr)>,
+    splits_applied: FoldedSplits<Kind::State>,
     /// Whether the wrapped stream has ended, so that its end is sent once however often the tap is
     /// polled after it.
     ended: bool,
@@ -319,13 +319,15 @@ where
                 // Before the fold: a venue holds the new scale from the moment it reports a split.
                 let mut restated = Vec::new();
                 while let Ok(applied) = this.splits_rx.try_recv() {
-                    let split = (applied.instrument, applied.id.clone());
-                    if this.splits_applied.insert(split.clone()) {
-                        applied.split.restate::<Kind>(this.market);
-                    }
+                    this.splits_applied.restate::<Kind>(
+                        applied.instrument,
+                        &applied.id,
+                        &applied.split,
+                        this.market,
+                    );
                     // Said for a split the tap had already restated for too: the venue that
                     // booked it holds its feed back until told.
-                    restated.push(split);
+                    restated.push((applied.instrument, applied.id.clone()));
                 }
                 let state = this.market.entry(event.instrument).or_default();
                 // As `SimRunner` routes it.
@@ -598,6 +600,14 @@ impl PaperVenue {
     /// a retry of a call whose answer was lost. A backtest ends the run on a refusal the `Engine`
     /// would not share.
     ///
+    /// Undo a split with a
+    /// [`CorporateActionKind::UndoStockSplit`], given to both in the same way. `effective_time` is
+    /// not used then, as the split's own is on record. Undo it only once the `Engine` has the
+    /// fills the venue made before the split: one that reached the `Engine` after the split was
+    /// injected makes the `Engine` refuse the undo, as traded since, while the venue applies it. An
+    /// `Engine` holding several positions in one instrument can part from the venue at a split too:
+    /// see the known limitation on [`SimRunner`](crate::execution::sim::SimRunner).
+    ///
     /// **Known limitation under
     /// [`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust):** the
     /// venue's report of an order it adjusted can reach the `Engine` before the action does. The
@@ -607,13 +617,15 @@ impl PaperVenue {
     ///
     /// # The market after a split
     /// `effective_time` is the first instant the instrument trades at the new scale: give the
-    /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what
-    /// it holds from before `effective_time` for the instrument and for each option the split
-    /// adjusts, with [`VenueMarketUpdate::apply_split`]. So from the instrument's next market event
-    /// the venue prices it as the `Engine` does, and until then it trades nothing on it. An event
-    /// of one of them that the tap was taking in as the venue booked the split may show the old
-    /// scale, so the venue skips it, with a warning. A trading state it reported reaches the venue
-    /// with the next event. A price band or a reference price does not, as its scale is unknown.
+    /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what it
+    /// holds from before `effective_time` for the instrument and for each option the split adjusts,
+    /// with [`VenueMarketUpdate::apply_split`], and puts it back with
+    /// [`VenueMarketUpdate::undo_split`] when the split is undone. So from the instrument's next
+    /// market event the venue prices it as the `Engine` does, and until then it trades nothing on
+    /// it. An event of one of them that the tap was taking in as the venue booked the split may
+    /// show the old scale, so the venue skips it, with a warning. A trading state it reported
+    /// reaches the venue with the next event. A price band or a reference price does not, as its
+    /// scale is unknown.
     ///
     /// - **A late call:** the venue itself restates the market it was last given whatever its age,
     ///   so in a call made after the first price at the new scale it divides that price too. Until
@@ -806,6 +818,48 @@ mod tests {
         assert_eq!(price(&mut tap), Some(dec!(50)));
         feed.splits_tx.send(applied("next split")).unwrap();
         assert_eq!(price(&mut tap), Some(dec!(25)));
+    }
+
+    /// An undo takes the tap's market back once, and one of a split the tap never restated for, as
+    /// after a restart, changes nothing.
+    #[test]
+    fn an_undone_split_takes_the_tap_s_market_back_once() {
+        let events = (0..4).map(|_| trade(1, dec!(7)));
+        let stream = futures::stream::iter(std::iter::once(trade(0, dec!(100))).chain(events));
+        let (mut tap, feed) = PaperMarketFeed::tap(stream);
+        let instruments =
+            IndexedInstruments::new([instrument(ExchangeId::BinanceSpot, "btc", "usdt")]);
+        let listed =
+            generate_execution_instrument_map(&instruments, ExchangeId::BinanceSpot).unwrap();
+        let undo = |id: &str, undone: &str| {
+            let instrument = InstrumentIndex(0);
+            let kind = CorporateActionKind::UndoStockSplit { id: undone.into() };
+            Arc::new(AppliedSplit {
+                id: id.into(),
+                instrument,
+                split: FoldSplit::new(&listed, instrument, &kind, Timestamp::MIN).unwrap(),
+            })
+        };
+        let mut price_after = |applied: Vec<Arc<AppliedSplit>>| {
+            for applied in applied {
+                feed.splits_tx.send(applied).unwrap();
+            }
+            assert!(tap.next().now_or_never().flatten().is_some());
+            tap.market[&InstrumentIndex(0)].price()
+        };
+
+        assert_eq!(price_after(vec![]), Some(dec!(100)));
+        assert_eq!(
+            price_after(vec![split_of(&listed, "split")]),
+            Some(dec!(50))
+        );
+        assert_eq!(price_after(vec![undo("other", "unknown")]), Some(dec!(50)));
+        let undone = undo("undo", "split");
+        assert_eq!(
+            price_after(vec![Arc::clone(&undone), undone]),
+            Some(dec!(100))
+        );
+        assert_eq!(price_after(vec![undo("undo", "split")]), Some(dec!(100)));
     }
 
     /// The tap can be taking in an event at the old scale while the venue books a split, so the

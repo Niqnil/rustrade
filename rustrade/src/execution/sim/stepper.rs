@@ -455,7 +455,8 @@ where
     ///   [`SimStepError::StartMismatch`] if its positions on the venues' instruments differ from
     ///   the venues' [`SimStart`](super::SimStart). Both are checked on the first call only.
     /// - [`RustradeError::CorporateActionRefused`] if a venue refuses a corporate action the
-    ///   `Engine` would have applied.
+    ///   `Engine` would have applied, or would undo a split the `Engine` will not because it was
+    ///   shown a fill since: see [`SimRunner`](super::SimRunner).
     /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills faster
     ///   than the source supplies events — see [`with_feedback_limit`](Self::with_feedback_limit).
     /// - [`SimStepError::EngineStopped`] if the `Engine` reports a terminal audit.

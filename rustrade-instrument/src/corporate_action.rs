@@ -6,6 +6,7 @@ use jiff::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 mod split_history;
 pub use split_history::{SplitHistory, SplitHistoryError};
@@ -141,6 +142,22 @@ pub enum CorporateActionKind {
         /// docs for the forward/reverse convention.
         ratio: SplitRatio,
     },
+    /// Undoes a stock split that was applied by mistake: one that never took place, or one given
+    /// the wrong ratio. To correct a ratio, undo the split, then apply the right one under an id of
+    /// its own.
+    ///
+    /// Not a market fact, as a venue announces no such thing, but a correction to one. It names
+    /// the split by the id it was applied under, so whoever applied it puts back exactly what that
+    /// split changed, the options on the equity included. A second split of `1 / ratio` does not:
+    /// it leaves the options as they are, being no whole-number forward split, and rounds.
+    ///
+    /// Whoever applied the split decides when it can still be undone: see
+    /// `EngineEvent::CorporateAction` in `rustrade`, and `SimulatedVenue::apply_corporate_action`
+    /// in `rustrade-execution`.
+    UndoStockSplit {
+        /// The id the split was applied under.
+        id: SmolStr,
+    },
 }
 
 impl CorporateActionKind {
@@ -205,8 +222,9 @@ impl CorporateActionKind {
     /// - `Some(`[`NonStandard`](SplitAdjustmentKind::NonStandard)`)` — every reverse split, every
     ///   *fractional* forward split, and the `ratio == 1` no-op, none of which the engine can adjust
     ///   in place;
-    /// - `None` — this action is **not a split** and so has no split classification (a future
-    ///   dividend, spin-off, …).
+    /// - `None` — this action is **not a split** and so has no split classification: an
+    ///   [`UndoStockSplit`](Self::UndoStockSplit), which names a split without its ratio, or a
+    ///   future dividend, spin-off, ….
     ///
     /// A `StockSplit`'s `ratio` is **standard** iff it is a whole number strictly greater than one
     /// (`ratio > 1 && ratio.fract() == 0`). A non-positive `ratio` cannot occur: the field is a
@@ -229,6 +247,7 @@ impl CorporateActionKind {
                     SplitAdjustmentKind::NonStandard
                 })
             }
+            Self::UndoStockSplit { .. } => None,
         }
     }
 }
@@ -465,6 +484,18 @@ mod tests {
                 d(shares)
             );
         }
+    }
+
+    #[test]
+    fn an_undone_split_has_no_split_kind_and_keeps_its_id_on_the_wire() {
+        let undo = CorporateActionKind::UndoStockSplit { id: "xyz".into() };
+        assert_eq!(undo.split_kind(), None);
+        let json = serde_json::to_string(&undo).unwrap();
+        assert_eq!(json, r#"{"UndoStockSplit":{"id":"xyz"}}"#);
+        assert_eq!(
+            serde_json::from_str::<CorporateActionKind>(&json).unwrap(),
+            undo
+        );
     }
 
     /// Build a `StockSplit` from a raw ratio for assertions (panics on a non-positive ratio, which

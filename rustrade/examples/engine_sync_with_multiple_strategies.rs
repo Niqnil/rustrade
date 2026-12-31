@@ -17,7 +17,7 @@ use rustrade::{
                 filter::InstrumentFilter,
             },
             order::in_flight_recorder::InFlightRequestRecorder,
-            position::{PositionId, PositionManager, TradeOutcome},
+            position::{PnlUnrealisedUpdate, PositionId, PositionManager, TradeOutcome},
             trading::TradingState,
         },
     },
@@ -124,6 +124,19 @@ impl StrategyCustomInstrumentData {
             let mut exited = position.into_exited(None);
             exited.time_exit = exited.time_exit.max(effective_time);
             self.tear.update_from_position(&exited);
+        }
+    }
+
+    /// Take back what a split changed, from this strategy as it was `before`, now that the split is
+    /// undone. Nothing has traded since, or the engine would have refused, so it is all put back.
+    fn undo_split(&mut self, before: Self, price: Option<Decimal>) {
+        *self = before;
+        if let Some(price) = price {
+            for position in self.position.positions.values_mut() {
+                if position.update_pnl_unrealised(price) == PnlUnrealisedUpdate::Overflowed {
+                    warn!(%price, "unrealised PnL overflowed at the price an undone split left");
+                }
+            }
         }
     }
 
@@ -336,6 +349,14 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
         for strategy in [&mut self.strategy_a, &mut self.strategy_b] {
             strategy.apply_split(ratio, policy, price, effective_time);
         }
+    }
+
+    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
+        self.market_data
+            .undo_split(before.market_data, ratio, effective_time);
+        let price = self.market_data.price();
+        self.strategy_a.undo_split(before.strategy_a, price);
+        self.strategy_b.undo_split(before.strategy_b, price);
     }
 }
 

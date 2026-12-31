@@ -94,13 +94,14 @@ impl SplitHistory {
 
     /// The schedule of the stock splits in `actions`, all for one instrument, each taking effect
     /// at midnight UTC on its effective date ([`split_effective_instant`], right for US
-    /// sessions). Every action is a stock split today. A kind added later that does not move the
-    /// share basis is to be skipped, and the match on the kind has no catch-all arm, so adding one
-    /// forces that choice here. Every action, skipped or not, must be for the same instrument.
+    /// sessions). A kind added later that does not move the share basis is to be skipped, and the
+    /// match on the kind has no catch-all arm, so adding one forces that choice here. Every action,
+    /// skipped or not, must be for the same instrument.
     ///
     /// # Errors
     /// - [`SplitHistoryError::MixedInstruments`] if an action is for another instrument than
     ///   the first.
+    /// - [`SplitHistoryError::UndoneSplit`] if an action undoes a split.
     /// - [`SplitHistoryError::MissingEffectiveDate`] if a split has no effective date.
     /// - [`SplitHistoryError::EffectiveDateOutOfRange`] if a split's effective date has no
     ///   midnight in [`Timestamp`]'s range.
@@ -116,6 +117,9 @@ impl SplitHistory {
             // No `_` arm: a new kind must decide here whether it moves the share basis.
             let ratio = match action.kind {
                 CorporateActionKind::StockSplit { ratio } => ratio,
+                CorporateActionKind::UndoStockSplit { .. } => {
+                    return Err(SplitHistoryError::UndoneSplit { index });
+                }
             };
             let date = action
                 .effective_date
@@ -227,6 +231,15 @@ pub enum SplitHistoryError {
     #[error("the action at index {index} is for another instrument than the first")]
     #[non_exhaustive]
     MixedInstruments {
+        /// Its index in the actions given.
+        index: usize,
+    },
+    /// The action at `index` undoes a split. It names the split by an id, which a
+    /// [`CorporateAction`] does not carry, so which of the others to leave out is unknown: leave
+    /// out both.
+    #[error("the action at index {index} undoes a split, so leave out both")]
+    #[non_exhaustive]
+    UndoneSplit {
         /// Its index in the actions given.
         index: usize,
     },
@@ -403,6 +416,16 @@ mod tests {
                 effective: ts("2020-01-10T00:00:00Z")
             })
         );
+    }
+
+    #[test]
+    fn an_undone_split_is_refused() {
+        let undo = CorporateActionKind::UndoStockSplit { id: "xyz".into() };
+        let result = SplitHistory::from_actions(&[
+            CorporateAction::new("XYZ", split(2, 1), Some(date(2020, 1, 10))),
+            CorporateAction::new("XYZ", undo, Some(date(2020, 1, 10))),
+        ]);
+        assert_eq!(result, Err(SplitHistoryError::UndoneSplit { index: 1 }));
     }
 
     #[test]

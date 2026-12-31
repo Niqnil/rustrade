@@ -277,21 +277,50 @@ pub enum EngineEvent<
     ///   daily bars close well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
-    /// - A same-day **correction** is expressed as two distinct events with distinct `id`s — a
-    ///   reversal (`ratio = 1 / old`) followed by the corrected split — so neither is suppressed
-    ///   by the idempotency guard. Give the reversal the original split's `effective_time` and the
-    ///   corrected split the true one: a later instant would restate prices that arrived since,
-    ///   which are already on the new scale. This does **not** correct options, which are adjusted
-    ///   for a whole-number forward split alone. Where the wrong split was one, its reversal is
-    ///   not: the options stay adjusted, and a corrected split of that kind adjusts them a second
-    ///   time. Where the wrong split was a reverse one, it left the options alone, but its reversal
-    ///   can be a whole-number forward split (10 for a 1-for-10), which adjusts them.
+    /// - Correct a split applied by mistake as `# Correcting a split` below says, not with a second
+    ///   split of `1 / ratio`.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it
     ///   still classifies as non-standard and emits `OptionPositionsRequireIdentityChange` for any
     ///   option positions on the underlying, and — under [`SplitRoundingPolicy::Floor`] — it floors
     ///   any pre-existing *fractional* equity `quantity_abs` down to a whole share count, emitting a
     ///   spurious `SplitRemainder` for a sliver no real corporate action disposed. Both are
     ///   misleading noise for what changed nothing.
+    ///
+    /// # Correcting a split
+    /// A split that never took place, or was given the wrong ratio, is undone by a
+    /// [`CorporateActionKind::UndoStockSplit`] on the same `instrument`, which names the split's
+    /// `id` and has an `id` of its own. To correct a ratio, inject the right split next, under a
+    /// third `id` and with the split's true `effective_time`.
+    ///
+    /// The engine puts back what it recorded at the split: the positions, the strike of each option
+    /// it adjusted, and the terms of each order the venue has not reported since. Each instrument's
+    /// data state puts back the market it held before the split, but for what it observed since,
+    /// with
+    /// [`InstrumentDataState::undo_split`](engine::state::instrument::data::InstrumentDataState::undo_split).
+    /// The engine reports [`EngineOutput::SplitUndone`](engine::EngineOutput::SplitUndone). Give
+    /// the undo the instant it is injected at as its `effective_time`: the split's own is on
+    /// record. `policy` is not used.
+    ///
+    /// The record is part of the engine's state, but not of an
+    /// [`EngineCheckpoint`](engine::state::position::EngineCheckpoint): see its
+    /// `# After a split`.
+    ///
+    /// Undo a split before trading on it. The undo is refused, with an
+    /// [`EngineOutput::UnsupportedCorporateAction`](engine::EngineOutput::UnsupportedCorporateAction)
+    /// giving the reason and nothing changed, when:
+    /// - the equity, or an option the split adjusted, has traded since
+    ///   ([`TradedSinceSplit`](engine::UnsupportedCorporateActionReason::TradedSinceSplit)). A fill
+    ///   is on the market's own scale while the position was on the split's, so no undoing gives
+    ///   the right position, nor the right realised PnL. Reconcile the position with the venue's,
+    ///   or in a backtest correct the split and run again;
+    /// - the split rounded a fraction of a share off a position
+    ///   ([`SplitDisposedFraction`](engine::UnsupportedCorporateActionReason::SplitDisposedFraction));
+    /// - it is not the last one applied to the instrument, or was undone already
+    ///   ([`SplitNotLast`](engine::UnsupportedCorporateActionReason::SplitNotLast)), or was never
+    ///   applied ([`SplitNotApplied`](engine::UnsupportedCorporateActionReason::SplitNotApplied)).
+    ///
+    /// What a position was charged or paid while the split stood, such as a holding cost on the
+    /// wrong number of shares, stays as the venue booked it.
     ///
     /// # Backtest ordering caveat — inject chronologically
     /// The no-look-ahead guarantee holds only if actions are injected in **chronological order**.

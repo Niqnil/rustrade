@@ -19,7 +19,7 @@ use crate::{
             fee::FeeConversion,
             instrument::{
                 AccountEventApplied, CashFlowRouted, ExpiryHandling, FillBooked, LongOptionExpiry,
-                OptionSplitPlan, ReduceOnlyCapped, data::InstrumentDataState,
+                OptionSplitPlan, ReduceOnlyCapped, SplitUndoPlan, data::InstrumentDataState,
                 filter::InstrumentFilter,
             },
             order::{
@@ -1078,7 +1078,12 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     ///    strike-divided twice — surfaced as a per-option
     ///    [`EngineOutput::CorporateActionAlreadyProcessed`]. The non-standard path mutates no option
     ///    state and therefore records nothing on the options.
-    /// 6. Record `id` in the **target's** `corporate_actions_processed`.
+    /// 6. Record `id` in the **target's** `corporate_actions_processed`, and what the split changed
+    ///    in its `last_split`, as step 5 does on each option it adjusts.
+    ///
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) takes steps 0 to 2, then puts
+    /// back what the split it names recorded: see `# Correcting a split` on
+    /// [`EngineEvent::CorporateAction`].
     ///
     /// # Missing last price
     /// If the instrument's last price is unavailable the split is **still applied** and the `id`
@@ -1138,7 +1143,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 instrument = ?key,
                 effective_time = ?engine_time,
                 "CorporateAction id already processed — skipping (idempotent). Ensure each \
-                 action (incl. same-day corrections) carries a unique id."
+                 action, the undoing of a split included, carries a unique id."
             );
             // Surface the idempotent skip on the output/audit stream (distinct from the
             // rejection paths' UnsupportedCorporateAction — this is a non-mutating no-op, not a
@@ -1180,24 +1185,48 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             return outputs;
         };
 
-        // Step 2b: extract the split ratio. `CorporateActionKind` is `#[non_exhaustive]` and
-        // defined in another crate, so the compiler mandates this `else` arm even though
-        // `StockSplit` is currently the only variant. It is runtime-unreachable until a second
-        // kind exists, then becomes the "action kind not supported" rejection. Do NOT record `id`.
-        let CorporateActionKind::StockSplit { ratio } = kind else {
-            warn!(
-                %id,
-                instrument = ?key,
-                kind = ?kind,
-                "CorporateAction kind not supported (stock splits only). Emitting \
-                 UnsupportedCorporateAction; id NOT recorded (retryable once supported)."
-            );
-            outputs.push(EngineOutput::UnsupportedCorporateAction {
-                instrument: *key,
-                kind: kind.clone(),
-                reason: UnsupportedCorporateActionReason::ActionKindNotSupported,
-            });
-            return outputs;
+        // Step 2b: extract the split ratio, or undo a split. `CorporateActionKind` is
+        // `#[non_exhaustive]` and defined in another crate, so the compiler mandates the last arm.
+        // It is runtime-unreachable until another kind exists, then becomes the "action kind not
+        // supported" rejection. Do NOT record `id`.
+        let ratio = match kind {
+            CorporateActionKind::StockSplit { ratio } => ratio,
+            CorporateActionKind::UndoStockSplit { id: undone } => {
+                match split_target.prepare_split_undo(undone) {
+                    Ok(plan) => self.undo_split(id, key, plan, &mut outputs),
+                    Err(reason) => {
+                        warn!(
+                            %id,
+                            instrument = ?key,
+                            %undone,
+                            ?reason,
+                            "CorporateAction: the split cannot be undone — nothing was mutated. \
+                             Emitting UnsupportedCorporateAction; id NOT recorded."
+                        );
+                        outputs.push(EngineOutput::UnsupportedCorporateAction {
+                            instrument: *key,
+                            kind: kind.clone(),
+                            reason,
+                        });
+                    }
+                }
+                return outputs;
+            }
+            _ => {
+                warn!(
+                    %id,
+                    instrument = ?key,
+                    kind = ?kind,
+                    "CorporateAction kind not supported (stock splits only). Emitting \
+                     UnsupportedCorporateAction; id NOT recorded (retryable once supported)."
+                );
+                outputs.push(EngineOutput::UnsupportedCorporateAction {
+                    instrument: *key,
+                    kind: kind.clone(),
+                    reason: UnsupportedCorporateActionReason::ActionKindNotSupported,
+                });
+                return outputs;
+            }
         };
         // `ratio` is a validated `SplitRatio` (always `> 0`, enforced at construction and on
         // deserialization), so the engine's split arithmetic can never receive a degenerate ratio
@@ -1229,6 +1258,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             id,
             ratio,
             policy,
+            effective_time,
             adjust_options_in_place,
         ) {
             Ok(plan) => plan,
@@ -1419,14 +1449,57 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             self.emit_option_identity_change(id, key, ratio, &mut outputs);
         }
 
-        // Step 6: record the `id` — the action has now been applied.
-        self.state
-            .instruments
-            .instrument_index_mut(key)
+        // Step 6: record the `id` — the action has now been applied — and what it changed, for it
+        // to be undone.
+        let instrument_state = self.state.instruments.instrument_index_mut(key);
+        instrument_state
             .corporate_actions_processed
             .insert(id.clone());
+        instrument_state.last_split = Some(Box::new(split_plan.equity_record));
 
         outputs
+    }
+
+    /// Commits `plan`, which undoes a split of the equity `key`, under `id`, and reports it.
+    fn undo_split<OnTradingDisabled, OnDisconnect>(
+        &mut self,
+        id: &SmolStr,
+        key: &InstrumentIndex,
+        plan: SplitUndoPlan,
+        outputs: &mut Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>,
+    ) where
+        InstrumentData: InstrumentDataState,
+    {
+        let (undone, ratio) = (plan.undone.clone(), plan.ratio);
+        let legs = self.state.instruments.commit_split_undo(id, plan);
+        // First, so that the orders listed after it read as put back, not as split.
+        outputs.push(EngineOutput::SplitUndone {
+            instrument: *key,
+            id: undone,
+            ratio,
+            options: legs
+                .iter()
+                .map(|leg| leg.instrument)
+                .filter(|instrument| instrument != key)
+                .collect(),
+        });
+        for leg in legs {
+            for position_id in leg.pnl_overflowed {
+                warn!(
+                    %id,
+                    instrument = ?leg.instrument,
+                    ?position_id,
+                    "CorporateAction: the unrealised PnL of a position overflowed Decimal once its \
+                     split was undone — set to 0, corrected on the next market tick."
+                );
+            }
+            if !leg.orders.is_empty() {
+                outputs.push(EngineOutput::OpenOrdersAtSplit {
+                    instrument: leg.instrument,
+                    orders: leg.orders,
+                });
+            }
+        }
     }
 
     /// Commit the **standard**-split option leg: adjust every registered option on the splitting
@@ -1457,7 +1530,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         id: &SmolStr,
         ratio: SplitRatio,
         effective_time: Timestamp,
-        options: Vec<OptionSplitPlan>,
+        options: Vec<OptionSplitPlan<InstrumentData>>,
         outputs: &mut Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>,
     ) where
         InstrumentData: InstrumentDataState,
@@ -1485,6 +1558,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             // an unheld option, whose adjustment is otherwise a silent registry fix with no
             // position event, carries the same evidence a held one does.
             option_state.corporate_actions_processed.insert(id.clone());
+            option_state.last_split = Some(Box::new(opt_plan.record));
 
             // Rescale the option's tracked orders BEFORE the unheld early-out and before adjusting
             // any positions, keeping each one's terms for the observable — the engine cancels
@@ -1895,7 +1969,8 @@ pub enum EngineOutput<
     },
 
     /// The orders an instrument tracked when a split was applied, with the terms the engine
-    /// rescaled each to.
+    /// rescaled each to. Also those it put back when the split was undone: there, `pre_split` holds
+    /// the terms before the undoing and `post_split` those after it.
     ///
     /// The engine rescales its **view** of each order exactly (quantity and filled quantity × the
     /// ratio, prices ÷ the ratio, no rounding) and takes the venue's next report of it whatever it
@@ -2226,6 +2301,21 @@ pub enum EngineOutput<
     ///
     /// **Boxed**, because it carries a whole trade.
     FillBooked(Box<FillBooked<AssetIndex, InstrumentKey>>),
+
+    /// Observable record that a split was undone by an
+    /// [`UndoStockSplit`](CorporateActionKind::UndoStockSplit): every position it rescaled, and the
+    /// strike of every option it adjusted, is back to what it was before the split. Followed by an
+    /// [`OpenOrdersAtSplit`](Self::OpenOrdersAtSplit) for each instrument with an order put back.
+    SplitUndone {
+        /// The equity whose split was undone.
+        instrument: InstrumentKey,
+        /// The id the split was applied under, not the undo's own.
+        id: SmolStr,
+        /// The ratio the split was applied with.
+        ratio: SplitRatio,
+        /// The options the split had adjusted, and which are back on their terms before it.
+        options: Vec<InstrumentKey>,
+    },
 }
 
 /// One order an instrument tracked when a split was applied, carried by an
@@ -2426,6 +2516,24 @@ pub enum UnsupportedCorporateActionReason {
     /// [`InstrumentStates::get_index`](crate::engine::state::instrument::InstrumentStates::get_index),
     /// since `instrument_index` would panic on it.
     UnknownInstrument,
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) names an id no action on the
+    /// instrument was applied under.
+    SplitNotApplied,
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) names a split that is not the
+    /// last one applied to the instrument: another was applied after it, or it was already undone.
+    /// Also one applied by a release that kept no record of what a split changed, in a state
+    /// restored from its snapshot.
+    SplitNotLast,
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) names a split since which the
+    /// equity, or an option the split adjusted, has traded, or a position in one has changed
+    /// otherwise, as at an expiry. Such a fill is on the market's own scale and the position is
+    /// not, so neither the position nor the PnL it realised can be put right by undoing the split:
+    /// reconcile the position with the venue's. In a backtest, correct the split and run again.
+    TradedSinceSplit,
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) names a split that rounded a
+    /// fraction of a share off a position, under [`SplitRoundingPolicy::Floor`]: the
+    /// [`SplitRemainder`](EngineOutput::SplitRemainder) it reported may have been paid out since.
+    SplitDisposedFraction,
 }
 
 /// Output produced by the [`Engine`] updating from an [`TradingState`], used to construct

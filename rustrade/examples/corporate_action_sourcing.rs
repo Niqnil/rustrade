@@ -136,7 +136,7 @@ fn build_event(action: &CorporateAction<SmolStr>) -> Option<EngineEvent> {
 
     Some(EngineEvent::CorporateAction {
         // (a) a unique, source-stable id — the sole idempotency key. A same-day correction would be
-        //     a second event with a *different* id (a reversal followed by the corrected split).
+        //     a second event with a *different* id (an `UndoStockSplit`, then the right split).
         id: format!("{}-{}-split", action.instrument, effective_date).into(),
         instrument,
         // The market fact carries straight through, ratio and all.

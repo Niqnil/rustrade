@@ -4,7 +4,7 @@ use crate::engine::{
     Processor,
     state::instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
 };
-use fnv::FnvHashMap;
+use fnv::{FnvHashMap, FnvHashSet};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{
@@ -20,6 +20,7 @@ use rustrade_instrument::{
     corporate_action::{CorporateActionKind, SplitAdjustmentKind, SplitRatio, SplitRoundingPolicy},
     instrument::{InstrumentIndex, kind::InstrumentKind},
 };
+use smol_str::SmolStr;
 use std::{fmt::Debug, sync::atomic::AtomicU64};
 use tracing::warn;
 
@@ -56,7 +57,10 @@ static UNMAPPED_TRADING_STATES_IGNORED: AtomicU64 = AtomicU64::new(0);
 /// [`SimRunner`]: super::SimRunner
 pub trait VenueMarketUpdate: Sized {
     /// Everything needed to answer "what is this instrument's market right now".
-    type State: Default + Debug;
+    ///
+    /// `Clone` because a split keeps a copy of the state before it, for
+    /// [`undo_split`](Self::undo_split).
+    type State: Clone + Default + Debug;
 
     /// Folds one market event into `state`.
     fn apply(state: &mut Self::State, event: &MarketEvent<InstrumentIndex, Self>);
@@ -79,6 +83,22 @@ pub trait VenueMarketUpdate: Sized {
     /// There is no default body: it could only do nothing, and a kind that keeps a price would
     /// then fill orders at the old one with no error.
     fn apply_split(state: &mut Self::State, ratio: SplitRatio, effective_time: Timestamp);
+
+    /// Puts back what [`apply_split`](Self::apply_split) changed in `state` for the last split of
+    /// this instrument, which was applied by mistake. `before` is the state as it was just before
+    /// that split, and `ratio` and `effective_time` are those the split was applied with.
+    ///
+    /// Called once for each split a venue undoes, on every state the split restated. Which values
+    /// to take from `before`, and which to keep, is as [`InstrumentDataState::undo_split`] says, so
+    /// that the venue and the `Engine` go on pricing a fill alike.
+    ///
+    /// There is no default body, for the reason [`apply_split`](Self::apply_split) has none.
+    fn undo_split(
+        state: &mut Self::State,
+        before: Self::State,
+        ratio: SplitRatio,
+        effective_time: Timestamp,
+    );
 
     /// How much is on offer at each side of [`snapshot`](Self::snapshot), where the feed says.
     ///
@@ -258,18 +278,125 @@ where
         .with_reference(reference)
 }
 
-/// A stock split as the folds of a market feed take it: which it restates, and how.
+/// A stock split, or the undoing of one, as the folds of a market feed take it: which it restates,
+/// and how.
 #[derive(Debug, Clone)]
 pub(crate) struct FoldSplit {
-    /// The split equity, and each option on it that the split adjusts in place.
+    /// The split equity, and each option on it that the split adjusts in place. For an undo, every
+    /// option on it, as the action does not say whether its split adjusted them.
     adjusted: Vec<InstrumentIndex>,
+    change: FoldChange,
+    /// The fills of those instruments the venue had made at the split and the `Engine` had not
+    /// been shown, by their number in the runner's queue. None for a paper venue, which does not
+    /// know them.
+    pub(crate) fills_undelivered: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
+enum FoldChange {
+    Split {
+        ratio: SplitRatio,
+        effective_time: Timestamp,
+    },
+    /// Undoes the split applied to the same equity under this id.
+    Undo(SmolStr),
+}
+
+/// The splits a set of folds was restated for, so that each is applied to them once, and the last
+/// of each equity can be undone.
+#[derive(Debug, Default)]
+pub(crate) struct FoldedSplits<State> {
+    /// Each action applied, by the instrument and the id it was applied to and under.
+    applied: FnvHashSet<(InstrumentIndex, SmolStr)>,
+    /// The last split of each equity. A venue undoes no earlier one, so nothing is kept of those.
+    last: FnvHashMap<InstrumentIndex, LastFoldSplit<State>>,
+}
+
+/// The last split a set of folds was restated for on one equity.
+#[derive(Debug)]
+struct LastFoldSplit<State> {
+    id: SmolStr,
     ratio: SplitRatio,
     effective_time: Timestamp,
+    /// See [`FoldSplit::fills_undelivered`].
+    fills_undelivered: Vec<u64>,
+    /// Each fold restated, as it was before.
+    before: Vec<(InstrumentIndex, State)>,
+}
+
+impl<State> FoldedSplits<State> {
+    /// The [`fills_undelivered`](FoldSplit::fills_undelivered) at the split of `instrument` under
+    /// `id`, or none if that is not the last split these folds were restated for.
+    pub(crate) fn fills_undelivered_at(&self, instrument: InstrumentIndex, id: &SmolStr) -> &[u64] {
+        self.last
+            .get(&instrument)
+            .filter(|split| split.id == *id)
+            .map_or(&[], |split| &split.fills_undelivered)
+    }
+
+    /// Restates `market` for `split`, applied to `instrument` under `id`, unless it was already.
+    ///
+    /// An instrument with no event yet is told of a split too, as the `Engine` tells its state: a
+    /// kind may remember the split, to restate an older event by.
+    ///
+    /// Undoing a split these folds were never restated for changes nothing: they began after it,
+    /// as a restored venue's do, so they hold no price from before it.
+    pub(crate) fn restate<Kind>(
+        &mut self,
+        instrument: InstrumentIndex,
+        id: &SmolStr,
+        split: &FoldSplit,
+        market: &mut FnvHashMap<InstrumentIndex, State>,
+    ) where
+        Kind: VenueMarketUpdate<State = State>,
+        State: Clone + Default,
+    {
+        if !self.applied.insert((instrument, id.clone())) {
+            return;
+        }
+        match &split.change {
+            FoldChange::Split {
+                ratio,
+                effective_time,
+            } => {
+                let restate = |adjusted: &InstrumentIndex| {
+                    let state = market.entry(*adjusted).or_default();
+                    let before = state.clone();
+                    Kind::apply_split(state, *ratio, *effective_time);
+                    (*adjusted, before)
+                };
+                let last = LastFoldSplit {
+                    id: id.clone(),
+                    ratio: *ratio,
+                    effective_time: *effective_time,
+                    fills_undelivered: split.fills_undelivered.clone(),
+                    before: split.adjusted.iter().map(restate).collect(),
+                };
+                self.last.insert(instrument, last);
+            }
+            FoldChange::Undo(undone) => {
+                if self
+                    .last
+                    .get(&instrument)
+                    .is_none_or(|last| last.id != *undone)
+                {
+                    return;
+                }
+                let Some(last) = self.last.remove(&instrument) else {
+                    return;
+                };
+                for (adjusted, before) in last.before {
+                    let state = market.entry(adjusted).or_default();
+                    Kind::undo_split(state, before, last.ratio, last.effective_time);
+                }
+            }
+        }
+    }
 }
 
 impl FoldSplit {
-    /// The split in `kind` of `instrument`, one of the instruments of the venue `listed` belongs
-    /// to, or `None` where `kind` is no split.
+    /// The split in `kind` of `instrument`, or the undoing of one, `instrument` being one of the
+    /// venue `listed` belongs to, or `None` where `kind` is neither.
     ///
     /// The options are those the venue and the `Engine` adjust: on the same pair, and only at a
     /// [standard](SplitAdjustmentKind::Standard) split. The pair is of one exchange's assets, each
@@ -280,11 +407,18 @@ impl FoldSplit {
         kind: &CorporateActionKind,
         effective_time: Timestamp,
     ) -> Option<Self> {
-        let CorporateActionKind::StockSplit { ratio } = kind else {
-            return None;
+        let (change, options_adjusted) = match kind {
+            CorporateActionKind::StockSplit { ratio } => (
+                FoldChange::Split {
+                    ratio: *ratio,
+                    effective_time,
+                },
+                kind.split_kind() == Some(SplitAdjustmentKind::Standard),
+            ),
+            CorporateActionKind::UndoStockSplit { id } => (FoldChange::Undo(id.clone()), true),
+            _ => return None,
         };
         let equity = listed.instruments.get_index(instrument.index())?;
-        let options_adjusted = kind.split_kind() == Some(SplitAdjustmentKind::Standard);
 
         let adjusted = listed
             .instruments
@@ -301,27 +435,14 @@ impl FoldSplit {
             .collect();
         Some(Self {
             adjusted,
-            ratio: *ratio,
-            effective_time,
+            change,
+            fills_undelivered: Vec::new(),
         })
     }
 
     /// Whether the split restates the market of `instrument`.
     pub(crate) fn adjusts(&self, instrument: InstrumentIndex) -> bool {
         self.adjusted.contains(&instrument)
-    }
-
-    /// Restates each fold in `market` that the split adjusts, with
-    /// [`VenueMarketUpdate::apply_split`]. An instrument with no event yet is told too, as the
-    /// `Engine` tells its state: a kind may remember the split, to restate an older event by.
-    pub(crate) fn restate<Kind>(&self, market: &mut FnvHashMap<InstrumentIndex, Kind::State>)
-    where
-        Kind: VenueMarketUpdate,
-    {
-        for instrument in &self.adjusted {
-            let state = market.entry(*instrument).or_default();
-            Kind::apply_split(state, self.ratio, self.effective_time);
-        }
     }
 }
 
@@ -345,6 +466,16 @@ impl VenueMarketUpdate for DataKind {
         // The policy rounds positions, and this state keeps none.
         let policy = SplitRoundingPolicy::Fractional;
         InstrumentDataState::apply_split(state, ratio, policy, effective_time);
+    }
+
+    /// Delegates as [`apply_split`](Self::apply_split) does.
+    fn undo_split(
+        state: &mut Self::State,
+        before: Self::State,
+        ratio: SplitRatio,
+        effective_time: Timestamp,
+    ) {
+        InstrumentDataState::undo_split(state, before, ratio, effective_time);
     }
 
     /// The best levels' own sizes, read off the same [`OrderBookL1`] whose prices
@@ -854,6 +985,10 @@ mod tests {
         fn apply_split(state: &mut Self::State, ratio: SplitRatio, _: Timestamp) {
             *state = state.and_then(|price| price.checked_div(ratio.get()));
         }
+
+        fn undo_split(state: &mut Self::State, before: Self::State, _: SplitRatio, _: Timestamp) {
+            *state = before;
+        }
     }
 
     /// The folds a split restates: the equity's, and at a whole-number forward split those of the
@@ -922,12 +1057,66 @@ mod tests {
             let kind = CorporateActionKind::StockSplit {
                 ratio: SplitRatio::new(ratio).unwrap(),
             };
-            FoldSplit::new(&listed, key("spy"), &kind, Timestamp::MIN)
-                .unwrap()
-                .restate::<LastPrice>(&mut market);
+            let before = market.clone();
+            let mut folded = FoldedSplits::default();
+            let mut apply = |id: &str, kind| {
+                let split = FoldSplit::new(&listed, key("spy"), &kind, Timestamp::MIN).unwrap();
+                folded.restate::<LastPrice>(key("spy"), &id.into(), &split, &mut market);
+                market.clone()
+            };
+            assert_eq!(apply("split", kind), expected, "ratio {ratio}");
 
-            assert_eq!(market, expected, "ratio {ratio}");
+            // Undone, each is back, and the one with no price has none still.
+            let undo = CorporateActionKind::UndoStockSplit { id: "split".into() };
+            let undone = apply("undo", undo);
+            for (key, price) in before {
+                assert_eq!(undone[&key], price, "ratio {ratio}");
+            }
         }
+    }
+
+    /// A venue undoes only the last split, so the folds keep no copy for an earlier one, and one
+    /// undone or applied twice changes nothing more.
+    #[test]
+    fn the_folds_undo_only_the_last_split_and_each_action_once() {
+        let spy = Instrument::new(
+            ExchangeId::Simulated,
+            "spy",
+            "spy",
+            Underlying::new("spy", "usd"),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        );
+        let instruments = IndexedInstruments::new([spy]);
+        let listed =
+            generate_execution_instrument_map(&instruments, ExchangeId::Simulated).unwrap();
+        let key = InstrumentIndex::new(0);
+        let split = |ratio| CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(ratio).unwrap(),
+        };
+        let undo = |id: &str| CorporateActionKind::UndoStockSplit { id: id.into() };
+        let mut market = FnvHashMap::from_iter([(key, Some(dec!(60)))]);
+        let mut folded = FoldedSplits::default();
+        let mut apply = |id: &str, kind| {
+            let mut split = FoldSplit::new(&listed, key, &kind, Timestamp::MIN).unwrap();
+            split.fills_undelivered = vec![7];
+            folded.restate::<LastPrice>(key, &id.into(), &split, &mut market);
+            let waiting = |id: &str| folded.fills_undelivered_at(key, &id.into()).len();
+            (market[&key].unwrap(), waiting("a"), waiting("b"))
+        };
+
+        assert_eq!(apply("a", split(dec!(2))), (dec!(30), 1, 0));
+        assert_eq!(apply("a", split(dec!(2))), (dec!(30), 1, 0), "again");
+        assert_eq!(apply("b", split(dec!(3))), (dec!(10), 0, 1));
+        assert_eq!(apply("undo-a", undo("a")), (dec!(10), 0, 1), "not the last");
+        assert_eq!(apply("undo-b", undo("b")), (dec!(30), 0, 0));
+        assert_eq!(apply("undo-b-again", undo("b")), (dec!(30), 0, 0));
+        assert_eq!(
+            apply("b", split(dec!(3))),
+            (dec!(30), 0, 0),
+            "its id stays used"
+        );
     }
 
     /// A kind without bars reports none, so a venue holding market orders for the next bar

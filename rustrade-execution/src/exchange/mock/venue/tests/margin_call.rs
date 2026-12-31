@@ -695,6 +695,37 @@ fn a_split_overnight_is_not_a_purchase() {
     assert_eq!(net(&venue, spy()), d("400"));
 }
 
+/// 200 shares held at the last cutoff are 200 again, not 100 bought since.
+#[test]
+fn a_split_undone_overnight_is_not_a_purchase() {
+    let mut venue = account_at("10000", LIQUIDATE_DAILY, "2023-11-15T15:00:00Z");
+    fills(&mut venue, spy_name(), Side::Buy, "200");
+    let _ = venue.advance_time(at("2023-11-15T20:50:00Z"));
+    let _ = set(&mut venue, spy_name(), "90", "2023-11-15T20:55:00Z");
+    let held = venue.stock_calls.clone();
+    let ratio = SplitRatio::new(d("0.5")).unwrap();
+    for (id, kind) in [
+        ("wrong", CorporateActionKind::StockSplit { ratio }),
+        (
+            "undo",
+            CorporateActionKind::UndoStockSplit { id: "wrong".into() },
+        ),
+    ] {
+        let applied = venue.apply_corporate_action(
+            id,
+            &spy_name(),
+            &kind,
+            SplitRoundingPolicy::Fractional,
+            at("2023-11-16T05:00:00Z"),
+        );
+        assert_eq!(applied.response, CorporateActionResponse::Applied, "{id}");
+    }
+    assert_eq!(venue.stock_calls, held);
+    let _ = set(&mut venue, spy_name(), "90", "2023-11-16T15:00:00Z");
+    assert_eq!(venue.advance_time(at("2023-11-16T20:50:00Z")), []);
+    assert_eq!(net(&venue, spy()), d("200"));
+}
+
 #[test]
 fn a_restored_venue_keeps_the_calls_and_when_they_fall_due() {
     let margin = finra().with_enforcement(call(1));

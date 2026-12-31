@@ -478,7 +478,11 @@ fn a_restored_venue_remembers_the_actions_it_applied() {
     let snapshot = venue.snapshot();
     let json = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(
-        json["corporate_actions_applied"],
+        json["corporate_actions_by_instrument"][0][0],
+        serde_json::json!(instrument_name())
+    );
+    assert_eq!(
+        json["corporate_actions_by_instrument"][0][1]["ids"],
         serde_json::json!(["split-1"])
     );
 
@@ -501,10 +505,16 @@ fn a_restored_venue_remembers_the_actions_it_applied() {
 fn a_snapshot_of_a_venue_that_applied_no_action_is_written_as_before() {
     let json = serde_json::to_value(quoted_venue().snapshot()).unwrap();
 
-    assert!(
-        json.get("corporate_actions_applied").is_none(),
-        "left out when empty, so an older reader sees no new field: {json}"
-    );
+    for field in [
+        "corporate_actions_applied",
+        "corporate_actions_by_instrument",
+        "traded_since_split",
+    ] {
+        assert!(
+            json.get(field).is_none(),
+            "left out when empty, so an older reader sees no new field: {json}"
+        );
+    }
 }
 
 // -------------------------------------------------------------------------------------------

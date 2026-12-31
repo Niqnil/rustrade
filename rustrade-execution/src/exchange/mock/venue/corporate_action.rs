@@ -25,6 +25,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
+    asset::name::AssetNameExchange,
     corporate_action::{CorporateActionKind, SplitAdjustmentKind, SplitRatio, SplitRoundingPolicy},
     instrument::{
         kind::{InstrumentKind, option::OptionKind},
@@ -34,7 +35,6 @@ use rustrade_instrument::{
 };
 use rustrade_integration::collection::snapshot::Snapshot;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 use thiserror::Error;
 use tracing::warn;
 
@@ -49,7 +49,8 @@ pub type CorporateActionOutcome = VenueOutcome<CorporateActionResponse>;
 pub enum CorporateActionResponse {
     /// The venue applied the action and recorded its id.
     Applied,
-    /// The venue had already applied an action under this id, so it changed nothing.
+    /// The venue had already applied an action under this id to the instrument, so it changed
+    /// nothing.
     AlreadyApplied,
     /// The venue did not apply the action. It changed nothing and did not record the id, so the
     /// same action can be applied once the reason is fixed.
@@ -126,6 +127,24 @@ pub enum CorporateActionRefusal {
     /// apply the action again.
     #[error("a restated short put calls for more collateral than the account has free")]
     OptionCollateralShortfall,
+    /// The action undoes a split, and names an id no action on the instrument was applied under.
+    #[error("no action was applied to the instrument under the id of the split to undo")]
+    SplitNotApplied,
+    /// The action undoes a split that is not the last one applied to the instrument: another was
+    /// applied after it, or it was already undone. Also a split applied by a release that kept no
+    /// record of what it changed, in a venue restored from its snapshot.
+    #[error("the split to undo is not the last one applied to the instrument, or is undone")]
+    SplitNotLast,
+    /// The action undoes a split that paid out a fraction of a share as cash in lieu, under
+    /// [`SplitRoundingPolicy::Floor`].
+    #[error("the split to undo paid out a fraction of a share in cash")]
+    SplitPaidOutFraction,
+    /// The action undoes a split since which the equity, or an option the split adjusted, has
+    /// traded, or the account's holding of one has changed otherwise, as by a delivery at an
+    /// expiry or by interest on a loan of the equity. Such a change is on the market's own scale
+    /// and the holding is not, so undoing the split would not put it right.
+    #[error("the equity, or an option on it, has traded since the split to undo")]
+    TradedSinceSplit,
 }
 
 impl SimulatedVenue {
@@ -214,10 +233,35 @@ impl SimulatedVenue {
     ///   step, but not checked against the instrument's minimums.
     ///
     /// # Idempotent by `id`
-    /// The venue records the id of each action it applies, and changes nothing for an id it has
-    /// already applied, answering [`AlreadyApplied`](CorporateActionResponse::AlreadyApplied). The
-    /// record is part of the venue's [`snapshot`](Self::snapshot). Give each action, including a
-    /// correction of an earlier one, an id of its own.
+    /// The venue records the id of each action it applies to an instrument, and changes nothing for
+    /// an id it has already applied to it, answering
+    /// [`AlreadyApplied`](CorporateActionResponse::AlreadyApplied). The record is part of the
+    /// venue's [`snapshot`](Self::snapshot). An id restored from a snapshot of a release that did
+    /// not record the instrument counts as applied to every one. Give each action, the undoing of a
+    /// split included, an id of its own.
+    ///
+    /// # Undoing a split
+    /// A [`CorporateActionKind::UndoStockSplit`] undoes the last split applied to `instrument`,
+    /// named by its id, by putting back what the venue recorded at it:
+    /// - **Orders:** every order on `instrument`, and on each option the split adjusted, is
+    ///   cancelled, whatever the [`SplitAction`], as each was sent or adjusted at the split's
+    ///   scale.
+    /// - **Holdings:** the balance of the equity, with what is owed of it, and the strike, position
+    ///   and collateral of each option the split adjusted.
+    /// - **Market:** what the venue holds from before the split. What it observed since is left as
+    ///   it is. An instrument not observed since trades nothing until it is, as after a split.
+    ///
+    /// Shares located for a short are given up at the split and at its undoing. `policy` is not
+    /// used.
+    ///
+    /// It is refused once the equity, or an option the split adjusted, has traded, or the holding
+    /// of one has changed otherwise
+    /// ([`TradedSinceSplit`](CorporateActionRefusal::TradedSinceSplit)), if the split paid cash in
+    /// lieu ([`SplitPaidOutFraction`](CorporateActionRefusal::SplitPaidOutFraction)), if another
+    /// was applied since ([`SplitNotLast`](CorporateActionRefusal::SplitNotLast)), and for an id it
+    /// does not know ([`SplitNotApplied`](CorporateActionRefusal::SplitNotApplied)). As for a
+    /// split, an order on another instrument that holds the equity refuses it, and so does a short
+    /// put whose collateral the account can no longer hold.
     ///
     /// # Refused
     /// Each [`CorporateActionRefusal`] is refused with a warning, before anything changes: nothing
@@ -248,22 +292,30 @@ impl SimulatedVenue {
         let response = match self.corporate_action_refusal(id, instrument, kind) {
             Some(response) => response,
             None => {
-                let CorporateActionKind::StockSplit { ratio } = kind else {
-                    unreachable!("corporate_action_refusal refuses every kind but a split");
-                };
-                // A kind this venue does not know yet is taken as non-standard, as the engine
-                // takes it: it touches no option.
-                let options = match kind.split_kind() {
-                    Some(SplitAdjustmentKind::Standard) => OptionSplit::Restate,
-                    _ => OptionSplit::RefuseIfHeld,
-                };
-                match self.plan_split(instrument, *ratio, policy, options) {
-                    Err(reason) => self.refuse_corporate_action(id, instrument, kind, reason),
-                    Ok(plan) => {
-                        self.commit_split(instrument, plan, time_exchange, &mut events);
-                        self.corporate_actions_applied.insert(SmolStr::new(id));
-                        CorporateActionResponse::Applied
+                let applied = match kind {
+                    CorporateActionKind::StockSplit { ratio } => {
+                        // A kind this venue does not know yet is taken as non-standard, as the
+                        // engine takes it: it touches no option.
+                        let options = match kind.split_kind() {
+                            Some(SplitAdjustmentKind::Standard) => OptionSplit::Restate,
+                            _ => OptionSplit::RefuseIfHeld,
+                        };
+                        self.plan_split(instrument, *ratio, policy, options)
+                            .map(|plan| {
+                                self.record_split(id, instrument, *ratio, &plan);
+                                self.commit_split(instrument, plan, time_exchange, &mut events);
+                            })
                     }
+                    CorporateActionKind::UndoStockSplit { id: undone } => {
+                        self.plan_split_undo(instrument, undone).map(|plan| {
+                            self.commit_split_undo(id, instrument, plan, time_exchange, &mut events)
+                        })
+                    }
+                    _ => unreachable!("corporate_action_refusal refuses every other kind"),
+                };
+                match applied {
+                    Ok(()) => CorporateActionResponse::Applied,
+                    Err(reason) => self.refuse_corporate_action(id, instrument, kind, reason),
                 }
             }
         };
@@ -286,22 +338,26 @@ impl SimulatedVenue {
         let Some(traded) = self.instruments.get(instrument) else {
             return refuse(CorporateActionRefusal::UnknownInstrument);
         };
-        if self.corporate_actions_applied.contains(id) {
+        if self.actions.contains(instrument, id) {
             warn!(
                 exchange = %self.exchange,
                 %id,
                 %instrument,
-                "SimulatedVenue already applied a corporate action under this id, so it changed \
-                 nothing. Give each action, including a correction, an id of its own"
+                "SimulatedVenue already applied a corporate action to this instrument under this \
+                 id, so it changed nothing. Give each action, the undoing of a split included, an \
+                 id of its own"
             );
             return Some(CorporateActionResponse::AlreadyApplied);
         }
         if !traded.kind.is_split_eligible() {
             return refuse(CorporateActionRefusal::InstrumentKindNotSupported);
         }
-        let CorporateActionKind::StockSplit { .. } = kind else {
-            return refuse(CorporateActionRefusal::KindNotSupported);
-        };
+        match kind {
+            CorporateActionKind::StockSplit { .. } => {}
+            // Whether the equity is the only one on its pair was checked at the split.
+            CorporateActionKind::UndoStockSplit { .. } => return None,
+            _ => return refuse(CorporateActionRefusal::KindNotSupported),
+        }
         // The underlying is compared by spelling, as `options_on` compares it.
         let ambiguous = self.instruments.iter().any(|(name, listed)| {
             name != instrument
@@ -363,12 +419,7 @@ impl SimulatedVenue {
             order_instrument == instrument || options.binary_search(&order_instrument).is_ok()
         };
 
-        let held_elsewhere = orders
-            .iter()
-            .filter(|order| !split_by_this(&order.key.instrument))
-            .filter_map(|order| orders.resting_order(&order.key.cid)?.reservation.as_ref())
-            .any(|reservation| reservation.asset == *base);
-        if held_elsewhere {
+        if self.holds_elsewhere(base, split_by_this) {
             return Err(CorporateActionRefusal::HeldByAnotherInstrument);
         }
 
@@ -400,13 +451,7 @@ impl SimulatedVenue {
             .collect::<Vec<_>>();
         cancel.sort_unstable();
 
-        let holding = match self.account.balance_after_releases(
-            base,
-            cancel
-                .iter()
-                .filter_map(|cid| orders.resting_order(cid)?.reservation.as_ref()),
-            self.repays_at_cancel(),
-        ) {
+        let holding = match self.balance_after_cancels(base, &cancel) {
             None => None,
             Some(after_cancels) => {
                 let (restated, remainder) = restate_holding(after_cancels, ratio, policy)?;
@@ -468,30 +513,15 @@ impl SimulatedVenue {
         };
 
         let put_collateral = options.iter().try_fold(Decimal::ZERO, |change, option| {
-            self.put_collateral_change(option)
+            self.put_collateral_change(&option.option, option.strike, option.position)
                 .and_then(|more| change.checked_add(more))
                 .ok_or(CorporateActionRefusal::Overflow)
         })?;
-        if put_collateral > Decimal::ZERO {
-            // Held after the cancels release what they held and cash in lieu is paid, as the
-            // commit does it.
-            let quote = &traded.underlying.quote;
-            let free = self
-                .account
-                .balance_after_releases(
-                    quote,
-                    cancel
-                        .iter()
-                        .filter_map(|cid| orders.resting_order(cid)?.reservation.as_ref()),
-                    self.repays_at_cancel(),
-                )
-                .map_or(Decimal::ZERO, |balance| balance.free)
-                + cash_in_lieu
-                    .as_ref()
-                    .map_or(Decimal::ZERO, |paid| paid.amount);
-            if free < put_collateral {
-                return Err(CorporateActionRefusal::OptionCollateralShortfall);
-            }
+        let paid = cash_in_lieu
+            .as_ref()
+            .map_or(Decimal::ZERO, |paid| paid.amount);
+        if !self.can_hold(&traded.underlying.quote, put_collateral, &cancel, paid) {
+            return Err(CorporateActionRefusal::OptionCollateralShortfall);
         }
 
         Ok(SplitPlan {
@@ -508,24 +538,71 @@ impl SimulatedVenue {
         })
     }
 
-    /// How much more quote the short put `restatement` restates must hold: what its restated
-    /// strike and position call for, less what it holds now. Zero for anything else. `None` on
-    /// overflow.
-    fn put_collateral_change(&self, restatement: &OptionRestatement) -> Option<Decimal> {
-        let InstrumentKind::Option(contract) = &self.instruments[&restatement.option].kind else {
-            unreachable!("options_on lists only options");
+    /// Whether an order on an instrument that is not `of_split` holds `base`.
+    pub(super) fn holds_elsewhere(
+        &self,
+        base: &AssetNameExchange,
+        of_split: impl Fn(&InstrumentNameExchange) -> bool,
+    ) -> bool {
+        let orders = self.account.orders();
+        orders
+            .iter()
+            .filter(|order| !of_split(&order.key.instrument))
+            .filter_map(|order| orders.resting_order(&order.key.cid)?.reservation.as_ref())
+            .any(|reservation| reservation.asset == *base)
+    }
+
+    /// The balance of `asset` once the orders `cancel` names are cancelled, or `None` if the
+    /// account has never held it.
+    pub(super) fn balance_after_cancels(
+        &self,
+        asset: &AssetNameExchange,
+        cancel: &[ClientOrderId],
+    ) -> Option<Balance> {
+        let orders = self.account.orders();
+        self.account.balance_after_releases(
+            asset,
+            cancel
+                .iter()
+                .filter_map(|cid| orders.resting_order(cid)?.reservation.as_ref()),
+            self.repays_at_cancel(),
+        )
+    }
+
+    /// Whether the account can hold `more` of `quote`, zero or less included, once the orders
+    /// `cancel` names release what they held and `paid` is paid in.
+    pub(super) fn can_hold(
+        &self,
+        quote: &AssetNameExchange,
+        more: Decimal,
+        cancel: &[ClientOrderId],
+        paid: Decimal,
+    ) -> bool {
+        more <= Decimal::ZERO
+            || self
+                .balance_after_cancels(quote, cancel)
+                .map_or(Decimal::ZERO, |balance| balance.free)
+                + paid
+                >= more
+    }
+
+    /// How much more quote a short put on `option` must hold at `strike` and `position`: what they
+    /// call for, less what it holds now. Zero for anything else. `None` on overflow.
+    pub(super) fn put_collateral_change(
+        &self,
+        option: &InstrumentNameExchange,
+        strike: Decimal,
+        position: Option<NetPosition>,
+    ) -> Option<Decimal> {
+        let InstrumentKind::Option(contract) = &self.instruments[option].kind else {
+            unreachable!("a split adjusts only options, and a restore checks it");
         };
-        let short = restatement
-            .position
-            .filter(|position| position.quantity.is_sign_negative());
+        let short = position.filter(|position| position.quantity.is_sign_negative());
         let (OptionKind::Put, Some(position)) = (contract.kind, short) else {
             return Some(Decimal::ZERO);
         };
-        let Some(held) = self.collateral_held(&restatement.option) else {
-            unreachable!(
-                "the account is short {}, which holds collateral",
-                restatement.option
-            );
+        let Some(held) = self.collateral_held(option) else {
+            unreachable!("the account is short {option}, which holds collateral");
         };
         // The product `InstrumentTerms::short_collateral` takes, so what the venue holds is what
         // the restated position derives, to the last decimal place.
@@ -533,10 +610,29 @@ impl SimulatedVenue {
             .quantity
             .abs()
             .checked_mul(contract.contract_size)?;
-        restatement
-            .strike
-            .checked_mul(units)?
-            .checked_sub(held.amount)
+        strike.checked_mul(units)?.checked_sub(held.amount)
+    }
+
+    /// Holds `more` of `quote` for the short puts a split restated, or releases it when negative,
+    /// and pushes the balance onto `events`. Nothing for zero.
+    pub(super) fn move_put_collateral(
+        &mut self,
+        quote: &AssetNameExchange,
+        more: Decimal,
+        time_exchange: Timestamp,
+        events: &mut Vec<UnindexedAccountEvent>,
+    ) {
+        if more.is_zero() {
+            return;
+        }
+        let balance = match more.is_sign_positive() {
+            true => match self.account.reserve(quote, more, time_exchange) {
+                Ok(balance) => balance,
+                Err(_) => unreachable!("the plan checked {quote}'s free balance holds it"),
+            },
+            false => self.account.release(quote, more.abs(), time_exchange),
+        };
+        events.push(self.build_account_event(Snapshot(balance)));
     }
 
     /// The options this venue lists on the equity `instrument`: those whose underlying is its
@@ -693,19 +789,8 @@ impl SimulatedVenue {
         for option in options {
             self.commit_option_restatement(option, time_exchange);
         }
-        if !put_collateral.is_zero() {
-            let quote = self.instruments[instrument].underlying.quote.clone();
-            let balance = match put_collateral.is_sign_positive() {
-                true => match self.account.reserve(&quote, put_collateral, time_exchange) {
-                    Ok(balance) => balance,
-                    Err(_) => unreachable!("plan_split checked {quote}'s free balance holds it"),
-                },
-                false => self
-                    .account
-                    .release(&quote, put_collateral.abs(), time_exchange),
-            };
-            events.push(self.build_account_event(Snapshot(balance)));
-        }
+        let quote = self.instruments[instrument].underlying.quote.clone();
+        self.move_put_collateral(&quote, put_collateral, time_exchange, events);
 
         for adjustment in adjust {
             self.adjust_for_split(adjustment, time_exchange, events);
@@ -851,25 +936,25 @@ impl SimulatedVenue {
 /// Everything a split changes, worked out by [`SimulatedVenue::plan_split`] and made by
 /// [`SimulatedVenue::commit_split`].
 #[derive(Debug)]
-struct SplitPlan {
+pub(super) struct SplitPlan {
     ratio: Decimal,
     /// The orders cancelled, in that order: by client order id.
     cancel: Vec<ClientOrderId>,
     /// The buy limit orders adjusted, best first.
     adjust: Vec<SplitAdjustment>,
     /// The balance of the equity, or `None` if the account has never held it.
-    holding: Option<SplitHolding>,
+    pub(super) holding: Option<SplitHolding>,
     /// The cash in lieu paid for a fraction of a share, if any.
-    cash_in_lieu: Option<Delivery>,
+    pub(super) cash_in_lieu: Option<Delivery>,
     /// The market held for the equity, restated, if the venue holds one.
-    market: Option<VenueInstrumentMarket>,
+    pub(super) market: Option<VenueInstrumentMarket>,
     /// The equity's borrow price window, restated, if the venue keeps one.
     borrow_prices: Option<super::PriceWindow>,
     /// What the equity's reference price is worked out from, restated, if the venue keeps it.
-    reference_inputs: Option<super::reference::ReferenceInputs>,
+    pub(super) reference_inputs: Option<super::reference::ReferenceInputs>,
     /// The options on the equity, restated: every one the venue lists on a standard split, by
     /// name, and none on any other.
-    options: Vec<OptionRestatement>,
+    pub(super) options: Vec<OptionRestatement>,
     /// How much more quote the restated short puts hold, negative for less: the rounding of
     /// their exactly divided strikes.
     put_collateral: Decimal,
@@ -887,15 +972,15 @@ enum OptionSplit {
 
 /// An option on a split equity, after a standard split.
 #[derive(Debug)]
-struct OptionRestatement {
-    option: InstrumentNameExchange,
+pub(super) struct OptionRestatement {
+    pub(super) option: InstrumentNameExchange,
     strike: Decimal,
     /// The account's position in it, or `None` if it holds none.
-    position: Option<NetPosition>,
+    pub(super) position: Option<NetPosition>,
     /// The market held for it, or `None` if the venue holds none.
-    market: Option<VenueInstrumentMarket>,
+    pub(super) market: Option<VenueInstrumentMarket>,
     /// What its reference price is worked out from, restated, if the venue keeps it.
-    reference_inputs: Option<super::reference::ReferenceInputs>,
+    pub(super) reference_inputs: Option<super::reference::ReferenceInputs>,
 }
 
 /// A buy limit order's terms after a split.
@@ -909,11 +994,11 @@ struct SplitAdjustment {
 
 /// The balance of a split equity.
 #[derive(Debug)]
-struct SplitHolding {
+pub(super) struct SplitHolding {
     /// What the split's cancels leave it, before the split restates it.
-    after_cancels: Balance,
+    pub(super) after_cancels: Balance,
     /// What the split restates it to.
-    restated: Balance,
+    pub(super) restated: Balance,
     /// The fraction of a share taken off it under `Floor`, in post-split shares, paid as cash in
     /// lieu.
     remainder: Decimal,

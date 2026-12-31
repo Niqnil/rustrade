@@ -15,7 +15,7 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
-use market::FoldSplit;
+use market::{FoldSplit, FoldedSplits};
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
@@ -46,6 +46,7 @@ use rustrade_integration::{
     channel::UnboundedRx,
     collection::{FnvIndexMap, snapshot::Snapshot},
 };
+use smol_str::SmolStr;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, VecDeque},
@@ -459,13 +460,25 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// the method's `# What a split does to the options on the equity`.
 ///
 /// The market this runner holds for the instrument and those options is restated with
-/// [`VenueMarketUpdate::apply_split`], so the venue goes on pricing them as the `Engine` does.
+/// [`VenueMarketUpdate::apply_split`], and put back with [`VenueMarketUpdate::undo_split`] when the
+/// split is undone, so the venue goes on pricing them as the `Engine` does.
 ///
 /// A venue can refuse a split it cannot settle, such as a reverse split while the account holds an
 /// option on the equity: see [`CorporateActionRefusal`]. The run then ends with
 /// [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split, as the two
 /// would go on with different share counts. An action the `Engine` refuses for the same reason,
-/// such as a split of an option, changes nothing on either side, and the run goes on.
+/// such as a split of an option, changes nothing on either side, and the run goes on. Undoing a
+/// split that can no longer be undone, as once it has traded, ends the run: correct the split and
+/// run again. So does undoing one if the `Engine` was shown, after the split, a fill the venue made
+/// before it, as the `Engine` then takes the instrument to have traded since the split, and the
+/// venue does not.
+///
+/// **Known limitation:** an `Engine` that holds several positions in one instrument, under
+/// [`OmsMode::Hedging`](crate::engine::state::position::OmsMode::Hedging), rounds each by itself at
+/// a split under [`SplitRoundingPolicy::Floor`], and the venue rounds the one balance it holds. The
+/// two can then hold different share counts after the split. The `Engine` can also refuse, with an
+/// [`EngineOutput::UnsupportedCorporateAction`](crate::engine::EngineOutput::UnsupportedCorporateAction),
+/// to undo a split the venue undoes. The run goes on in both cases.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
@@ -1197,6 +1210,8 @@ where
     /// two venues trading it see one market, and folding the stream once is both cheaper and the
     /// only way they cannot disagree.
     market: FnvHashMap<InstrumentIndex, MarketKind::State>,
+    /// The splits `market` is restated for.
+    splits: FoldedSplits<MarketKind::State>,
     /// Each venue's queued wake-up for its own next deadline.
     pub(crate) wakeups: Wakeups,
     /// The opens of each cancel-then-open group held for each venue, as its `ExecutionManager`
@@ -1282,6 +1297,7 @@ where
             feedback_limit,
             since_source: 0,
             market: FnvHashMap::default(),
+            splits: FoldedSplits::default(),
             wakeups,
             held: FnvHashMap::default(),
             deferred: None,
@@ -1365,6 +1381,7 @@ where
         let routed = route_market(
             &mut self.venues,
             &mut self.market,
+            &mut self.splits,
             &mut self.pending,
             &mut self.seq,
             &mut self.wakeups,
@@ -1534,6 +1551,7 @@ where
 fn route_market<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
@@ -1563,6 +1581,7 @@ where
             route_corporate_action::<MarketKind>(
                 venues,
                 market,
+                splits,
                 pending,
                 seq,
                 wakeups,
@@ -1673,20 +1692,22 @@ where
 /// already rescaled.
 ///
 /// When a venue applies it, the market folded so far for `instrument`, and for each option the split
-/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds. The next
-/// event then adds to a fold on the new scale.
+/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds, and taken
+/// back when the split is undone. The next event then adds to a fold on the scale it is on.
 ///
 /// # Errors
-/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
-/// [`engine_refuses_too`].
+/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply (see
+/// [`engine_refuses_too`]), or undoes a split the `Engine` will not (see
+/// [`fill_shown_since_split`]).
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
-    id: &str,
+    id: &SmolStr,
     instrument: InstrumentIndex,
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
@@ -1708,23 +1729,43 @@ where
         let outcome = slot
             .venue
             .apply_corporate_action(id, name, kind, policy, effective_time);
-        if let CorporateActionResponse::Refused(refusal) = outcome.response
-            && !engine_refuses_too(refusal)
-        {
+        let refusal = match outcome.response {
+            CorporateActionResponse::Refused(refusal) if !engine_refuses_too(refusal) => {
+                Some(refusal)
+            }
+            CorporateActionResponse::Applied
+                if fill_shown_since_split(splits, pending, instrument, kind) =>
+            {
+                Some(CorporateActionRefusal::TradedSinceSplit)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
             return Err(RouteFault::Diverged(
                 RustradeError::CorporateActionRefused {
                     exchange: slot.indexer.map.exchange.value,
                     instrument: name.clone(),
-                    id: id.into(),
+                    id: id.clone(),
                     time: effective_time,
                     refusal,
                 },
             ));
         }
         if outcome.response == CorporateActionResponse::Applied
-            && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
+            && let Some(mut split) =
+                FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
         {
-            split.restate::<MarketKind>(market);
+            split.fills_undelivered = pending
+                .iter()
+                .filter(|Reverse(event)| event.exchange == *exchange)
+                .filter(|Reverse(event)| {
+                    fill_instrument(&event.payload)
+                        .and_then(|name| slot.indexer.map.find_instrument_index(name).ok())
+                        .is_some_and(|filled| split.adjusts(filled))
+                })
+                .map(|Reverse(event)| event.seq)
+                .collect();
+            splits.restate::<MarketKind>(instrument, id, &split, market);
         }
 
         // The action moves the venue's clock, and cancelling an order can end a loan, so either
@@ -1747,13 +1788,46 @@ where
     Ok(())
 }
 
+/// The instrument `payload` tells the `Engine` a fill of, if it does.
+fn fill_instrument(payload: &Payload) -> Option<&InstrumentNameExchange> {
+    match payload {
+        Payload::Deliver(Deliverable::Account(event)) => match &event.kind {
+            AccountEventKind::Trade(trade) => Some(&trade.instrument),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `kind` undoes a split of `instrument` and the `Engine` has been shown, since that split,
+/// a fill the venue made before it.
+///
+/// To the venue the split came after the fill, so it can be undone. To the `Engine` the instrument
+/// has traded since, so it refuses. A fill still on its way when the split is undone is no such
+/// fill: neither side counts it, and it reaches the `Engine` on the scale it was made at.
+fn fill_shown_since_split<State>(
+    splits: &FoldedSplits<State>,
+    pending: &BinaryHeap<Reverse<ScheduledEvent>>,
+    instrument: InstrumentIndex,
+    kind: &CorporateActionKind,
+) -> bool {
+    let CorporateActionKind::UndoStockSplit { id } = kind else {
+        return false;
+    };
+    splits
+        .fills_undelivered_at(instrument, id)
+        .iter()
+        .any(|seq| !pending.iter().any(|Reverse(event)| event.seq == *seq))
+}
+
 /// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
 /// then change nothing, and the run can go on.
 ///
 /// Any other refusal ends the run, a reason added later included, so that none leaves the two sides
 /// apart. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
 /// index lists the instrument is asked, so a venue that does not know it is out of step with the
-/// `Engine`.
+/// `Engine`. One that cannot undo a split ends it too: the `Engine` most likely cannot either, but
+/// a fill still on its way to the `Engine` is one only the venue has seen.
 ///
 /// `KindNotSupported` belongs here only while the `Engine` and the venue model the same kinds.
 fn engine_refuses_too(refusal: CorporateActionRefusal) -> bool {
@@ -3362,6 +3436,10 @@ mod tests {
             assert!(engine_refuses_too(shared), "{shared:?}");
         }
         for venue_alone in [
+            SplitNotApplied,
+            SplitNotLast,
+            SplitPaidOutFraction,
+            TradedSinceSplit,
             UnknownInstrument,
             HeldByAnotherInstrument,
             FractionalShortUnderFloor,

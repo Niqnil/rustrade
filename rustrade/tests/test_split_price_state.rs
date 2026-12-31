@@ -135,9 +135,12 @@ fn split(ratio: Decimal, effective_time: Timestamp) -> EngineEvent<DataKind> {
     }
 }
 
-/// Keeps the arguments of each `apply_split` call.
+/// Keeps the arguments of each `apply_split` call, and of the last `undo_split` call.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct SplitsSeen(Vec<(Decimal, SplitRoundingPolicy, Timestamp)>);
+struct SplitsSeen(
+    Vec<(Decimal, SplitRoundingPolicy, Timestamp)>,
+    Option<(Box<SplitsSeen>, Decimal, Timestamp)>,
+);
 
 impl InstrumentDataState for SplitsSeen {
     type MarketEventKind = DataKind;
@@ -153,6 +156,10 @@ impl InstrumentDataState for SplitsSeen {
         effective_time: Timestamp,
     ) {
         self.0.push((ratio.get(), policy, effective_time));
+    }
+
+    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
+        self.1 = Some((Box::new(before), ratio.get(), effective_time));
     }
 }
 
@@ -172,9 +179,9 @@ impl InFlightRequestRecorder for SplitsSeen {
     fn record_in_flight_amend(&mut self, _: &OrderRequestAmend, _: Timestamp) {}
 }
 
-/// The state of the equity, then of the option, after a split of `ratio`, checked to be the same in
-/// the engine and in a replica fed its audit.
-fn splits_seen(ratio: Decimal, effective_time: Timestamp) -> [SplitsSeen; 2] {
+/// The state of the equity, then of the option, after `actions`, checked to be the same in the
+/// engine and in a replica fed its audit.
+fn splits_seen(actions: &[EngineEvent<DataKind>]) -> [SplitsSeen; 2] {
     type State = EngineState<DefaultGlobalData, SplitsSeen>;
     let start = time("2026-01-14T00:00:00Z");
     let state: State =
@@ -207,8 +214,10 @@ fn splits_seen(ratio: Decimal, effective_time: Timestamp) -> [SplitsSeen; 2] {
         >(),
     );
 
-    engine.process(split(ratio, effective_time));
-    replica.update_from_event::<(), ()>(split(ratio, effective_time), &NoneOneOrMany::None);
+    for action in actions {
+        engine.process(action.clone());
+        replica.update_from_event::<(), ()>(action.clone(), &NoneOneOrMany::None);
+    }
 
     [SPY, CALL].map(|instrument| {
         let seen = &engine.state.instruments.instrument_index(&instrument).data;
@@ -228,20 +237,40 @@ fn splits_seen(ratio: Decimal, effective_time: Timestamp) -> [SplitsSeen; 2] {
 fn a_split_is_applied_to_each_state_the_engine_adjusts() {
     let at = time("2026-01-15T08:00:00Z");
     assert_eq!(
-        splits_seen(dec!(10), at),
+        splits_seen(&[split(dec!(10), at)]),
         [
-            SplitsSeen(vec![(dec!(10), SplitRoundingPolicy::Floor, at)]),
-            SplitsSeen(vec![(dec!(10), SplitRoundingPolicy::Fractional, at)]),
+            SplitsSeen(vec![(dec!(10), SplitRoundingPolicy::Floor, at)], None),
+            SplitsSeen(vec![(dec!(10), SplitRoundingPolicy::Fractional, at)], None),
         ]
     );
     // Not a whole-number forward split: the engine leaves the option as it is.
     assert_eq!(
-        splits_seen(dec!(0.1), at),
+        splits_seen(&[split(dec!(0.1), at)]),
         [
-            SplitsSeen(vec![(dec!(0.1), SplitRoundingPolicy::Floor, at)]),
+            SplitsSeen(vec![(dec!(0.1), SplitRoundingPolicy::Floor, at)], None),
             SplitsSeen::default(),
         ]
     );
+}
+
+/// Each state is given itself as it was before the split, with the split's own ratio and time, and
+/// a state the split did not adjust is not called.
+#[test]
+fn an_undone_split_gives_each_state_it_adjusted_its_own_copy_back() {
+    let at = time("2026-01-15T08:00:00Z");
+    let undo = EngineEvent::CorporateAction {
+        id: "undo".into(),
+        instrument: SPY,
+        kind: CorporateActionKind::UndoStockSplit { id: "split".into() },
+        policy: SplitRoundingPolicy::Floor,
+        effective_time: time("2026-01-16T08:00:00Z"),
+    };
+    for (ratio, option_adjusted) in [(dec!(10), true), (dec!(0.1), false)] {
+        let [equity, option] = splits_seen(&[split(ratio, at), undo.clone()]);
+        let undone = Some((Box::new(SplitsSeen::default()), ratio, at));
+        assert_eq!(equity.1, undone, "{ratio}");
+        assert_eq!(option.1, undone.filter(|_| option_adjusted), "{ratio}");
+    }
 }
 
 type DailyState = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;

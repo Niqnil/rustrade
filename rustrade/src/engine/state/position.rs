@@ -305,6 +305,37 @@ pub(crate) struct PreparedSplit {
     remainder: Decimal,
 }
 
+impl PreparedSplit {
+    /// The values that put back what a split changed.
+    pub(crate) fn restoring(
+        quantity_abs: Decimal,
+        price_entry_average: Decimal,
+        quantity_abs_max: Decimal,
+    ) -> Self {
+        Self {
+            quantity_abs,
+            price_entry_average,
+            quantity_abs_max,
+            remainder: Decimal::ZERO,
+        }
+    }
+
+    /// The quantity the split leaves.
+    pub(crate) fn quantity_abs(&self) -> Decimal {
+        self.quantity_abs
+    }
+
+    /// The entry price the split leaves.
+    pub(crate) fn price_entry_average(&self) -> Decimal {
+        self.price_entry_average
+    }
+
+    /// The fraction of a share the split rounds off.
+    pub(crate) fn remainder(&self) -> Decimal {
+        self.remainder
+    }
+}
+
 /// What [`PositionManager::update_from_trade`] or
 /// [`update_from_trade_with_id`](PositionManager::update_from_trade_with_id) did with a fill.
 ///

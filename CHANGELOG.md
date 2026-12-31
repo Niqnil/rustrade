@@ -43,6 +43,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `png` feature, which adds `resvg`. `ImageOptions` sets the size, the theme and the time range. With
   more bars than fit, neighbours are merged keeping their highs and lows, and the image says so. A
   PNG needs a font for text installed on the machine, whichever it is, and is an error without one.
+- **A split applied by mistake can be undone** (`rustrade`, `rustrade-instrument`,
+  `rustrade-execution`, #1419), with the new `CorporateActionKind::UndoStockSplit`, which names
+  the split by its id. The advice until now, a second split of `1 / ratio`, left the options the
+  first had adjusted as they were, so the right split adjusted them twice: after a wrong 10-for-1
+  and the right 2-for-1, an option struck at 100 ended at 5, not 50. The engine and a simulated
+  venue now record what a split changes and put it back: positions, strikes, balances, and the
+  orders or market from before it. Either refuses once the equity or an option on it has traded
+  since, as such a fill is on the market's own scale: see `EngineEvent::CorporateAction`. A
+  backtest whose venue refuses ends with an error, as does one where only the engine would, having
+  been shown a fill since the split that the venue made before it. `EngineOutput::SplitUndone`
+  reports an undone split. `SplitHistory::from_actions` refuses an action that undoes one.
+  - **Breaking:** `InstrumentDataState` has a new required method,
+    `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
+    also takes the state. `before` is the state as it was just before the split, which the engine
+    and the venue's feed keep until the next split or the undo. To migrate, take from `before` each
+    value nothing has replaced since the split, and keep the rest. A state that wraps
+    `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One whose
+    `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
+    `Clone`.
 
 ### Changed
 
@@ -100,9 +119,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it.
 - **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
   reason. It also gains `Ord`, `Hash` and the serde impls.
+- **Breaking: `InstrumentState` has a new field, `last_split`** (`rustrade`, #1419), what the last
+  split changed. Code that builds or destructures one names it. A state saved before reads as having
+  none, so its splits cannot be undone.
 
 ### Fixed
 
+- **One corporate action id used for two instruments is applied to both by a simulated venue**
+  (`rustrade-execution`, #1431), as by the engine. The venue took the second split for a repeat of
+  the first, so the engine held twice the shares the venue did and could not sell them. The
+  venue's snapshot now keeps the ids by instrument. Those in an older snapshot count as applied to
+  every instrument, and a release from before this one reads a new snapshot as holding none.
 - **A simulated venue dates a bar one way for every order waiting for it** (`rustrade-execution`,
   #1411), as it did for held ones only. A bar's low and high fill a resting limit order only if the
   bar began once the order was queued, and that was misjudged. **Results of some backtests change:**
