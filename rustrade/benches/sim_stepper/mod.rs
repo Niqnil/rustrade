@@ -7,10 +7,13 @@
 //! - `hold`: each step shows the engine a bar and nothing else.
 //! - `round_trip`: each step shows a bar, then sends one market order (buying and selling in
 //!   turn) and settles it, so every step fills.
+//! - `bars`: as `hold`, with bars that give their period, a minute or a day, so the venue works out
+//!   when each one began. `_calendar` adds a session calendar, and `_resting` a buy limit that
+//!   rests far below the market throughout.
 //! - `build`: a fresh session, which every episode needs.
 //!
-//! Each `hold` and `round_trip` iteration runs `STEPS` one-second bars on a fresh session; building
-//! the session is excluded. `build` times the construction alone.
+//! Each iteration but `build`'s runs `STEPS` bars on a fresh session, one second apart in `hold`
+//! and `round_trip`; building the session is excluded. `build` times the construction alone.
 
 use criterion::{BatchSize, Criterion, Throughput};
 use jiff::{SignedDuration, Timestamp};
@@ -42,7 +45,7 @@ use rustrade_data::{
 };
 use rustrade_execution::{
     AccountSnapshot,
-    client::mock::MockExecutionConfig,
+    client::mock::{MockExecutionConfig, SessionCalendarConfig, VenueLatency},
     holding_cost::{DayCount, RateSeries},
     margin::{MarginEffect, PeriodicMarginInterest, SpotMarginConfig},
     order::{
@@ -55,26 +58,82 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
+    calendar::DailySession,
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
     test_utils::instrument,
+    zone,
 };
 use rustrade_integration::collection::one_or_many::OneOrMany;
-use std::{hint::black_box, sync::Arc};
+use std::{hint::black_box, sync::Arc, time::Duration};
 
 criterion::criterion_main!(benchmark_sim_stepper);
 
 criterion::criterion_group!(
     name = benchmark_sim_stepper;
     config = Criterion::default();
-    targets = bench_steps, bench_build
+    targets = bench_steps, bench_bars, bench_build
 );
 
 const EXCHANGE: ExchangeId = ExchangeId::Mock;
 const STEPS: usize = 100;
-/// A UTC midnight, so `STEPS` one-second bars after it cross no interest boundary.
-const START_SECS: i64 = 86_400 * 20_000;
+const MINUTE: i64 = 60;
+const DAY: i64 = 86_400;
+
+/// The bars of a run, and the venue they are shown to.
+#[derive(Clone, Copy)]
+struct Bars {
+    /// When the session starts, in seconds since the epoch.
+    start: i64,
+    /// Seconds from the start to the end of bar 0.
+    first: i64,
+    /// Seconds between bars.
+    every: i64,
+    /// Whether a bar says how long it is.
+    period: bool,
+    /// Whether the venue trades 09:30 to 16:00 in New York only.
+    calendar: bool,
+}
+
+/// One-second bars that give no period, from a UTC midnight, so a run crosses no interest boundary.
+const SECONDS: Bars = Bars {
+    start: DAY * 20_000,
+    first: 0,
+    every: 1,
+    period: false,
+    calendar: false,
+};
+
+/// 16:00 in New York on Monday 2024-04-01. New York's clocks do not change in the `STEPS` days
+/// after it, so every daily bar ends at a close.
+const NEW_YORK_CLOSE: i64 = 1_712_001_600;
+
+/// Daily bars, each ending at 16:00 in New York.
+const DAILY: Bars = Bars {
+    start: NEW_YORK_CLOSE,
+    first: 0,
+    every: DAY,
+    period: true,
+    calendar: false,
+};
+
+/// Minute bars, the first ending at 09:31 the next day, so a run stays inside one session.
+const MINUTES: Bars = Bars {
+    first: 17 * 60 * MINUTE + 31 * MINUTE,
+    every: MINUTE,
+    ..DAILY
+};
+
+impl Bars {
+    fn start(&self) -> Timestamp {
+        Timestamp::from_second(self.start).unwrap()
+    }
+
+    fn end(&self, step: usize) -> Timestamp {
+        Timestamp::from_second(self.start + self.first + step as i64 * self.every).unwrap()
+    }
+}
 
 type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 type BenchEngine = SimEngine<
@@ -89,20 +148,16 @@ struct Session {
     stepper: SimStepper<DataKind>,
 }
 
-fn at(secs: i64) -> Timestamp {
-    Timestamp::from_second(START_SECS + secs).unwrap()
-}
-
-fn session() -> Session {
+fn session(bars: Bars) -> Session {
     let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usd")]);
-    let config = MockExecutionConfig::new(
+    let mut config = MockExecutionConfig::new(
         EXCHANGE,
         AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![],
             instruments: vec![],
         },
-        rustrade_execution::client::mock::VenueLatency::ZERO,
+        VenueLatency::ZERO,
     )
     .with_slippage(SlippageConfig::fixed(dec!(0.01)).unwrap())
     .with_spot_margin(
@@ -113,6 +168,16 @@ fn session() -> Session {
         )
         .unwrap(),
     );
+    if bars.calendar {
+        config = config.with_sessions(SessionCalendarConfig::Daily(
+            DailySession::new(
+                jiff::civil::time(9, 30, 0, 0),
+                jiff::civil::time(16, 0, 0, 0),
+                zone::new_york().clone(),
+            )
+            .unwrap(),
+        ));
+    }
     let interest = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
         .with_rates(
             AssetNameExchange::new("btc"),
@@ -137,11 +202,11 @@ fn session() -> Session {
         venues,
     } = build;
 
-    let clock = HistoricalClock::new(at(0));
+    let clock = HistoricalClock::new(bars.start());
     let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
         DefaultInstrumentMarketData::default()
     })
-    .time_engine_start(at(0))
+    .time_engine_start(bars.start())
     .trading_state(TradingState::Enabled)
     .positions(seeds)
     .build();
@@ -159,51 +224,73 @@ fn session() -> Session {
     }
 }
 
-fn bar(secs: i64) -> EngineEvent<DataKind> {
-    let close = dec!(30000) + Decimal::from(secs % 7) * dec!(10);
+fn bar(bars: Bars, step: usize) -> EngineEvent<DataKind> {
+    let end = bars.end(step);
+    let close = dec!(30000) + Decimal::from(step % 7) * dec!(10);
+    let period = bars
+        .period
+        .then(|| Duration::from_secs(bars.every.unsigned_abs()));
     EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
-        time_exchange: at(secs),
-        time_received: at(secs),
+        time_exchange: end,
+        time_received: end,
         exchange: EXCHANGE,
         instrument: InstrumentIndex::new(0),
         kind: DataKind::Candle(
-            Candle::new(at(secs), close, close, close, close)
+            Candle::new(end, close, close, close, close)
                 .with_volume(Some(dec!(100)))
-                .with_trade_count(Some(0)),
+                .with_trade_count(Some(0))
+                .with_period(period),
         ),
     }))
 }
 
-fn order(side: Side, step: usize) -> Command {
+fn market_order(side: Side, step: usize) -> Command {
+    let state = RequestOpen::new(
+        side,
+        None,
+        dec!(0.1),
+        OrderKind::Market,
+        TimeInForce::ImmediateOrCancel,
+    );
+    open(&step.to_string(), state)
+}
+
+/// A buy that never fills: the bars stay near 30000.
+fn resting_order() -> Command {
+    let state = RequestOpen::new(
+        Side::Buy,
+        Some(dec!(1000)),
+        dec!(0.1),
+        OrderKind::Limit,
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    );
+    open("resting", state)
+}
+
+fn open(cid: &str, state: RequestOpen) -> Command {
     Command::SendOpenRequests(OneOrMany::One(OrderRequestOpen {
         key: OrderKey {
             exchange: ExchangeIndex::new(0),
             instrument: InstrumentIndex::new(0),
             strategy: StrategyId::new("bench"),
-            cid: ClientOrderId::new(step.to_string()),
+            cid: ClientOrderId::new(cid),
         },
-        state: RequestOpen::new(
-            side,
-            None,
-            dec!(0.1),
-            OrderKind::Market,
-            TimeInForce::ImmediateOrCancel,
-        ),
+        state,
     }))
 }
 
-/// Run `STEPS` bars, trading on each when `round_trip`, and return the audits delivered.
-fn run(session: &mut Session, round_trip: bool) -> usize {
+/// Run bars 1 to `STEPS`, trading on each when `round_trip`, and return the audits delivered.
+fn run(session: &mut Session, bars: Bars, round_trip: bool) -> usize {
     let mut audits = 0;
     for step in 1..=STEPS {
         audits += session
             .stepper
-            .step(&mut session.engine, at(step as i64), [bar(step as i64)])
+            .step(&mut session.engine, bars.end(step), [bar(bars, step)])
             .unwrap()
             .len();
         if round_trip {
             let side = if step % 2 == 1 { Side::Buy } else { Side::Sell };
-            session.engine.action(&order(side, step));
+            session.engine.action(&market_order(side, step));
             audits += session.stepper.settle(&mut session.engine).unwrap().len();
         }
     }
@@ -212,8 +299,8 @@ fn run(session: &mut Session, round_trip: bool) -> usize {
 
 fn bench_steps(c: &mut Criterion) {
     // A round trip that never fills would time nothing but refusals.
-    let mut probe = session();
-    run(&mut probe, true);
+    let mut probe = session(SECONDS);
+    run(&mut probe, SECONDS, true);
     let flat = probe
         .engine
         .state
@@ -263,8 +350,8 @@ fn bench_steps(c: &mut Criterion) {
         group.throughput(Throughput::Elements(STEPS as u64));
         group.bench_function("steps", |b| {
             b.iter_batched_ref(
-                session,
-                |session| black_box(run(session, round_trip)),
+                || session(SECONDS),
+                |session| black_box(run(session, SECONDS, round_trip)),
                 BatchSize::SmallInput,
             )
         });
@@ -272,6 +359,57 @@ fn bench_steps(c: &mut Criterion) {
     }
 }
 
+/// A session that has seen bar 0, so its market is priced, with an order resting if `resting`.
+fn opened(bars: Bars, resting: bool) -> Session {
+    let mut session = session(bars);
+    session
+        .stepper
+        .step(&mut session.engine, bars.end(0), [bar(bars, 0)])
+        .unwrap();
+    if resting {
+        session.engine.action(&resting_order());
+        session.stepper.settle(&mut session.engine).unwrap();
+    }
+    session
+}
+
+fn bench_bars(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sim_stepper/bars");
+    group.throughput(Throughput::Elements(STEPS as u64));
+    for (length, bars) in [("minute", MINUTES), ("daily", DAILY)] {
+        for (venue, calendar) in [("", false), ("_calendar", true)] {
+            for (orders, resting) in [("", false), ("_resting", true)] {
+                let name = format!("{length}{venue}{orders}");
+                let bars = Bars { calendar, ..bars };
+
+                // An order that was refused, or that filled, would leave nothing resting to time.
+                let mut probe = opened(bars, resting);
+                run(&mut probe, bars, false);
+                let open = probe
+                    .engine
+                    .state
+                    .instruments
+                    .instrument_index(&InstrumentIndex::new(0))
+                    .orders
+                    .0
+                    .len();
+                assert_eq!(open, usize::from(resting), "{name}: orders still open");
+
+                group.bench_function(name, |b| {
+                    b.iter_batched_ref(
+                        || opened(bars, resting),
+                        |session| black_box(run(session, bars, false)),
+                        BatchSize::SmallInput,
+                    )
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 fn bench_build(c: &mut Criterion) {
-    c.bench_function("sim_stepper/build", |b| b.iter(|| black_box(session())));
+    c.bench_function("sim_stepper/build", |b| {
+        b.iter(|| black_box(session(SECONDS)))
+    });
 }
