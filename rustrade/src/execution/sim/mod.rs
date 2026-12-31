@@ -462,11 +462,10 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// [`VenueMarketUpdate::apply_split`], so the venue goes on pricing them as the `Engine` does.
 ///
 /// A venue can refuse a split it cannot settle, such as a reverse split while the account holds an
-/// option on the equity: see
-/// [`CorporateActionRefusal`](rustrade_execution::exchange::mock::CorporateActionRefusal). The run
-/// then ends with [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split,
-/// as the two would go on with different share counts. An action the `Engine` refuses for the same
-/// reason, such as a split of an option, changes nothing on either side, and the run goes on.
+/// option on the equity: see [`CorporateActionRefusal`]. The run then ends with
+/// [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split, as the two
+/// would go on with different share counts. An action the `Engine` refuses for the same reason,
+/// such as a split of an option, changes nothing on either side, and the run goes on.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
