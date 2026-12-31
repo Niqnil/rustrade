@@ -475,7 +475,7 @@ impl VenueMarketUpdate for DataKind {
         ratio: SplitRatio,
         effective_time: Timestamp,
     ) {
-        InstrumentDataState::undo_split(state, before, ratio, effective_time);
+        InstrumentDataState::undo_split(state, Some(before), ratio, effective_time);
     }
 
     /// The best levels' own sizes, read off the same [`OrderBookL1`] whose prices

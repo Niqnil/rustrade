@@ -149,7 +149,8 @@ pub trait InstrumentDataState<
 
     /// Put back what [`apply_split`](Self::apply_split) changed for the last split of this
     /// instrument, which was applied by mistake. `before` is this state as it was just before that
-    /// split, and `ratio` and `effective_time` are those the split was applied with.
+    /// split, or `None` if the engine no longer has it (see `# After a restore`), and `ratio` and
+    /// `effective_time` are those the split was applied with.
     ///
     /// The `Engine` calls this once for each split it undoes: on the equity, and on each option the
     /// split adjusted. It then marks the instrument's open positions at [`price`](Self::price). It
@@ -176,12 +177,28 @@ pub trait InstrumentDataState<
     /// whole, then marks them at the price now held. A state that wraps
     /// [`DefaultInstrumentMarketData`] or [`OptionInstrumentMarketData`] delegates to it.
     ///
+    /// # After a restore
+    ///
+    /// `before` is `None` in an engine restored, after the split, from an
+    /// [`EngineCheckpoint`](crate::engine::state::position::EngineCheckpoint), which holds no
+    /// instrument data. What the state holds was then observed since the restore, and stays, unless
+    /// `instrument_data_init` gave the new engine values on the split's scale. Only the state can
+    /// tell: one that keeps positions itself, and was restored with them as the split left them,
+    /// multiplies their entry prices by `ratio` and divides their quantities by it, which can miss
+    /// by the last decimal place.
+    ///
+    /// Nor does that bring back a fraction of a share or contract which
+    /// [`SplitRoundingPolicy::Floor`] rounded away from one of those positions. The `Engine`
+    /// refuses to undo a split that disposed of a fraction of its own position, and that does not
+    /// cover this: two strategies with 1 share each hold 0 each after a 1-for-2 split, while the
+    /// `Engine`'s 2 shares became 1 with nothing disposed of.
+    ///
     /// # Why there is no default body
     ///
     /// Taking the whole of `before` would lose what was observed since, and doing nothing would
     /// leave the state on the scale of a split that never took place. A state for which
     /// [`apply_split`](Self::apply_split) does nothing implements this empty too.
-    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp);
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp);
 }
 
 /// Basic [`InstrumentDataState`] implementation that tracks the [`OrderBookL1`], last traded price,
@@ -476,8 +493,13 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     }
 
     /// Takes each input back from `before`, exactly, unless a newer one has replaced it since the
-    /// split. An input the split dropped, as it overflowed, is taken back too.
-    fn undo_split(&mut self, before: Self, _: SplitRatio, _: Timestamp) {
+    /// split. An input the split dropped, as it overflowed, is taken back too. With no `before`,
+    /// it changes nothing: what it holds came since a restore, or from `instrument_data_init`, and
+    /// stays.
+    fn undo_split(&mut self, before: Option<Self>, _: SplitRatio, _: Timestamp) {
+        let Some(before) = before else {
+            return;
+        };
         let time = |trade: &Option<Timed<Decimal>>| trade.as_ref().map(|trade| trade.time);
         if outlived_split(
             time(&self.last_traded_price),
@@ -993,8 +1015,12 @@ impl InstrumentDataState for OptionInstrumentMarketData {
 
     /// Undoes the split of [`market`](Self::market) as [`DefaultInstrumentMarketData`] does, and
     /// takes the greeks back from `before` unless some of another time have replaced them.
-    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.market.undo_split(before.market, ratio, effective_time);
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp) {
+        let Some(before) = before else {
+            return self.market.undo_split(None, ratio, effective_time);
+        };
+        self.market
+            .undo_split(Some(before.market), ratio, effective_time);
         let time = |greeks: &Option<Timed<OptionGreeks>>| greeks.as_ref().map(|held| held.time);
         // Greeks of the same time do replace those held. Taking back the earlier of two for one
         // instant is on the right scale, which keeping restated ones would not be.
@@ -1917,13 +1943,18 @@ mod tests {
             assert_ne!(split, before);
 
             let mut undone = split.clone();
-            undone.undo_split(before.clone(), ratio(dec!(7)), at(10));
+            undone.undo_split(Some(before.clone()), ratio(dec!(7)), at(10));
             assert_eq!(undone, before);
 
             split.process(&event(at(8), with_gamma(0.7)));
-            split.undo_split(before.clone(), ratio(dec!(7)), at(10));
+            split.undo_split(Some(before.clone()), ratio(dec!(7)), at(10));
             assert_eq!(split.greeks().unwrap().value.gamma, Some(0.7));
             assert_eq!(split.market, before.market);
+
+            // With no state from before the split, what is held came since a restore.
+            let mut restored = before.clone();
+            restored.undo_split(None, ratio(dec!(7)), at(10));
+            assert_eq!(restored, before);
         }
     }
 
@@ -2004,7 +2035,7 @@ mod tests {
                 at(effective),
             );
             assert_eq!(data == before, effective == 4, "{effective}");
-            data.undo_split(before.clone(), ratio(dec!(7)), at(effective));
+            data.undo_split(Some(before.clone()), ratio(dec!(7)), at(effective));
             assert_eq!(data, before, "{effective}");
         }
     }
@@ -2023,7 +2054,7 @@ mod tests {
                 let mut data = before.clone();
                 data.apply_split(ratio(dec!(7)), SplitRoundingPolicy::Fractional, at(10));
                 data.process(&event(at(time), since.clone()));
-                data.undo_split(before.clone(), ratio(dec!(7)), at(10));
+                data.undo_split(Some(before.clone()), ratio(dec!(7)), at(10));
 
                 let mut never_split = before.clone();
                 never_split.process(&event(at(time), since));
@@ -2039,7 +2070,7 @@ mod tests {
         let mut data = before.clone();
         data.apply_split(tiny, SplitRoundingPolicy::Fractional, at(10));
         assert_eq!(data.price(), None);
-        data.undo_split(before.clone(), tiny, at(10));
+        data.undo_split(Some(before.clone()), tiny, at(10));
         assert_eq!(data, before);
     }
 

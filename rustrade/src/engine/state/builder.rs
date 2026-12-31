@@ -3,9 +3,15 @@ use crate::{
         EngineState,
         asset::generate_empty_indexed_asset_states,
         connectivity::generate_empty_indexed_connectivity_states,
-        instrument::{ExpiryHandling, generate_indexed_instrument_states},
+        instrument::{
+            CorporateActionsCheckpoint, CorporateActionsRestoreError, ExpiryHandling,
+            generate_indexed_instrument_states,
+        },
         order::Orders,
-        position::{OmsMode, PositionCheckpoint, PositionManager, PositionSeed, PositionSeedError},
+        position::{
+            EngineCheckpoint, OmsMode, PositionCheckpoint, PositionManager, PositionSeed,
+            PositionSeedError,
+        },
         trading::TradingState,
     },
     statistic::summary::asset::BalanceBasis,
@@ -36,8 +42,8 @@ use tracing::{debug, warn};
 #[non_exhaustive]
 pub enum EngineStateBuildError {
     /// A [`PositionSeed`] given to [`EngineStateBuilder::positions`], or a [`PositionCheckpoint`]
-    /// given to [`EngineStateBuilder::restored_positions`], was invalid — see
-    /// [`PositionSeedError`].
+    /// in an [`EngineCheckpoint`] given to [`EngineStateBuilder::restored_checkpoint`], was invalid
+    /// — see [`PositionSeedError`].
     #[error(transparent)]
     Position(#[from] PositionSeedError),
 
@@ -54,6 +60,17 @@ pub enum EngineStateBuildError {
     /// [`IndexedInstruments`] trades on, so the setting would reach no instrument.
     #[error("expiry handling set for {0}, an exchange none of the instruments trades on")]
     UnknownExpiryExchange(ExchangeId),
+
+    /// A [`CorporateActionsCheckpoint`] in an [`EngineCheckpoint`] given to
+    /// [`EngineStateBuilder::restored_checkpoint`] was invalid: see
+    /// [`CorporateActionsRestoreError`].
+    #[error(transparent)]
+    CorporateActions(#[from] CorporateActionsRestoreError),
+
+    /// An [`EngineCheckpoint`] given to [`EngineStateBuilder::restored_checkpoint`] was written in
+    /// a format version this release does not restore.
+    #[error("checkpoint is format version {found}; this release restores version {supported}")]
+    UnsupportedCheckpoint { found: u32, supported: u32 },
 }
 
 /// Builder utility for an [`EngineState`] instance.
@@ -82,8 +99,13 @@ pub struct EngineStateBuilder<'a, GlobalData, FnInstrumentData> {
     /// Open positions to place in the built state — see [`EngineStateBuilder::positions`].
     positions: Vec<PositionSeed>,
     /// Positions to place in the built state exactly as a checkpoint saved them — see
-    /// [`EngineStateBuilder::restored_positions`].
+    /// [`EngineStateBuilder::restored_checkpoint`].
     restored_positions: Vec<PositionCheckpoint>,
+    /// Corporate actions to put back on their instruments — see
+    /// [`EngineStateBuilder::restored_checkpoint`].
+    restored_corporate_actions: Vec<CorporateActionsCheckpoint>,
+    /// The first format version among the restored checkpoints that this release does not read.
+    unsupported_checkpoint: Option<u32>,
     /// [`ExpiryHandling`] per exchange — see [`EngineStateBuilder::expiry_handling`]. An exchange
     /// not named keeps the default, [`ExpiryHandling::Engine`] with
     /// [`LongOptionExpiry::Exercise`](crate::engine::state::instrument::LongOptionExpiry::Exercise).
@@ -115,6 +137,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             execution_venues: None,
             positions: Vec::new(),
             restored_positions: Vec::new(),
+            restored_corporate_actions: Vec::new(),
+            unsupported_checkpoint: None,
             expiry_handling: FnvHashMap::default(),
         }
     }
@@ -269,22 +293,54 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         self
     }
 
-    /// Optionally provide open positions exactly as an
-    /// [`EngineCheckpoint`](crate::engine::state::position::EngineCheckpoint) saved them, to
-    /// restore an engine to that checkpoint.
+    /// Optionally restore the engine to an [`EngineCheckpoint`]: its open positions on the
+    /// checkpoint's venue, and the corporate actions it had applied there. Give the venue being
+    /// restored the same checkpoint's venue half, so the two agree. Repeated calls append, one for
+    /// each venue.
     ///
+    /// # Positions
     /// Each [`PositionCheckpoint`] is placed in its slot unchanged: its PnL, carry, fees, trades
     /// and the orders that entered it are as they were, so a later fill, cash flow or close treats
-    /// it as the engine that saved it would have. Pass the same checkpoint's venue half to the
-    /// venue being restored, so the two agree.
+    /// it as the engine that saved it would have.
     ///
-    /// Validated by [`Self::try_build`] like a [`PositionSeed`]: an unknown instrument or asset, a
-    /// non-positive quantity, a slot another restored position or seed already filled, or a
-    /// non-netting slot under [`OmsMode::Netting`], is refused. Unlike seeds, a restored position
-    /// may list an entering order that another restored position or a seed lists, as a live
-    /// hedging engine can leave it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls
-    /// append.
-    pub fn restored_positions<Iter>(mut self, positions: Iter) -> Self
+    /// # Corporate actions
+    /// For each instrument a [`CorporateActionsCheckpoint`] names, the built engine:
+    /// - skips an action delivered again under an id it had applied;
+    /// - gives an option the strike it had, whatever strike the [`IndexedInstruments`] list it
+    ///   with. The `instrument_data_init` function is still given the listed one;
+    /// - can undo the last split, on the same terms as the engine that saved it. Each instrument's
+    ///   data state is then given no state from before the split: see
+    ///   [`InstrumentDataState::undo_split`](crate::engine::state::instrument::data::InstrumentDataState::undo_split).
+    ///
+    /// # Validation
+    /// By [`Self::try_build`], which refuses:
+    /// - a checkpoint of another [format version](EngineCheckpoint::version);
+    /// - a position as it does a [`PositionSeed`]: one with an unknown instrument or asset, a
+    ///   non-positive quantity, a slot another restored position or seed already filled, or a
+    ///   non-netting slot under [`OmsMode::Netting`]. Unlike seeds, a restored position may list an
+    ///   entering order that another restored position or a seed lists, as a live hedging engine
+    ///   can leave it; see [`PositionSeedError::DuplicateOrder`];
+    /// - corporate actions of an unknown instrument, of one named twice, or of one listed as an
+    ///   option when they were saved and not now, or the other way round.
+    pub fn restored_checkpoint(mut self, checkpoint: &EngineCheckpoint) -> Self {
+        // Destructured, so that a field added to the engine's half fails to compile here until it
+        // is restored.
+        let EngineCheckpoint {
+            version,
+            venue: _,
+            positions,
+            corporate_actions,
+        } = checkpoint;
+        if *version != EngineCheckpoint::VERSION {
+            self.unsupported_checkpoint.get_or_insert(*version);
+        }
+        self.restored_corporate_actions
+            .extend_from_slice(corporate_actions);
+        self.restored_positions(positions.iter().cloned())
+    }
+
+    /// The positions of [`restored_checkpoint`](Self::restored_checkpoint) alone.
+    pub(crate) fn restored_positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionCheckpoint>,
     {
@@ -297,8 +353,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// If optional data is not provided (eg/ Balances), default values are used (eg/ zero Balance).
     ///
     /// # Panics
-    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or a [`PositionCheckpoint`]
-    /// provided via [`Self::restored_positions`] is invalid, if [`Self::balances`] names an
+    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or an [`EngineCheckpoint`]
+    /// provided via [`Self::restored_checkpoint`] is invalid, if [`Self::balances`] names an
     /// exchange asset the [`IndexedInstruments`] do not index, or if [`Self::expiry_handling`]
     /// names an exchange none of them trades on — see [`Self::try_build`], which returns those as
     /// an [`EngineStateBuildError`] instead.
@@ -314,15 +370,15 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`], balance or expiry handling
-    /// instead of panicking.
+    /// an invalid [`PositionSeed`], [`EngineCheckpoint`],
+    /// balance or expiry handling instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
     /// non-positive quantity, targets a slot another seed already filled, names a slot that
     /// does not fit the [`OmsMode`], or names an entering order another seed on its instrument
     /// named — see [`PositionSeedError`]. A restored position is rejected on the same grounds,
     /// except a shared entering order, and also if it names an asset the builder was not given;
-    /// see [`Self::restored_positions`]. Both are returned as [`EngineStateBuildError::Position`].
+    /// see [`Self::restored_checkpoint`]. Both are returned as [`EngineStateBuildError::Position`].
     ///
     /// A balance is rejected as [`EngineStateBuildError::UnknownBalanceAsset`] if it names an
     /// exchange asset the [`IndexedInstruments`] do not index, and an
@@ -330,9 +386,13 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// [`EngineStateBuildError::UnknownExpiryExchange`] if it names an exchange none of them
     /// trades on.
     ///
-    /// Only the first fault found is reported. Balances are checked first, then expiry handling,
-    /// then positions; among several faulty balances, or several unknown expiry exchanges, which
-    /// one is reported is unspecified.
+    /// A checkpoint of another format version is rejected as
+    /// [`EngineStateBuildError::UnsupportedCheckpoint`], and its corporate actions as
+    /// [`EngineStateBuildError::CorporateActions`]: see [`Self::restored_checkpoint`].
+    ///
+    /// Only the first fault found is reported. A checkpoint's version is checked first. Balances
+    /// are next, then expiry handling, then positions, then corporate actions; among several faulty
+    /// balances, or several unknown expiry exchanges, which one is reported is unspecified.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
@@ -358,8 +418,17 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             execution_venues,
             positions,
             restored_positions,
+            restored_corporate_actions,
+            unsupported_checkpoint,
             expiry_handling,
         } = self;
+
+        if let Some(found) = unsupported_checkpoint {
+            return Err(EngineStateBuildError::UnsupportedCheckpoint {
+                found,
+                supported: EngineCheckpoint::VERSION,
+            });
+        }
 
         // Default if not provided
         let time_engine_start = time_engine_start.unwrap_or_else(|| {
@@ -446,6 +515,24 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
                     instrument: restored.instrument().clone(),
                 })?;
             restored.restore_into(&mut state.position, state.key, exchange, &assets)?;
+        }
+
+        // Put back the corporate actions, which the restored positions are on the scale of
+        let mut restored_instruments = FnvHashSet::default();
+        for restored in restored_corporate_actions {
+            let Some(state) = instruments.0.get_mut(restored.instrument()) else {
+                return Err(CorporateActionsRestoreError::UnknownInstrument(
+                    restored.instrument().clone(),
+                )
+                .into());
+            };
+            if !restored_instruments.insert(state.key) {
+                return Err(CorporateActionsRestoreError::DuplicateInstrument(
+                    restored.instrument().clone(),
+                )
+                .into());
+            }
+            restored.restore_into(state)?;
         }
 
         Ok(EngineState {

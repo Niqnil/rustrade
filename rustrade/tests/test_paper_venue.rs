@@ -19,10 +19,17 @@ use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
+    EngineEvent,
     engine::{
+        Processor,
         clock::{EngineClock, TokioClock},
         execution_tx::ExecutionTxMap,
-        state::position::EngineCheckpoint,
+        state::{
+            EngineState,
+            global::DefaultGlobalData,
+            instrument::data::DefaultInstrumentMarketData,
+            position::{EngineCheckpoint, PositionSeed},
+        },
     },
     execution::{
         Execution,
@@ -31,7 +38,10 @@ use rustrade::{
         request::ExecutionRequest,
         sim::VenueMarketUpdate,
     },
+    risk::DefaultRiskManager,
     shutdown::AsyncShutdown,
+    strategy::DefaultStrategy,
+    system::builder::{SystemArgs, SystemBuilder},
 };
 use rustrade_data::{
     books::Level,
@@ -715,7 +725,7 @@ async fn a_paper_venue_restored_from_its_checkpoint_carries_on_where_it_stopped(
         .find_map(|event| btc_balance(event, btc))
         .unwrap();
     assert_eq!(btc_before.margin.unwrap().borrowed, dec!(5));
-    let checkpoint = EngineCheckpoint::new((**checkpoint).clone(), vec![]);
+    let checkpoint = EngineCheckpoint::new((**checkpoint).clone(), vec![], vec![]);
 
     // The process restarts later, on a fresh clock.
     let (build, venue, _market_tx) = paper_build_with(
@@ -736,12 +746,171 @@ async fn a_paper_venue_restored_from_its_checkpoint_carries_on_where_it_stopped(
     assert_eq!(venue.checkpoint().await.unwrap(), 2);
 }
 
+/// A split applied to a venue and an engine, a checkpoint of both, and each half restored from it:
+/// the engine by a `SystemBuilder`, the venue as `add_paper` restores it. Both hold the adjusted
+/// strike, skip the split delivered again, and undo it to the same holdings.
+#[tokio::test(start_paused = true)]
+async fn both_halves_restored_after_a_split_agree_on_it() {
+    type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
+    const BTC: InstrumentIndex = InstrumentIndex(0);
+    let (contract_size, expiry, strike) = (dec!(1), at(100_000_000), dec!(238));
+    let instruments = IndexedInstruments::new([
+        instrument(EXCHANGE, "btc", "usdt"),
+        Instrument::new(
+            EXCHANGE,
+            "btc_call",
+            "btc_call",
+            Underlying::new("btc", "usdt"),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Option(OptionContract {
+                contract_size,
+                settlement_asset: "usdt".into(),
+                kind: OptionKind::Call,
+                exercise: OptionExercise::American,
+                settlement: OptionSettlement::Physical,
+                expiry,
+                strike,
+            }),
+            None,
+        ),
+    ]);
+    let call_name = InstrumentNameExchange::new("btc_call");
+    let btc_name = instruments.instruments()[BTC.0].value.name_exchange.clone();
+    // The venue's own copy of the two, naming assets as the exchange does.
+    let venue_instruments = || {
+        let named = instruments.instruments().iter().map(|listed| {
+            let listed = listed.value.clone();
+            let kind = match listed.kind {
+                InstrumentKind::Option(contract) => InstrumentKind::Option(OptionContract {
+                    contract_size: contract.contract_size,
+                    settlement_asset: AssetNameExchange::new("usdt"),
+                    kind: contract.kind,
+                    exercise: contract.exercise,
+                    settlement: contract.settlement,
+                    expiry: contract.expiry,
+                    strike: contract.strike,
+                }),
+                _ => InstrumentKind::Spot,
+            };
+            let named = Instrument {
+                exchange: EXCHANGE,
+                name_internal: listed.name_internal,
+                name_exchange: listed.name_exchange.clone(),
+                underlying: Underlying::new(
+                    AssetNameExchange::new("btc"),
+                    AssetNameExchange::new("usdt"),
+                ),
+                quote: InstrumentQuoteAsset::UnderlyingQuote,
+                kind,
+                spec: None,
+                data_venue: None,
+            };
+            (listed.name_exchange, named)
+        });
+        named.collect()
+    };
+    let system = |options: PaperOptions, positions: Vec<PositionSeed>| {
+        let (_market_tx, market_rx) = futures::channel::mpsc::unbounded::<
+            reconnect::Event<ExchangeId, MarketEvent<InstrumentIndex, DataKind>>,
+        >();
+        let (tap, feed) = PaperMarketFeed::tap(market_rx);
+        SystemBuilder::new(SystemArgs::new(
+            &instruments,
+            vec![],
+            TokioClock::starting_at(start()),
+            DefaultStrategy::<State>::default(),
+            DefaultRiskManager::<State>::default(),
+            tap,
+            DefaultGlobalData,
+            |_| DefaultInstrumentMarketData::default(),
+        ))
+        .positions(positions)
+        .paper_venue(config(), options, &feed)
+        .build::<EngineEvent, _>()
+        .unwrap()
+        .engine
+    };
+    let action = |id: &str, kind: &CorporateActionKind| EngineEvent::<DataKind>::CorporateAction {
+        id: id.into(),
+        instrument: BTC,
+        kind: kind.clone(),
+        policy: SplitRoundingPolicy::Floor,
+        effective_time: at(1),
+    };
+    let split = CorporateActionKind::StockSplit {
+        ratio: SplitRatio::new(dec!(3)).unwrap(),
+    };
+    let undo = CorporateActionKind::UndoStockSplit { id: "wrong".into() };
+    // The shares and the strike, in the engine and in the venue.
+    let engine_holds = |state: &State| {
+        let held = state.instruments.instrument_index(&BTC);
+        let shares = held
+            .position
+            .positions
+            .values()
+            .next()
+            .unwrap()
+            .quantity_abs;
+        let call = state.instruments.instrument_index(&InstrumentIndex(1));
+        let InstrumentKind::Option(contract) = &call.instrument.kind else {
+            panic!("the call is an option");
+        };
+        (shares, contract.strike)
+    };
+    let venue_holds = |venue: &SimulatedVenue| {
+        let btc = AssetNameExchange::new("btc");
+        let mut balances = venue.account.balances();
+        let shares = balances.find(|balance| balance.asset == btc);
+        let InstrumentKind::Option(contract) = &venue.instrument(&call_name).unwrap().kind else {
+            panic!("the call is an option");
+        };
+        (shares.unwrap().balance.total, contract.strike)
+    };
+
+    let name = instruments.instruments()[BTC.0].value.name_internal.clone();
+    let seed = PositionSeed::new(name, Side::Buy, dec!(10), dec!(100), start());
+    let mut engine = system(PaperOptions::default(), vec![seed]);
+    let mut venue = SimulatedVenue::new_market_driven(&config(), venue_instruments());
+    let policy = SplitRoundingPolicy::Floor;
+    let applied = venue.apply_corporate_action("wrong", &btc_name, &split, policy, at(1));
+    assert_eq!(applied.response, CorporateActionResponse::Applied);
+    engine.process(action("wrong", &split));
+    let after_split = (dec!(30), strike / dec!(3));
+    assert_eq!(engine_holds(&engine.state), after_split);
+    assert_eq!(venue_holds(&venue), after_split);
+
+    let checkpoint = EngineCheckpoint::new(
+        venue.checkpoint(),
+        engine.state.position_checkpoints(ExchangeIndex(0)),
+        engine.state.corporate_action_checkpoints(ExchangeIndex(0)),
+    );
+    let options = PaperOptions::default().with_checkpoint(checkpoint.clone());
+    let mut engine = system(options, vec![]);
+    let mut venue =
+        SimulatedVenue::from_snapshot(&config(), venue_instruments(), checkpoint.venue.snapshot)
+            .unwrap();
+    assert_eq!(engine_holds(&engine.state), after_split);
+    assert_eq!(venue_holds(&venue), after_split);
+
+    let again = venue.apply_corporate_action("wrong", &btc_name, &split, policy, at(2));
+    assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
+    engine.process(action("wrong", &split));
+    assert_eq!(engine_holds(&engine.state), after_split);
+    assert_eq!(venue_holds(&venue), after_split);
+
+    let undone = venue.apply_corporate_action("undo", &btc_name, &undo, policy, at(3));
+    assert_eq!(undone.response, CorporateActionResponse::Applied);
+    engine.process(action("undo", &undo));
+    assert_eq!(engine_holds(&engine.state), (dec!(10), strike));
+    assert_eq!(venue_holds(&venue), (dec!(10), strike));
+}
+
 /// A checkpoint of another exchange, or whose halves hold different positions, fails the build.
 #[tokio::test(start_paused = true)]
 async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
     let instruments = instruments();
     let mut venue = backtest_venue(&margin_config()).1;
-    let checkpoint = EngineCheckpoint::new(venue.checkpoint(), vec![]);
+    let checkpoint = EngineCheckpoint::new(venue.checkpoint(), vec![], vec![]);
     let (_market_tx, market_rx) = futures::channel::mpsc::unbounded::<
         reconnect::Event<ExchangeId, MarketEvent<InstrumentIndex, DataKind>>,
     >();

@@ -36,6 +36,9 @@ use rustrade_instrument::{
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+mod checkpoint;
+pub use checkpoint::{CorporateActionsCheckpoint, CorporateActionsRestoreError};
+
 /// The last split applied to an instrument, and what it changed as it was before.
 ///
 /// Kept on the split equity and on each option the split adjusted, so that an
@@ -56,12 +59,13 @@ pub struct LastSplit<InstrumentData> {
     positions: Vec<HeldThroughSplit>,
     /// The orders tracked through the split, as they were before it, by client order id.
     orders: Vec<OrderBeforeSplit>,
-    /// The instrument's data state before the split.
-    data: InstrumentData,
+    /// The instrument's data state before the split, or `None` in an engine restored since from a
+    /// checkpoint, which holds none.
+    data: Option<InstrumentData>,
 }
 
 /// A position a split rescaled.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 struct HeldThroughSplit {
     id: PositionId,
     side: Side,
@@ -115,7 +119,7 @@ impl<InstrumentData> LastSplit<InstrumentData> {
             },
             positions: positions.iter().map(held).collect(),
             orders: state.orders.before_split(),
-            data: state.data.clone(),
+            data: Some(state.data.clone()),
         }
     }
 

@@ -206,9 +206,9 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     ///
     /// # Restoring from a checkpoint
     /// When `options` carry a [`checkpoint`](PaperOptions::with_checkpoint), the engine built here
-    /// starts with that checkpoint's positions, restored as
-    /// [`EngineStateBuilder::restored_positions`] restores them, so the venue and the engine
-    /// start from the same point. Seed nothing else for that venue's instruments.
+    /// starts with that checkpoint's positions and corporate actions, restored as
+    /// [`EngineStateBuilder::restored_checkpoint`] restores them, so the venue and the engine start
+    /// from the same point. Seed nothing else for that venue's instruments.
     ///
     /// # Errors
     /// [`build`](Self::build) returns the errors of [`ExecutionBuilder::add_paper`], such as
@@ -294,8 +294,8 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     ///   engine's starting state. It looks for these faults in this order and reports the first it
     ///   finds: a [`balances`](Self::balances) entry for an exchange asset the instruments do not
     ///   include, an [`expiry_handling`](Self::expiry_handling) exchange none of them trades on, an
-    ///   invalid [`positions`](Self::positions) seed, or a paper venue's checkpoint position the
-    ///   engine cannot restore.
+    ///   invalid [`positions`](Self::positions) seed, or a paper venue's checkpoint position, then
+    ///   corporate actions, the engine cannot restore.
     pub fn build<Event, InstrumentData>(
         self,
     ) -> Result<
@@ -352,12 +352,14 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
                 ExecutionConfig::Mock(mock_config) => builder.add_mock(mock_config, clock.clone()),
             },
         )?;
-        // A restored paper venue's engine half, taken before its options move into the builder.
-        let restored_positions = paper_venues
+        // Each restored paper venue's engine half, taken before its options move into the builder.
+        let state = paper_venues
             .iter()
             .filter_map(|(_, options, _)| options.checkpoint.as_ref())
-            .flat_map(|checkpoint| checkpoint.positions.iter().cloned())
-            .collect::<Vec<_>>();
+            .fold(
+                EngineStateBuilder::new(instruments, global_data, instrument_data_init),
+                EngineStateBuilder::restored_checkpoint,
+            );
         let execution = paper_venues
             .into_iter()
             .try_fold(execution, |builder, (config, options, feed)| {
@@ -379,7 +381,7 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
         )?;
 
         // Build EngineState
-        let state = EngineStateBuilder::new(instruments, global_data, instrument_data_init)
+        let state = state
             .time_engine_start(clock.time())
             .trading_state(trading_state)
             .execution_venues(execution_venues)
@@ -388,8 +390,7 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
                     .into_iter()
                     .map(|(key, value)| Keyed::new(key, value)),
             )
-            .positions(positions)
-            .restored_positions(restored_positions);
+            .positions(positions);
         let state = expiry_handling
             .into_iter()
             .fold(state, |state, (exchange, handling)| {

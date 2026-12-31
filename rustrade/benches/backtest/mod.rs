@@ -1079,9 +1079,9 @@ impl InstrumentDataState for LoseMoneyInstrumentData {
         self.market_data.apply_split(ratio, policy, effective_time);
     }
 
-    fn undo_split(&mut self, before: Self, ratio: SplitRatio, effective_time: Timestamp) {
-        self.market_data
-            .undo_split(before.market_data, ratio, effective_time);
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp) {
+        let before = before.map(|before| before.market_data);
+        self.market_data.undo_split(before, ratio, effective_time);
     }
 }
 

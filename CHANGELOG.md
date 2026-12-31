@@ -58,9 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
     also takes the state. `before` is the state as it was just before the split, which the engine
     and the venue's feed keep until the next split or the undo. To migrate, take from `before` each
-    value nothing has replaced since the split, and keep the rest. A state that wraps
-    `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One whose
-    `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
+    value nothing has replaced since the split, and keep the rest. For `InstrumentDataState` it is
+    an `Option`, `None` in an engine restored from a checkpoint since the split: the state then
+    keeps what it observed since, and scales back what it was itself restored with (#1436). A state
+    that wraps `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One
+    whose `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
     `Clone`.
 
 ### Changed
@@ -134,6 +136,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An engine restored from a checkpoint taken after a split knows of the split** (`rustrade`,
+  #1436). The engine's half of an `EngineCheckpoint` held its positions alone. An option a 2-for-1
+  split had adjusted from 238 to 119 was at 238 again in the restored engine and at 119 in the
+  venue, the same split delivered again was applied a second time, and it could not be undone. The
+  checkpoint now holds, for each instrument, the ids applied, what the last split changed and an
+  option's current strike. `PaperOptions::with_checkpoint` in a `SystemBuilder` restores them.
+  - An older checkpoint still loads, without them. If it was taken after a split, see "After a
+    split" on `EngineCheckpoint`.
+  - **Breaking:** `EngineStateBuilder::restored_checkpoint(&checkpoint)` replaces
+    `restored_positions`, for code that builds the engine itself. It restores the whole of the
+    engine's half, so none of it is forgotten, and refuses a checkpoint of another format version
+    (`EngineStateBuildError::UnsupportedCheckpoint`).
+  - **Breaking:** `EngineCheckpoint` has a new field, `corporate_actions`, a list of the new
+    `CorporateActionsCheckpoint`, which `EngineCheckpoint::new` takes as its third argument: pass
+    what the new `EngineState::corporate_action_checkpoints` returns.
 - **One corporate action id used for two instruments is applied to both by a simulated venue**
   (`rustrade-execution`, #1431), as by the engine. The venue took the second split for a repeat of
   the first, so the engine held twice the shares the venue did and could not sell them. The
