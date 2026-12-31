@@ -330,7 +330,8 @@ impl MatchedSource {
 }
 
 impl Matched {
-    /// Whether `bar`, which began at `labelled` by its period, repeats trading already matched.
+    /// Whether `bar`, which began at `labelled` by its period (see [`session::labelled_start`]),
+    /// repeats trading already matched.
     /// `observed_at` is the instant it was observed at, as the caller gave it.
     ///
     /// - After a print, it does if it began no later than the print: a bar holds its opening
@@ -389,9 +390,9 @@ impl VenueInstrumentMarket {
     }
 
     /// When `bar`, observed as the next of this market, began: at `labelled`, its period before it
-    /// ended, but no earlier than the end of the last bar, if that was of its timeframe. For a bar
-    /// that states no period, where the last bar ended, whatever ticks came between them. `None`
-    /// for the first bar, if it states none.
+    /// ended (see [`session::labelled_start`]), but no earlier than the end of the last bar, if that
+    /// was of its timeframe. For a bar that states no period, where the last bar ended, whatever
+    /// ticks came between them. `None` for the first bar, if it states none.
     ///
     /// `observed_at` is the instant it was observed at, as the caller gave it. A second bar at the
     /// instant of the last one, such as a correction, does not follow it, but the bar before.
@@ -437,9 +438,10 @@ impl VenueInstrumentMarket {
     }
 }
 
-/// What `bar`, which began at `labelled` by its period, on an instrument whose market was `last`,
-/// repeats of the trading already matched: see [`RestingBar::repeats`]. `observed_at` is the
-/// instant it was observed at, as the caller gave it. Asked before the observation replaces `last`.
+/// What `bar`, which began at `labelled` by its period (see [`session::labelled_start`]), on an
+/// instrument whose market was `last`, repeats of the trading already matched: see
+/// [`RestingBar::repeats`]. `observed_at` is the instant it was observed at, as the caller gave it.
+/// Asked before the observation replaces `last`.
 fn repeated_by(
     last: Option<&VenueInstrumentMarket>,
     bar: MarketBar,
