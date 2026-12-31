@@ -322,3 +322,18 @@ fn a_bar_given_twice_releases_no_order_sent_between() {
     // A bar given at the instant of the last delivery is a next bar all the same.
     assert_eq!(release(&mut venue, 120, dipped_to("99"), 63), one_at("100"));
 }
+
+/// The bar only repeats the print, which came before the order: nothing has traded since that.
+#[test]
+fn a_bar_given_late_that_repeats_a_print_releases_no_order_sent_after_the_print() {
+    let config = stale_config(Duration::from_secs(3600))
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let mut venue = venue_from(&config, 0);
+    let _ = give(&mut venue, 0, dipped_to("99"), 0);
+    let _ = give(&mut venue, 2, print("100", "1"), 2);
+    advance(&mut venue, time(3));
+    let _ = venue.open_order(gtc_buy("held", "1"));
+
+    assert_eq!(release(&mut venue, 60, dipped_to("99"), 65), []);
+    assert!(holds(&venue));
+}
