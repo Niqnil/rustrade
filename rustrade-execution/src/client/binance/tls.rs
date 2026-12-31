@@ -17,6 +17,12 @@
 //!   exchange. rustls remembers the group a TLS 1.3 server chose, and on later connections to it
 //!   sends that group's share in place of this pair (up to 0.23.48, a remembered hybrid still
 //!   carries its X25519 half).
+//! - **No P-256** (`SECP256R1`) among the key exchange groups. A server chooses from the groups it
+//!   is offered, and Binance's production spot WebSocket API, which speaks only TLS 1.2, chose
+//!   P-256 whenever it was there. Without it, that host chooses P-384. A host that supports none of
+//!   the groups left (the hybrid, X25519 and P-384) is refused at the handshake. So is one that
+//!   speaks only TLS 1.2 and presents an ECDSA P-256 certificate: in TLS 1.2 this list also limits
+//!   the curve of the server's certificate (RFC 8422, section 5.1).
 //! - **The system's trust store**, through the platform verifier, including a CA an organisation
 //!   installs on its hosts.
 //! - **ALPN** `http/1.1` for REST and none for the WebSocket, which upgrades an HTTP/1.1
@@ -34,7 +40,8 @@
 //! # When it cannot be built
 //! The platform verifier fails when the host has no readable CA certificate. The clients then keep
 //! the SDK's default TLS (above; REST still HTTP/1.1 only), and one `error!` says so: its
-//! connections fail or succeed on their own terms. The failure, like the configuration, holds
+//! connections fail or succeed on their own terms, and offer P-256 where the process's default
+//! provider does, as aws-lc-rs's does. The failure, like the configuration, holds
 //! for the process's life.
 
 use rustls::{ClientConfig, NamedGroup, crypto::CryptoProvider};
@@ -114,7 +121,7 @@ impl BinanceTls {
 }
 
 /// aws-lc-rs's default provider with `X25519MLKEM768` first among its key exchange groups and
-/// `X25519` second, the others kept in rustls's default order.
+/// `X25519` second, `SECP256R1` left out, and the others kept in rustls's default order.
 ///
 /// To a server it has no record of, the client sends two key shares, and the order chooses both.
 /// The first group's makes the exchange post-quantum against a server that supports it. The second
@@ -125,11 +132,17 @@ impl BinanceTls {
 /// server has chosen a group, later connections to it send that group's share alone (up to
 /// 0.23.48, the hybrid's still with its X25519 half).
 ///
+/// `SECP256R1` is left out rather than put last, because a server need not follow the client's
+/// order (see the module docs).
+///
 /// rustls 0.23.48 and later already put `X25519MLKEM768` first by default. Moving it is kept for a
 /// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts it
 /// last.
 fn post_quantum_first() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != NamedGroup::secp256r1);
     // Stable, so the other groups keep their relative order.
     provider.kx_groups.sort_by_key(|group| match group.name() {
         NamedGroup::X25519MLKEM768 => 0,
@@ -145,7 +158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hybrid_group_comes_first_then_x25519_and_the_rest_keep_their_order() {
+    fn the_hybrid_group_comes_first_then_x25519_and_p256_is_left_out() {
         let default = rustls::crypto::aws_lc_rs::default_provider();
         let names = |provider: &CryptoProvider| {
             provider
@@ -166,10 +179,14 @@ mod tests {
         assert_eq!(names(&default).first(), Some(&NamedGroup::X25519MLKEM768));
         let rest = names(&default)
             .into_iter()
-            .filter(|name| !matches!(name, NamedGroup::X25519MLKEM768 | NamedGroup::X25519))
+            .filter(|name| {
+                !matches!(
+                    name,
+                    NamedGroup::X25519MLKEM768 | NamedGroup::X25519 | NamedGroup::secp256r1
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(reordered[2..], rest);
-        assert_eq!(reordered.len(), default.kx_groups.len());
     }
 
     /// What a ClientHello offers: the groups of its key shares, in order, all the groups it
@@ -181,14 +198,9 @@ mod tests {
         alpn: Vec<Vec<u8>>,
     }
 
-    /// The groups the crate's TLS supports, as named on the wire, in its order.
-    fn crate_groups() -> Vec<u16> {
-        post_quantum_first()
-            .kx_groups
-            .iter()
-            .map(|group| u16::from(group.name()))
-            .collect()
-    }
+    /// The groups the crate's TLS supports, as named on the wire, in its order: `X25519MLKEM768`,
+    /// X25519 and P-384. P-256 (0x0017) is not among them.
+    const GROUPS: [u16; 3] = [0x11ec, 0x001d, 0x0018];
 
     /// The SDK's REST settings for a test: `agent`'s, plus no proxy, so a proxy set in the test
     /// host's environment cannot take the connection away from the local listener.
@@ -319,7 +331,7 @@ mod tests {
             offered,
             Offered {
                 key_shares: KEY_SHARES.to_vec(),
-                groups: crate_groups(),
+                groups: GROUPS.to_vec(),
                 alpn: vec![b"http/1.1".to_vec()],
             }
         );
@@ -382,7 +394,7 @@ mod tests {
             offered,
             Offered {
                 key_shares: KEY_SHARES.to_vec(),
-                groups: crate_groups(),
+                groups: GROUPS.to_vec(),
                 alpn: vec![],
             }
         );
