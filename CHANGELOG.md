@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Binance clients no longer offer P-256 as a key exchange** (`rustrade-execution`, `binance`
   feature, #1438). Binance's production spot WebSocket API, which speaks only TLS 1.2, chose it
   whenever it was offered, and now chooses P-384. The other Binance hosts keep the post-quantum
-  exchange. Refused at the handshake from now on: a host or proxy that supports none of
+  exchange. Refused at the handshake from now on: a host or proxy that supports P-256 but none of
   `X25519MLKEM768`, X25519 and P-384, and one that speaks only TLS 1.2 and presents an ECDSA P-256
   certificate. To connect to one, give the client a TLS configuration that offers P-256, through
   `with_network`. Two connections still offer it: `BinanceMargin`'s account stream, which uses the
