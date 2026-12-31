@@ -1750,8 +1750,8 @@ where
 /// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
 /// then change nothing, and the run can go on.
 ///
-/// Any other refusal ends the run, a reason added later included, so that the two sides never
-/// part. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
+/// Any other refusal ends the run, a reason added later included, so that none leaves the two sides
+/// apart. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
 /// index lists the instrument is asked, so a venue that does not know it is out of step with the
 /// `Engine`.
 ///
