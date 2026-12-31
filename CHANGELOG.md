@@ -51,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IbkrFlexError::Parse`: "ill-formed XML: expected `</a>`, but `</b>` was found". The message is
   still token-scrubbed and bounded to 1 KiB. 0.43 also refuses some invalid XML that 0.42 read, such
   as a namespace prefix declared twice on one element.
+- **The Binance clients no longer offer P-256 as a key exchange** (`rustrade-execution`, `binance`
+  feature, #1438). Binance's production spot WebSocket API, which speaks only TLS 1.2, chose it
+  whenever it was offered, and now chooses P-384. The other Binance hosts keep the post-quantum
+  exchange. A host or proxy that supports none of `X25519MLKEM768`, X25519 and P-384 is now
+  refused at the handshake. On a host with no readable CA certificate, the clients fall back to
+  binance-sdk's own TLS, which still offers P-256.
 - **Breaking: a split restates the market an instrument's state holds** (`rustrade`,
   `rustrade-data`, #1392). After a stock split the engine marked the position at the last price from
   before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's
