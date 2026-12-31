@@ -5,7 +5,7 @@
 //! A change of side, kind or time in force is a different order: send a
 //! [`CancelThenOpen`](crate::order::request::CancelThenOpen) instead.
 //!
-//! A client declares what it can amend in [`AmendSupport`](crate::order::amend::AmendSupport).
+//! A client declares what it can amend in [`AmendSupport`].
 //! An amend it cannot carry is refused with
 //! [`OrderError::AmendRefused`](crate::error::OrderError::AmendRefused), never served some other
 //! way, such as by cancelling and placing a new order.

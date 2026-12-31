@@ -1,4 +1,4 @@
-//! Serde adapter that writes an [`IndexMap`](indexmap::IndexMap) as a sequence of `(key, value)`
+//! Serde adapter that writes an [`IndexMap`] as a sequence of `(key, value)`
 //! pairs.
 //!
 //! Use it with `#[serde(with = "rustrade_integration::collection::pair_seq")]` on a map field

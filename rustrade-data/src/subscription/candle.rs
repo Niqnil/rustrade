@@ -37,6 +37,933 @@ impl std::fmt::Display for Candles {
     }
 }
 
+/// Normalised OHLCV [`Candle`] model.
+///
+/// # `close_time` contract
+///
+/// `close_time` is the **exclusive end-of-period boundary** of the candle:
+///
+/// ```text
+/// close_time == open_time + interval
+/// ```
+///
+/// A candle aggregates the trades that fall in the **half-open interval**
+/// `[close_time − interval, close_time)` — i.e. trades with
+/// `open_time ≤ ts < close_time`. A trade landing exactly on `close_time`
+/// belongs to the **next** candle, so `close_time` equals the next candle's
+/// open instant.
+///
+/// Two distinct caveats apply to the boundary — do not conflate them:
+///
+/// - **Not session-aligned** (daily/weekly/monthly): the boundary is the UTC
+///   period grid (`day → next 00:00 UTC`, etc.), **not** an exchange session
+///   close. The library has no session calendar.
+/// - **Variable-length calendar arithmetic** (month/quarter/year only): these
+///   are nominal boundaries computed with calendar months, not fixed
+///   [`SignedDuration`]s. Daily and weekly are exact fixed durations in UTC
+///   (no DST), exact to the millisecond. The `open_time + N months` equality
+///   holds only when `open_time` is calendar-grid-aligned (e.g. a `1M` candle
+///   opens on the 1st at 00:00 UTC); a non-aligned open day-clamps
+///   (Jan 31 + 1 month → Feb 28/29). Venue-supplied open times are always
+///   aligned, so clamping never arises in practice, but it is part of the
+///   contract for callers computing boundaries from arbitrary instants.
+///
+/// `Candle` carries no `open_time`: where its [`period`](Candle::period) is known,
+/// `open_time ≡ close_time − period`. Range-computing producers derive
+/// `close_time` through [`close_time_from_open`] so the boundary is defined in
+/// exactly one place (the Massive WS path uses the venue-supplied boundary
+/// directly — see [`close_time_from_open`] for the full producer list).
+///
+/// # Using a `Candle` with the engine
+///
+/// When wrapping a `Candle` into a [`MarketEvent`](crate::event::MarketEvent) for
+/// a consuming engine (live or backtest), set
+/// [`time_exchange`](crate::event::MarketEvent::time_exchange) to this
+/// `close_time` — it is the period-END instant, the only choice that avoids
+/// lookahead (see that field's contract). The library's own candle producers
+/// already do this.
+///
+/// # Building one
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new) and the `with_*` methods, and end a
+/// pattern that names its fields with `..`. The fields stay public to read and assign.
+///
+/// ```
+/// use rust_decimal::Decimal;
+/// use rustrade_data::subscription::candle::{Candle, candle_period};
+///
+/// let open_time = "2026-01-05T14:30:00Z".parse().unwrap();
+/// let close_time = "2026-01-05T14:31:00Z".parse().unwrap();
+/// let [open, high, low, close] = [100, 103, 99, 102].map(Decimal::from);
+///
+/// let candle = Candle::new(close_time, open, high, low, close)
+///     .with_volume(Some(Decimal::from(250)))
+///     .with_period(candle_period(open_time, close_time));
+///
+/// assert_eq!(candle.high, high);
+/// assert_eq!(candle.trade_count, None);
+/// ```
+#[non_exhaustive]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Deserialize, Serialize)]
+pub struct Candle {
+    pub close_time: Timestamp,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    /// Consolidated trade volume over the candle period, or `None` when the
+    /// producer carries no volume for this instrument class.
+    ///
+    /// `None` is a first-class "volume is unknown" fact, **not** zero: some feeds
+    /// (e.g. spot FX candles) publish no consolidated volume at all. Encoding
+    /// that absence as `Some(0.0)` would be a silent lie — a volume-derived
+    /// feature would read a real, quiet zero rather than an explicit unknown.
+    /// [`aggregate_candles`] propagates the absence: any `None` constituent makes
+    /// the whole aggregated bucket `None`.
+    ///
+    /// # Serde contract
+    ///
+    /// Plain `Option` semantics, with two consequences worth stating because they
+    /// changed when this field became optional:
+    ///
+    /// - An **absent** `volume` key now deserialises to `None`. It was previously a
+    ///   hard `missing field` error, so a truncated or hand-written record that used
+    ///   to be rejected is now accepted as "volume unknown". Reject it explicitly if
+    ///   a producer of yours must always report one.
+    /// - A record persisted **before** the migration carries the fabricated
+    ///   `"volume": 0` verbatim, and reads back as `Some(0)` — indistinguishable
+    ///   from a genuine zero-volume bar. This type cannot recover the distinction;
+    ///   re-fetch, or track the affected range out-of-band.
+    ///
+    /// `None` serialises as `"volume": null` (the key is written, not skipped), so a
+    /// round trip through JSON preserves absence rather than degrading it into the
+    /// missing-key case above.
+    pub volume: Option<Decimal>,
+    /// Number of trades in the candle period, or `None` when the producer does
+    /// not report a trade count.
+    ///
+    /// Same contract as [`volume`](Self::volume) throughout, including serde:
+    /// `None` means "unknown", never zero; any `None` constituent makes an
+    /// aggregated bucket `None`; an absent key deserialises to `None`; and a
+    /// pre-migration `"trade_count": 0` still reads back as `Some(0)`.
+    pub trade_count: Option<u64>,
+    /// The full bid/ask spread at the candle's close, in price units, or `None` when neither the
+    /// feed nor the caller says.
+    ///
+    /// The whole spread, ask minus bid, not the half a taker pays on one side. Some feeds publish
+    /// one with each bar; a caller on a feed that does not can set its own estimate here, from
+    /// whatever estimator it chooses. A consumer that models a book from candles reads the market
+    /// at the close as bid `close − spread/2` and ask `close + spread/2`: see the `rustrade`
+    /// crate's `DefaultInstrumentMarketData`.
+    ///
+    /// It describes this candle alone: a candle with `None` says nothing about the spread at its
+    /// close, and does not inherit an earlier candle's. A consumer then has no book from the bar,
+    /// and prices at the close.
+    ///
+    /// Measured at the close, so [`aggregate_candles`] gives a bucket the spread of its last
+    /// candle, `None` included. A spread below zero describes no market, and a consumer treats it
+    /// as `None`. One wider than twice the close quotes a bid below zero, which is a market only
+    /// for an instrument that trades below zero: for any other, keep the spread narrower.
+    ///
+    /// # Serde contract
+    ///
+    /// An absent `spread` key deserialises to `None`, so a candle written before this field
+    /// existed still loads. `None` serialises as `"spread": null`, as for
+    /// [`volume`](Self::volume).
+    pub spread: Option<Decimal>,
+    /// How long the candle's nominal period lasted, ending at
+    /// [`close_time`](Self::close_time), or `None` when neither the feed nor the caller says.
+    ///
+    /// It says when the candle began, and so lets a consumer fed several timeframes of one
+    /// instrument tell them apart. A timeframe of whole months has no single period, since months
+    /// last 28 to 31 days. Every producer in this library sets it,
+    /// and [`aggregate_candles`] sets it to its target. Build it with [`candle_period`] from the
+    /// open and close instants.
+    ///
+    /// It is nominal: the interval asked for, from the candle's open. A venue that cuts a candle
+    /// short, as an hourly candle that opens at 09:30 and is followed by one that opens at 10:00,
+    /// still gives it the whole interval, so two consecutive candles of one feed can overlap by
+    /// this measure.
+    ///
+    /// # Serde contract
+    ///
+    /// An absent `period` key deserialises to `None`, so a candle written before this field
+    /// existed still loads from a self-describing format, such as JSON. A positional one, such as
+    /// bincode, reads only the fields it wrote. `None` serialises as `"period": null`, as for
+    /// [`volume`](Self::volume).
+    pub period: Option<Duration>,
+}
+
+impl Candle {
+    /// A candle that closed at `close_time`, from its four prices. Its volume, trade count, spread
+    /// and period are unknown (`None`) until the `with_*` methods give them.
+    ///
+    /// The prices are in the order open, high, low, close. They are not checked against each
+    /// other, so two that are swapped go unnoticed.
+    pub fn new(
+        close_time: Timestamp,
+        open: Decimal,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+    ) -> Self {
+        Self {
+            close_time,
+            open,
+            high,
+            low,
+            close,
+            volume: None,
+            trade_count: None,
+            spread: None,
+            period: None,
+        }
+    }
+
+    /// This candle restated for a stock split of `ratio`: its prices and
+    /// [`spread`](Self::spread) divided by it, its [`volume`](Self::volume) multiplied by it, so
+    /// it reads beside candles from after the split. The times and the trade count stay.
+    ///
+    /// `None` if a value overflows. The caller decides whether the candle is from before the
+    /// split: this does not look at [`close_time`](Self::close_time).
+    #[must_use]
+    pub fn after_split(self, ratio: SplitRatio) -> Option<Self> {
+        let ratio = ratio.get();
+        Some(Self {
+            open: self.open.checked_div(ratio)?,
+            high: self.high.checked_div(ratio)?,
+            low: self.low.checked_div(ratio)?,
+            close: self.close.checked_div(ratio)?,
+            volume: match self.volume {
+                Some(volume) => Some(volume.checked_mul(ratio)?),
+                None => None,
+            },
+            spread: match self.spread {
+                Some(spread) => Some(spread.checked_div(ratio)?),
+                None => None,
+            },
+            ..self
+        })
+    }
+
+    /// This candle, in which `volume` traded, or whose volume is unknown for `None`. See
+    /// [`volume`](Self::volume).
+    #[must_use]
+    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
+        Self { volume, ..self }
+    }
+
+    /// This candle, made of `trade_count` trades, or of an unknown number for `None`. See
+    /// [`trade_count`](Self::trade_count).
+    #[must_use]
+    pub fn with_trade_count(self, trade_count: Option<u64>) -> Self {
+        Self {
+            trade_count,
+            ..self
+        }
+    }
+
+    /// This candle, whose full bid/ask spread at the close was `spread`, or unknown for `None`.
+    /// See [`spread`](Self::spread).
+    #[must_use]
+    pub fn with_spread(self, spread: Option<Decimal>) -> Self {
+        Self { spread, ..self }
+    }
+
+    /// This candle, which lasted `period` up to its close, or an unknown time for `None`:
+    /// [`candle_period`] gives it from the open and close instants. See [`period`](Self::period).
+    #[must_use]
+    pub fn with_period(self, period: Option<Duration>) -> Self {
+        Self { period, ..self }
+    }
+}
+
+/// The [`Candle::period`] of a candle from `open` to `close`, or `None` if `close` is not after
+/// `open`, which is no period.
+#[must_use]
+pub fn candle_period(open: Timestamp, close: Timestamp) -> Option<Duration> {
+    Duration::try_from(close.duration_since(open))
+        .ok()
+        .filter(|period| !period.is_zero())
+}
+
+/// One step from a candle's open instant to its exclusive close boundary.
+///
+/// Keyed on a primitive step type (not on any per-exchange interval enum) so
+/// every producer — regardless of how it names its native intervals — maps to
+/// the same two cases and routes through [`close_time_from_open`]. This is the
+/// mechanism that makes the [`Candle::close_time`] contract *enforced by
+/// construction* rather than merely documented.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum IntervalStep {
+    /// A fixed-length step (seconds through weeks — exact in UTC, no DST).
+    Fixed(SignedDuration),
+    /// A variable-length calendar step in whole months. Covers calendar
+    /// `month` (1), `quarter` (3) and `year` (12) — leap-year-correct via
+    /// calendar-month arithmetic on the UTC date and time.
+    Months(u32),
+}
+
+/// Compute a candle's exclusive `close_time` boundary from its `open` instant.
+///
+/// This is the single shared boundary helper that every range-computing
+/// [`Candle`] producer routes through (Massive REST, Hyperliquid, IBKR), so the
+/// `close_time == open + interval` contract is computed in exactly one place. The
+/// Massive WS path is the lone exception: it trusts the venue-supplied boundary
+/// directly (see `WsAggregateMsg::into_candle` for the rationale).
+///
+/// - [`IntervalStep::Fixed`] adds a [`SignedDuration`].
+/// - [`IntervalStep::Months`] uses calendar-correct month arithmetic
+///   (calendar-month arithmetic on the UTC date and time), so a Jan monthly
+///   bar yields `Feb 1 00:00 UTC` and a leap-year Feb monthly bar yields
+///   `Mar 1 00:00 UTC`.
+///
+/// # Returns
+///
+/// `None` on overflow — when the computed boundary falls outside the
+/// representable [`Timestamp`] range. Callers **must** surface this as their
+/// producer error type (an observable failure), **never** a silent fallback to a
+/// plausible-but-wrong timestamp such as `UNIX_EPOCH`.
+#[must_use]
+pub fn close_time_from_open(open: Timestamp, step: IntervalStep) -> Option<Timestamp> {
+    match step {
+        IntervalStep::Fixed(duration) => open.checked_add(duration).ok(),
+        IntervalStep::Months(n) => shift_months(open, i64::from(n)),
+    }
+}
+
+/// Inverse of [`close_time_from_open`]: recover a candle's `open` instant from its
+/// exclusive `close_time` boundary (`open == close − interval`).
+///
+/// Used by range-bounded historical fetches to widen the venue request window:
+/// the candle whose `close_time == start` has `open == start − interval`, so a
+/// fetch that wants `close_time ∈ [start, end]` must ask the venue for opens down
+/// to `start − interval` (then trim the result by `close_time`). See
+/// [`Candle::close_time`].
+///
+/// # Returns
+///
+/// `None` on underflow (the computed open falls below the representable
+/// [`Timestamp`] range).
+///
+/// For the range-widening use-case this `None` is **not** an error: it means the
+/// candle whose `close_time == start` would have an unrepresentable open
+/// (`start − interval` below [`Timestamp`] minimum) and therefore cannot
+/// exist. Callers should fall back to the original lower bound — the un-widened
+/// fetch already yields the complete, correct result set, so this is the right
+/// outcome rather than a silent failure. (Contrast [`close_time_from_open`],
+/// whose `None` *does* signal data loss for a real candle and must be surfaced
+/// as an error.)
+#[must_use]
+pub fn open_time_from_close(close: Timestamp, step: IntervalStep) -> Option<Timestamp> {
+    match step {
+        IntervalStep::Fixed(duration) => close.checked_sub(duration).ok(),
+        IntervalStep::Months(n) => shift_months(close, -i64::from(n)),
+    }
+}
+
+/// `instant` moved by `months` calendar months in UTC, keeping the time of day and clamping the
+/// day to the last of the target month (Jan 31 + 1 month is Feb 28, or 29 in a leap year).
+/// `None` if the result is outside [`Timestamp`]'s range.
+fn shift_months(instant: Timestamp, months: i64) -> Option<Timestamp> {
+    let utc = Offset::UTC;
+    let shifted = utc
+        .to_datetime(instant)
+        .checked_add(Span::new().try_months(months).ok()?)
+        .ok()?;
+    utc.to_timestamp(shifted).ok()
+}
+
+/// Error returned by [`aggregate_candles`] for invalid arguments or input.
+///
+/// Every variant is an observable failure: the aggregation never silently
+/// repairs, reorders or drops input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum AggregateCandlesError {
+    /// `base_interval` or `target` is zero or negative.
+    #[error("candle intervals must be positive (base: {base}, target: {target})")]
+    NonPositiveInterval {
+        /// The `base_interval` argument as supplied.
+        base: SignedDuration,
+        /// The `target` argument as supplied.
+        target: SignedDuration,
+    },
+    /// `base_interval` or `target` has a sub-millisecond component. Bucketing
+    /// operates at millisecond granularity (venue candle timestamps are
+    /// millisecond-resolution), so a sub-millisecond interval would silently
+    /// mis-bucket — it is rejected instead.
+    #[error("candle intervals must be whole milliseconds (base: {base}, target: {target})")]
+    SubMillisecondInterval {
+        /// The `base_interval` argument as supplied.
+        base: SignedDuration,
+        /// The `target` argument as supplied.
+        target: SignedDuration,
+    },
+    /// `target` is shorter than `base_interval` — aggregation only coarsens.
+    #[error(
+        "target interval must not be smaller than the base interval (base: {base}, target: {target})"
+    )]
+    TargetSmallerThanBase {
+        /// The `base_interval` argument as supplied.
+        base: SignedDuration,
+        /// The `target` argument as supplied.
+        target: SignedDuration,
+    },
+    /// `target` is not an integer multiple of `base_interval`, so base candles
+    /// cannot tile target buckets exactly.
+    #[error(
+        "target interval must be an integer multiple of the base interval (base: {base}, target: {target})"
+    )]
+    TargetNotMultipleOfBase {
+        /// The `base_interval` argument as supplied.
+        base: SignedDuration,
+        /// The `target` argument as supplied.
+        target: SignedDuration,
+    },
+    /// The input candle at `index` is not strictly later (by `close_time`) than
+    /// its predecessor. Strictness also rejects duplicate timestamps: no two
+    /// distinct fixed-interval candles can legitimately share a `close_time`,
+    /// so a duplicate is a data bug (e.g. an overlapping-page double fetch)
+    /// whose volume must not be double-counted.
+    #[error("input candles must be strictly ascending by close_time (violation at index {index})")]
+    NonMonotonicInput {
+        /// Index into the input slice of the offending candle.
+        index: usize,
+    },
+    /// A boundary computed for the candle at `index` falls outside the
+    /// representable [`Timestamp`] range. Three computations can fail this
+    /// way: the sub-bar `open` underflowed (input near the minimum instant);
+    /// the bucket's epoch-grid-floored open underflowed (flooring a
+    /// *representable* open onto a coarse `target` grid can still land below
+    /// the minimum instant); or the bucket `close_time` overflowed (input near
+    /// the maximum instant).
+    #[error("candle at index {index} yields a boundary outside the representable Timestamp range")]
+    TimestampOutOfRange {
+        /// Index into the input slice attributing the failure: the offending
+        /// candle itself for a sub-bar `open` underflow, or the affected
+        /// bucket's first sub-bar for a bucket-level boundary failure (whose
+        /// own sub-bar boundary need not be invalid).
+        index: usize,
+    },
+}
+
+/// Aggregate fixed-interval OHLCV [`Candle`]s into a coarser fixed interval.
+///
+/// A pure, venue-agnostic batch primitive: `candles` at resolution
+/// `base_interval` are bucketed onto the epoch-anchored `target` grid, and one
+/// aggregated [`Candle`] is emitted per **non-empty** bucket, ascending by
+/// `close_time`. All price/volume arithmetic is [`Decimal`]-exact — no
+/// floating point.
+///
+/// # Aggregation rule
+///
+/// Each output candle carries, over its bucket's sub-bars:
+///
+/// - `open`: the earliest sub-bar's `open`
+/// - `close`: the latest sub-bar's `close`
+/// - `high` / `low`: the maximum / minimum across the bucket
+/// - `volume` / `trade_count`: sums across the bucket
+/// - `spread`: the latest sub-bar's `spread`, since a spread is measured at the close
+/// - `period`: `target`, whatever the sub-bars say theirs is
+/// - `close_time`: the bucket's exclusive close boundary
+///   (`bucket_open + target`), computed via [`close_time_from_open`] so the
+///   [`Candle::close_time`] contract stays single-sourced
+///
+/// A **partial** bucket (fewer than `target / base_interval` sub-bars present)
+/// aggregates only the sub-bars actually present — `volume` is never scaled up
+/// to the bucket width.
+///
+/// # Bucketing: epoch anchoring
+///
+/// Each sub-bar's open (recovered as `close_time − base_interval` via
+/// [`open_time_from_close`]) is floored onto the grid of integer multiples of
+/// `target` since the Unix epoch. This is the natural anchoring for every
+/// target that divides a day (seconds through hours). **Caveat**: the Unix
+/// epoch was a *Thursday*, so for multi-day targets — e.g. 3-day or weekly
+/// buckets — the epoch grid diverges from venue-native anchoring (venues serve
+/// Monday-anchored weekly candles). Callers wanting venue-native weekly bars
+/// should fetch them from the venue rather than aggregate.
+///
+/// # Caller obligations
+///
+/// - **Strictly ascending**: input must be strictly ascending by `close_time`.
+///   Violations (including duplicate timestamps) surface as
+///   [`AggregateCandlesError::NonMonotonicInput`] — input is never silently
+///   reordered or deduplicated.
+/// - **Uniform resolution**: every input candle must span exactly
+///   `base_interval` (its open is `close_time − base_interval`). This is
+///   trusted, not checked: a [`Candle::period`] is optional, and is not read.
+/// - **Grid alignment is _not_ validated**: sub-bar opens are floored onto the
+///   epoch grid wherever they fall, so legitimately non-epoch-anchored input
+///   (e.g. venue-native Monday-anchored weekly bars) is accepted — but its
+///   buckets are epoch-anchored regardless (see above).
+/// - **Millisecond timestamps**: bucketing operates at millisecond
+///   granularity (venue candle timestamps are millisecond-resolution). A
+///   `close_time` with a sub-millisecond component has that component ignored
+///   during bucketing. Sub-millisecond *intervals* are rejected as
+///   [`AggregateCandlesError::SubMillisecondInterval`].
+///
+/// # Gap policy: none (deliberately)
+///
+/// A fully-empty bucket emits **no** output candle — synthesising flat bars
+/// (forward-fill) is consumer policy, not a library concern. The primitive is
+/// neutral about which side of the call that policy runs on:
+///
+/// - feed raw, sparse candles and gap-fill the *output*, or
+/// - feed a pre-gap-filled contiguous series — zero-volume fill bars aggregate
+///   consistently (they carry into `open`/`high`/`low`/`close`; volume sums
+///   are unchanged, so fills cannot double-count).
+///
+/// "Non-empty" means *has input candles*, not *has volume*: a bucket
+/// containing only zero-volume fill bars emits one flat zero-volume candle.
+///
+/// # Trailing bucket
+///
+/// Batch semantics: the final bucket is emitted even if the input merely
+/// *ends* mid-bucket — indistinguishable from a trailing gap. Live/streaming
+/// callers must withhold input until a bucket completes (or drop the tail)
+/// themselves — and should feed bounded windows, not re-aggregate a growing
+/// history buffer per event: every call re-validates and re-scans its entire
+/// input.
+///
+/// # Limitations
+///
+/// Fixed durations only: calendar-month aggregation (variable-length buckets,
+/// [`IntervalStep::Months`]) is out of scope. `target == base_interval` is
+/// accepted and acts as an identity/re-grid pass.
+///
+/// # Panics
+///
+/// Panics if a bucket's accumulated `volume` overflows [`Decimal`] or its
+/// accumulated `trade_count` overflows `u64`. Both require magnitudes no
+/// venue feed produces (~7.9 × 10²⁸ summed volume, ~1.8 × 10¹⁹ summed
+/// trades), so either indicates corrupt input; the panic keeps that failure
+/// loud on every build profile rather than wrapping silently.
+///
+/// # Errors
+///
+/// See [`AggregateCandlesError`]. Boundary computations that leave the
+/// representable [`Timestamp`] range — sub-bar open underflow near the
+/// minimum instant, epoch-grid flooring pushing a bucket's open below the
+/// minimum instant, or bucket `close_time` overflow near the maximum — surface
+/// as [`AggregateCandlesError::TimestampOutOfRange`] — never a silent
+/// plausible-but-wrong timestamp.
+pub fn aggregate_candles(
+    candles: &[Candle],
+    base_interval: SignedDuration,
+    target: SignedDuration,
+) -> Result<Vec<Candle>, AggregateCandlesError> {
+    if base_interval <= SignedDuration::ZERO || target <= SignedDuration::ZERO {
+        return Err(AggregateCandlesError::NonPositiveInterval {
+            base: base_interval,
+            target,
+        });
+    }
+    // Bucketing operates at millisecond granularity (venue candle timestamps
+    // are ms); a sub-ms interval would floor and silently mis-bucket.
+    if base_interval.subsec_nanos() % 1_000_000 != 0 || target.subsec_nanos() % 1_000_000 != 0 {
+        return Err(AggregateCandlesError::SubMillisecondInterval {
+            base: base_interval,
+            target,
+        });
+    }
+    if target < base_interval {
+        return Err(AggregateCandlesError::TargetSmallerThanBase {
+            base: base_interval,
+            target,
+        });
+    }
+    // Whole milliseconds, saturating: an interval beyond `i64` milliseconds (some 292 million
+    // years) is far past `Timestamp`'s range, so every bucket of it is reported out of range.
+    let millis = |interval: SignedDuration| i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
+    let (base_ms, target_ms) = (millis(base_interval), millis(target));
+    if target_ms % base_ms != 0 {
+        return Err(AggregateCandlesError::TargetNotMultipleOfBase {
+            base: base_interval,
+            target,
+        });
+    }
+
+    /// An in-progress epoch-grid bucket accumulator.
+    struct Bucket {
+        /// The bucket's open instant in epoch milliseconds (on the `target` grid).
+        open_ms: i64,
+        /// Index of the bucket's first sub-bar, for error attribution.
+        first_index: usize,
+        open: Decimal,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+        /// `None` if *any* sub-bar folded into this bucket had unknown volume —
+        /// an unknown component makes the sum unknown, never a silent under-count.
+        volume: Option<Decimal>,
+        /// `None` under the same any-`None`-poisons rule as [`volume`](Self::volume).
+        trade_count: Option<u64>,
+        /// The last sub-bar's: a spread is measured at the close, like
+        /// [`close`](Self::close).
+        spread: Option<Decimal>,
+    }
+
+    /// Emit a completed bucket as an aggregated [`Candle`], deriving its
+    /// exclusive close boundary through the shared [`close_time_from_open`]
+    /// helper.
+    fn flush(bucket: Bucket, target: SignedDuration) -> Result<Candle, AggregateCandlesError> {
+        let out_of_range = AggregateCandlesError::TimestampOutOfRange {
+            index: bucket.first_index,
+        };
+        // `open_ms` is grid-floored, so it can sit *below* a representable
+        // sub-bar open that already passed the per-candle range check —
+        // a distinct underflow that must surface here too.
+        let bucket_open = Timestamp::from_millisecond(bucket.open_ms).map_err(|_| out_of_range)?;
+        let close_time =
+            close_time_from_open(bucket_open, IntervalStep::Fixed(target)).ok_or(out_of_range)?;
+        Ok(Candle {
+            period: candle_period(bucket_open, close_time),
+            close_time,
+            open: bucket.open,
+            high: bucket.high,
+            low: bucket.low,
+            close: bucket.close,
+            volume: bucket.volume,
+            trade_count: bucket.trade_count,
+            spread: bucket.spread,
+        })
+    }
+
+    // Empty input is valid (arguments were still checked above) and needs no
+    // allocation at all — `Vec::new()` rather than the 1-slot hint below.
+    if candles.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Dense-case capacity estimate (one output per `target / base_interval`
+    // sub-bars), not an upper bound: sparse input can emit up to one bucket
+    // per candle, in which case the `Vec` grows normally past the hint. The
+    // `usize::MAX` fallback (quotient overflowing `usize` on 32-bit platforms,
+    // where `usize::MAX < i64::MAX`) degrades to a capacity of 1.
+    let sub_bars_per_bucket = usize::try_from(target_ms / base_ms).unwrap_or(usize::MAX);
+    let mut output = Vec::with_capacity(candles.len() / sub_bars_per_bucket + 1);
+    let mut bucket: Option<Bucket> = None;
+    let mut prev_close_time: Option<Timestamp> = None;
+
+    for (index, candle) in candles.iter().enumerate() {
+        if prev_close_time.is_some_and(|prev| candle.close_time <= prev) {
+            return Err(AggregateCandlesError::NonMonotonicInput { index });
+        }
+        prev_close_time = Some(candle.close_time);
+
+        // Recover the sub-bar's open through the shared boundary helper, then
+        // snap it onto the epoch grid. `div_euclid` (not `/`) floors toward
+        // negative infinity, which keeps pre-1970 instants correctly bucketed.
+        // The re-multiply cannot overflow: floor-then-remultiply stays within
+        // one `target_ms` of the input, and a representable `Timestamp` is
+        // ~±3.2 × 10¹⁴ ms — four orders of magnitude inside `i64`.
+        let sub_open = open_time_from_close(candle.close_time, IntervalStep::Fixed(base_interval))
+            .ok_or(AggregateCandlesError::TimestampOutOfRange { index })?;
+        // `as_millisecond` truncates toward zero; step back one for a negative sub-millisecond
+        // part so the bucket is floored before 1970 too.
+        let open_ms =
+            sub_open.as_millisecond() - i64::from(sub_open.subsec_nanosecond() % 1_000_000 < 0);
+        let bucket_open_ms = open_ms.div_euclid(target_ms) * target_ms;
+
+        match &mut bucket {
+            Some(current) if current.open_ms == bucket_open_ms => {
+                current.high = current.high.max(candle.high);
+                current.low = current.low.min(candle.low);
+                current.close = candle.close;
+                current.spread = candle.spread;
+                // Any-`None`-poisons: a bucket with one unknown component sums to
+                // an unknown total, never a silent under-count of the known parts.
+                current.volume = match (current.volume, candle.volume) {
+                    (Some(acc), Some(v)) => Some(acc + v),
+                    _ => None,
+                };
+                // A raw u64 `+=` would wrap silently in release builds (no
+                // overflow-checks profile); a checked add keeps overflow loud
+                // on every profile. The `expect` is the deliberate documented
+                // panic of `# Panics`: overflow means corrupt input, not a
+                // recoverable state. `None` on either side propagates unknown.
+                #[allow(clippy::expect_used)]
+                {
+                    current.trade_count = match (current.trade_count, candle.trade_count) {
+                        (Some(acc), Some(n)) => Some(
+                            acc.checked_add(n)
+                                .expect("bucket trade_count overflows u64"),
+                        ),
+                        _ => None,
+                    };
+                }
+            }
+            _ => {
+                if let Some(completed) = bucket.take() {
+                    output.push(flush(completed, target)?);
+                }
+                bucket = Some(Bucket {
+                    open_ms: bucket_open_ms,
+                    first_index: index,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    trade_count: candle.trade_count,
+                    spread: candle.spread,
+                });
+            }
+        }
+    }
+
+    if let Some(last) = bucket.take() {
+        output.push(flush(last, target)?);
+    }
+
+    Ok(output)
+}
+
+/// Candle interval/resolution, shared across every venue that produces candles.
+///
+/// This is the **venue-agnostic union** of all supported candle resolutions — it
+/// is deliberately *not* gated to any one exchange's capabilities. Per-venue
+/// support rules (e.g. Hyperliquid rejecting `Sec1`/`Hour6`) live in the exchange
+/// layer, not on this enum (separation of concerns). Because the enum is a union,
+/// **each venue's interval guard must be re-reviewed whenever a variant is added.**
+///
+/// # String form
+///
+/// [`as_str`](Self::as_str) is the **single source of truth** for every string
+/// representation: [`Display`](std::fmt::Display), [`Serialize`], [`FromStr`] and [`Deserialize`] all
+/// delegate to it (or its inverse), so there is exactly one place mapping
+/// variant↔string. The strings follow Binance's kline `interval` convention and are
+/// **case-sensitive** — note `Month1 → "1M"` (uppercase) vs `Min1 → "1m"`. The union
+/// is a superset of any one venue's menu: `Sec5`/`Sec15`/`Sec30` have no Binance
+/// kline equivalent, so a string round-trip is *not* proof a venue serves it.
+///
+/// # Ordering
+///
+/// Variants are declared in **ascending duration** order. `Ord`/`PartialOrd` exist
+/// only as a compile requirement (the type embeds in
+/// [`Candles`], which must stay `Ord` to
+/// preserve the derived `Ord` on `Subscription`); the chronological declaration
+/// order makes the derived order at least sensible. Nothing currently sorts
+/// intervals semantically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum CandleInterval {
+    /// 1 second
+    Sec1,
+    /// 5 seconds
+    Sec5,
+    /// 15 seconds
+    Sec15,
+    /// 30 seconds
+    Sec30,
+    /// 1 minute
+    Min1,
+    /// 3 minutes
+    Min3,
+    /// 5 minutes
+    Min5,
+    /// 15 minutes
+    Min15,
+    /// 30 minutes
+    Min30,
+    /// 1 hour
+    Hour1,
+    /// 2 hours
+    Hour2,
+    /// 4 hours
+    Hour4,
+    /// 6 hours
+    Hour6,
+    /// 8 hours
+    Hour8,
+    /// 12 hours
+    Hour12,
+    /// 1 day
+    Day1,
+    /// 3 days
+    Day3,
+    /// 1 week
+    Week1,
+    /// 1 month
+    Month1,
+}
+
+impl CandleInterval {
+    /// Every [`CandleInterval`] variant, in ascending-duration declaration order.
+    ///
+    /// Lets variant-exhaustive tests (round-trip, channel-suffix drift guards)
+    /// iterate without hand-listing the variants.
+    ///
+    /// When adding a [`CandleInterval`] variant, add it here too: the length
+    /// literal and the `candle_interval_all_covers_every_variant_in_ascending_order`
+    /// test pin `ALL`'s length to the variant count, but full coverage is not
+    /// compile-enforced — the exhaustive `match`es elsewhere are the compile gate.
+    pub const ALL: [CandleInterval; 19] = [
+        Self::Sec1,
+        Self::Sec5,
+        Self::Sec15,
+        Self::Sec30,
+        Self::Min1,
+        Self::Min3,
+        Self::Min5,
+        Self::Min15,
+        Self::Min30,
+        Self::Hour1,
+        Self::Hour2,
+        Self::Hour4,
+        Self::Hour6,
+        Self::Hour8,
+        Self::Hour12,
+        Self::Day1,
+        Self::Day3,
+        Self::Week1,
+        Self::Month1,
+    ];
+
+    /// The exchange string form of this interval (e.g. `"1m"`, `"6h"`, `"1M"`).
+    ///
+    /// The **single source of truth** for all string representations — `Display`,
+    /// `Serialize`, `FromStr` and `Deserialize` all key off this. Case-sensitive:
+    /// `Month1 → "1M"`, every other variant lowercase.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sec1 => "1s",
+            Self::Sec5 => "5s",
+            Self::Sec15 => "15s",
+            Self::Sec30 => "30s",
+            Self::Min1 => "1m",
+            Self::Min3 => "3m",
+            Self::Min5 => "5m",
+            Self::Min15 => "15m",
+            Self::Min30 => "30m",
+            Self::Hour1 => "1h",
+            Self::Hour2 => "2h",
+            Self::Hour4 => "4h",
+            Self::Hour6 => "6h",
+            Self::Hour8 => "8h",
+            Self::Hour12 => "12h",
+            Self::Day1 => "1d",
+            Self::Day3 => "3d",
+            Self::Week1 => "1w",
+            Self::Month1 => "1M",
+        }
+    }
+
+    /// Map this interval to the shared [`IntervalStep`] used to compute a candle's
+    /// exclusive `close_time` boundary via [`close_time_from_open`]. All intervals
+    /// are fixed-length except `1M`, which is a calendar month.
+    #[must_use]
+    pub fn to_step(self) -> IntervalStep {
+        match self {
+            Self::Sec1 => IntervalStep::Fixed(SignedDuration::from_secs(1)),
+            Self::Sec5 => IntervalStep::Fixed(SignedDuration::from_secs(5)),
+            Self::Sec15 => IntervalStep::Fixed(SignedDuration::from_secs(15)),
+            Self::Sec30 => IntervalStep::Fixed(SignedDuration::from_secs(30)),
+            Self::Min1 => IntervalStep::Fixed(SignedDuration::from_mins(1)),
+            Self::Min3 => IntervalStep::Fixed(SignedDuration::from_mins(3)),
+            Self::Min5 => IntervalStep::Fixed(SignedDuration::from_mins(5)),
+            Self::Min15 => IntervalStep::Fixed(SignedDuration::from_mins(15)),
+            Self::Min30 => IntervalStep::Fixed(SignedDuration::from_mins(30)),
+            Self::Hour1 => IntervalStep::Fixed(SignedDuration::from_hours(1)),
+            Self::Hour2 => IntervalStep::Fixed(SignedDuration::from_hours(2)),
+            Self::Hour4 => IntervalStep::Fixed(SignedDuration::from_hours(4)),
+            Self::Hour6 => IntervalStep::Fixed(SignedDuration::from_hours(6)),
+            Self::Hour8 => IntervalStep::Fixed(SignedDuration::from_hours(8)),
+            Self::Hour12 => IntervalStep::Fixed(SignedDuration::from_hours(12)),
+            Self::Day1 => IntervalStep::Fixed(SignedDuration::from_hours(24)),
+            Self::Day3 => IntervalStep::Fixed(SignedDuration::from_hours(72)),
+            Self::Week1 => IntervalStep::Fixed(SignedDuration::from_hours(168)),
+            Self::Month1 => IntervalStep::Months(1),
+        }
+    }
+}
+
+impl std::fmt::Display for CandleInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned by [`CandleInterval::from_str`] for an unrecognised string.
+///
+/// The offending input is kept private and exposed via [`input`](Self::input) so
+/// the error's representation can evolve (e.g. gaining context) without a
+/// breaking change — mirroring `std`'s opaque parse-error types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseCandleIntervalError {
+    invalid: String,
+}
+
+impl ParseCandleIntervalError {
+    /// The input string that failed to parse.
+    #[must_use]
+    pub fn input(&self) -> &str {
+        &self.invalid
+    }
+}
+
+impl std::fmt::Display for ParseCandleIntervalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid candle interval: {:?}", self.invalid)
+    }
+}
+
+impl std::error::Error for ParseCandleIntervalError {}
+
+impl FromStr for CandleInterval {
+    type Err = ParseCandleIntervalError;
+
+    /// The inverse of [`CandleInterval::as_str`] — case-sensitive (`"1M"` is the
+    /// only uppercase form). Keeps variant↔string mapping in exactly one place.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "1s" => Ok(Self::Sec1),
+            "5s" => Ok(Self::Sec5),
+            "15s" => Ok(Self::Sec15),
+            "30s" => Ok(Self::Sec30),
+            "1m" => Ok(Self::Min1),
+            "3m" => Ok(Self::Min3),
+            "5m" => Ok(Self::Min5),
+            "15m" => Ok(Self::Min15),
+            "30m" => Ok(Self::Min30),
+            "1h" => Ok(Self::Hour1),
+            "2h" => Ok(Self::Hour2),
+            "4h" => Ok(Self::Hour4),
+            "6h" => Ok(Self::Hour6),
+            "8h" => Ok(Self::Hour8),
+            "12h" => Ok(Self::Hour12),
+            "1d" => Ok(Self::Day1),
+            "3d" => Ok(Self::Day3),
+            "1w" => Ok(Self::Week1),
+            "1M" => Ok(Self::Month1),
+            other => Err(ParseCandleIntervalError {
+                invalid: other.to_owned(),
+            }),
+        }
+    }
+}
+
+impl Serialize for CandleInterval {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CandleInterval {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        raw.parse().map_err(de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
@@ -1383,932 +2310,5 @@ mod tests {
                 .with_period(None),
             bare
         );
-    }
-}
-
-/// Normalised OHLCV [`Candle`] model.
-///
-/// # `close_time` contract
-///
-/// `close_time` is the **exclusive end-of-period boundary** of the candle:
-///
-/// ```text
-/// close_time == open_time + interval
-/// ```
-///
-/// A candle aggregates the trades that fall in the **half-open interval**
-/// `[close_time − interval, close_time)` — i.e. trades with
-/// `open_time ≤ ts < close_time`. A trade landing exactly on `close_time`
-/// belongs to the **next** candle, so `close_time` equals the next candle's
-/// open instant.
-///
-/// Two distinct caveats apply to the boundary — do not conflate them:
-///
-/// - **Not session-aligned** (daily/weekly/monthly): the boundary is the UTC
-///   period grid (`day → next 00:00 UTC`, etc.), **not** an exchange session
-///   close. The library has no session calendar.
-/// - **Variable-length calendar arithmetic** (month/quarter/year only): these
-///   are nominal boundaries computed with calendar months, not fixed
-///   [`SignedDuration`]s. Daily and weekly are exact fixed durations in UTC
-///   (no DST), exact to the millisecond. The `open_time + N months` equality
-///   holds only when `open_time` is calendar-grid-aligned (e.g. a `1M` candle
-///   opens on the 1st at 00:00 UTC); a non-aligned open day-clamps
-///   (Jan 31 + 1 month → Feb 28/29). Venue-supplied open times are always
-///   aligned, so clamping never arises in practice, but it is part of the
-///   contract for callers computing boundaries from arbitrary instants.
-///
-/// `Candle` carries no `open_time`: where its [`period`](Candle::period) is known,
-/// `open_time ≡ close_time − period`. Range-computing producers derive
-/// `close_time` through [`close_time_from_open`] so the boundary is defined in
-/// exactly one place (the Massive WS path uses the venue-supplied boundary
-/// directly — see [`close_time_from_open`] for the full producer list).
-///
-/// # Using a `Candle` with the engine
-///
-/// When wrapping a `Candle` into a [`MarketEvent`](crate::event::MarketEvent) for
-/// a consuming engine (live or backtest), set
-/// [`time_exchange`](crate::event::MarketEvent::time_exchange) to this
-/// `close_time` — it is the period-END instant, the only choice that avoids
-/// lookahead (see that field's contract). The library's own candle producers
-/// already do this.
-///
-/// # Building one
-///
-/// `#[non_exhaustive]`, so build one with [`new`](Self::new) and the `with_*` methods, and end a
-/// pattern that names its fields with `..`. The fields stay public to read and assign.
-///
-/// ```
-/// use rust_decimal::Decimal;
-/// use rustrade_data::subscription::candle::{Candle, candle_period};
-///
-/// let open_time = "2026-01-05T14:30:00Z".parse().unwrap();
-/// let close_time = "2026-01-05T14:31:00Z".parse().unwrap();
-/// let [open, high, low, close] = [100, 103, 99, 102].map(Decimal::from);
-///
-/// let candle = Candle::new(close_time, open, high, low, close)
-///     .with_volume(Some(Decimal::from(250)))
-///     .with_period(candle_period(open_time, close_time));
-///
-/// assert_eq!(candle.high, high);
-/// assert_eq!(candle.trade_count, None);
-/// ```
-#[non_exhaustive]
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Deserialize, Serialize)]
-pub struct Candle {
-    pub close_time: Timestamp,
-    pub open: Decimal,
-    pub high: Decimal,
-    pub low: Decimal,
-    pub close: Decimal,
-    /// Consolidated trade volume over the candle period, or `None` when the
-    /// producer carries no volume for this instrument class.
-    ///
-    /// `None` is a first-class "volume is unknown" fact, **not** zero: some feeds
-    /// (e.g. spot FX candles) publish no consolidated volume at all. Encoding
-    /// that absence as `Some(0.0)` would be a silent lie — a volume-derived
-    /// feature would read a real, quiet zero rather than an explicit unknown.
-    /// [`aggregate_candles`] propagates the absence: any `None` constituent makes
-    /// the whole aggregated bucket `None`.
-    ///
-    /// # Serde contract
-    ///
-    /// Plain `Option` semantics, with two consequences worth stating because they
-    /// changed when this field became optional:
-    ///
-    /// - An **absent** `volume` key now deserialises to `None`. It was previously a
-    ///   hard `missing field` error, so a truncated or hand-written record that used
-    ///   to be rejected is now accepted as "volume unknown". Reject it explicitly if
-    ///   a producer of yours must always report one.
-    /// - A record persisted **before** the migration carries the fabricated
-    ///   `"volume": 0` verbatim, and reads back as `Some(0)` — indistinguishable
-    ///   from a genuine zero-volume bar. This type cannot recover the distinction;
-    ///   re-fetch, or track the affected range out-of-band.
-    ///
-    /// `None` serialises as `"volume": null` (the key is written, not skipped), so a
-    /// round trip through JSON preserves absence rather than degrading it into the
-    /// missing-key case above.
-    pub volume: Option<Decimal>,
-    /// Number of trades in the candle period, or `None` when the producer does
-    /// not report a trade count.
-    ///
-    /// Same contract as [`volume`](Self::volume) throughout, including serde:
-    /// `None` means "unknown", never zero; any `None` constituent makes an
-    /// aggregated bucket `None`; an absent key deserialises to `None`; and a
-    /// pre-migration `"trade_count": 0` still reads back as `Some(0)`.
-    pub trade_count: Option<u64>,
-    /// The full bid/ask spread at the candle's close, in price units, or `None` when neither the
-    /// feed nor the caller says.
-    ///
-    /// The whole spread, ask minus bid, not the half a taker pays on one side. Some feeds publish
-    /// one with each bar; a caller on a feed that does not can set its own estimate here, from
-    /// whatever estimator it chooses. A consumer that models a book from candles reads the market
-    /// at the close as bid `close − spread/2` and ask `close + spread/2`: see the `rustrade`
-    /// crate's `DefaultInstrumentMarketData`.
-    ///
-    /// It describes this candle alone: a candle with `None` says nothing about the spread at its
-    /// close, and does not inherit an earlier candle's. A consumer then has no book from the bar,
-    /// and prices at the close.
-    ///
-    /// Measured at the close, so [`aggregate_candles`] gives a bucket the spread of its last
-    /// candle, `None` included. A spread below zero describes no market, and a consumer treats it
-    /// as `None`. One wider than twice the close quotes a bid below zero, which is a market only
-    /// for an instrument that trades below zero: for any other, keep the spread narrower.
-    ///
-    /// # Serde contract
-    ///
-    /// An absent `spread` key deserialises to `None`, so a candle written before this field
-    /// existed still loads. `None` serialises as `"spread": null`, as for
-    /// [`volume`](Self::volume).
-    pub spread: Option<Decimal>,
-    /// How long the candle's nominal period lasted, ending at
-    /// [`close_time`](Self::close_time), or `None` when neither the feed nor the caller says.
-    ///
-    /// It says when the candle began, and so lets a consumer fed several timeframes of one
-    /// instrument tell them apart. A timeframe of whole months has no single period, since months
-    /// last 28 to 31 days. Every producer in this library sets it,
-    /// and [`aggregate_candles`] sets it to its target. Build it with [`candle_period`] from the
-    /// open and close instants.
-    ///
-    /// It is nominal: the interval asked for, from the candle's open. A venue that cuts a candle
-    /// short, as an hourly candle that opens at 09:30 and is followed by one that opens at 10:00,
-    /// still gives it the whole interval, so two consecutive candles of one feed can overlap by
-    /// this measure.
-    ///
-    /// # Serde contract
-    ///
-    /// An absent `period` key deserialises to `None`, so a candle written before this field
-    /// existed still loads from a self-describing format, such as JSON. A positional one, such as
-    /// bincode, reads only the fields it wrote. `None` serialises as `"period": null`, as for
-    /// [`volume`](Self::volume).
-    pub period: Option<Duration>,
-}
-
-impl Candle {
-    /// A candle that closed at `close_time`, from its four prices. Its volume, trade count, spread
-    /// and period are unknown (`None`) until the `with_*` methods give them.
-    ///
-    /// The prices are in the order open, high, low, close. They are not checked against each
-    /// other, so two that are swapped go unnoticed.
-    pub fn new(
-        close_time: Timestamp,
-        open: Decimal,
-        high: Decimal,
-        low: Decimal,
-        close: Decimal,
-    ) -> Self {
-        Self {
-            close_time,
-            open,
-            high,
-            low,
-            close,
-            volume: None,
-            trade_count: None,
-            spread: None,
-            period: None,
-        }
-    }
-
-    /// This candle restated for a stock split of `ratio`: its prices and
-    /// [`spread`](Self::spread) divided by it, its [`volume`](Self::volume) multiplied by it, so
-    /// it reads beside candles from after the split. The times and the trade count stay.
-    ///
-    /// `None` if a value overflows. The caller decides whether the candle is from before the
-    /// split: this does not look at [`close_time`](Self::close_time).
-    #[must_use]
-    pub fn after_split(self, ratio: SplitRatio) -> Option<Self> {
-        let ratio = ratio.get();
-        Some(Self {
-            open: self.open.checked_div(ratio)?,
-            high: self.high.checked_div(ratio)?,
-            low: self.low.checked_div(ratio)?,
-            close: self.close.checked_div(ratio)?,
-            volume: match self.volume {
-                Some(volume) => Some(volume.checked_mul(ratio)?),
-                None => None,
-            },
-            spread: match self.spread {
-                Some(spread) => Some(spread.checked_div(ratio)?),
-                None => None,
-            },
-            ..self
-        })
-    }
-
-    /// This candle, in which `volume` traded, or whose volume is unknown for `None`. See
-    /// [`volume`](Self::volume).
-    #[must_use]
-    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
-        Self { volume, ..self }
-    }
-
-    /// This candle, made of `trade_count` trades, or of an unknown number for `None`. See
-    /// [`trade_count`](Self::trade_count).
-    #[must_use]
-    pub fn with_trade_count(self, trade_count: Option<u64>) -> Self {
-        Self {
-            trade_count,
-            ..self
-        }
-    }
-
-    /// This candle, whose full bid/ask spread at the close was `spread`, or unknown for `None`.
-    /// See [`spread`](Self::spread).
-    #[must_use]
-    pub fn with_spread(self, spread: Option<Decimal>) -> Self {
-        Self { spread, ..self }
-    }
-
-    /// This candle, which lasted `period` up to its close, or an unknown time for `None`:
-    /// [`candle_period`] gives it from the open and close instants. See [`period`](Self::period).
-    #[must_use]
-    pub fn with_period(self, period: Option<Duration>) -> Self {
-        Self { period, ..self }
-    }
-}
-
-/// The [`Candle::period`] of a candle from `open` to `close`, or `None` if `close` is not after
-/// `open`, which is no period.
-#[must_use]
-pub fn candle_period(open: Timestamp, close: Timestamp) -> Option<Duration> {
-    Duration::try_from(close.duration_since(open))
-        .ok()
-        .filter(|period| !period.is_zero())
-}
-
-/// One step from a candle's open instant to its exclusive close boundary.
-///
-/// Keyed on a primitive step type (not on any per-exchange interval enum) so
-/// every producer — regardless of how it names its native intervals — maps to
-/// the same two cases and routes through [`close_time_from_open`]. This is the
-/// mechanism that makes the [`Candle::close_time`] contract *enforced by
-/// construction* rather than merely documented.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum IntervalStep {
-    /// A fixed-length step (seconds through weeks — exact in UTC, no DST).
-    Fixed(SignedDuration),
-    /// A variable-length calendar step in whole months. Covers calendar
-    /// `month` (1), `quarter` (3) and `year` (12) — leap-year-correct via
-    /// calendar-month arithmetic on the UTC date and time.
-    Months(u32),
-}
-
-/// Compute a candle's exclusive `close_time` boundary from its `open` instant.
-///
-/// This is the single shared boundary helper that every range-computing
-/// [`Candle`] producer routes through (Massive REST, Hyperliquid, IBKR), so the
-/// `close_time == open + interval` contract is computed in exactly one place. The
-/// Massive WS path is the lone exception: it trusts the venue-supplied boundary
-/// directly (see `WsAggregateMsg::into_candle` for the rationale).
-///
-/// - [`IntervalStep::Fixed`] adds a [`SignedDuration`].
-/// - [`IntervalStep::Months`] uses calendar-correct month arithmetic
-///   (calendar-month arithmetic on the UTC date and time), so a Jan monthly
-///   bar yields `Feb 1 00:00 UTC` and a leap-year Feb monthly bar yields
-///   `Mar 1 00:00 UTC`.
-///
-/// # Returns
-///
-/// `None` on overflow — when the computed boundary falls outside the
-/// representable [`Timestamp`] range. Callers **must** surface this as their
-/// producer error type (an observable failure), **never** a silent fallback to a
-/// plausible-but-wrong timestamp such as `UNIX_EPOCH`.
-#[must_use]
-pub fn close_time_from_open(open: Timestamp, step: IntervalStep) -> Option<Timestamp> {
-    match step {
-        IntervalStep::Fixed(duration) => open.checked_add(duration).ok(),
-        IntervalStep::Months(n) => shift_months(open, i64::from(n)),
-    }
-}
-
-/// Inverse of [`close_time_from_open`]: recover a candle's `open` instant from its
-/// exclusive `close_time` boundary (`open == close − interval`).
-///
-/// Used by range-bounded historical fetches to widen the venue request window:
-/// the candle whose `close_time == start` has `open == start − interval`, so a
-/// fetch that wants `close_time ∈ [start, end]` must ask the venue for opens down
-/// to `start − interval` (then trim the result by `close_time`). See
-/// [`Candle::close_time`].
-///
-/// # Returns
-///
-/// `None` on underflow (the computed open falls below the representable
-/// [`Timestamp`] range).
-///
-/// For the range-widening use-case this `None` is **not** an error: it means the
-/// candle whose `close_time == start` would have an unrepresentable open
-/// (`start − interval` below [`Timestamp`] minimum) and therefore cannot
-/// exist. Callers should fall back to the original lower bound — the un-widened
-/// fetch already yields the complete, correct result set, so this is the right
-/// outcome rather than a silent failure. (Contrast [`close_time_from_open`],
-/// whose `None` *does* signal data loss for a real candle and must be surfaced
-/// as an error.)
-#[must_use]
-pub fn open_time_from_close(close: Timestamp, step: IntervalStep) -> Option<Timestamp> {
-    match step {
-        IntervalStep::Fixed(duration) => close.checked_sub(duration).ok(),
-        IntervalStep::Months(n) => shift_months(close, -i64::from(n)),
-    }
-}
-
-/// `instant` moved by `months` calendar months in UTC, keeping the time of day and clamping the
-/// day to the last of the target month (Jan 31 + 1 month is Feb 28, or 29 in a leap year).
-/// `None` if the result is outside [`Timestamp`]'s range.
-fn shift_months(instant: Timestamp, months: i64) -> Option<Timestamp> {
-    let utc = Offset::UTC;
-    let shifted = utc
-        .to_datetime(instant)
-        .checked_add(Span::new().try_months(months).ok()?)
-        .ok()?;
-    utc.to_timestamp(shifted).ok()
-}
-
-/// Error returned by [`aggregate_candles`] for invalid arguments or input.
-///
-/// Every variant is an observable failure: the aggregation never silently
-/// repairs, reorders or drops input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum AggregateCandlesError {
-    /// `base_interval` or `target` is zero or negative.
-    #[error("candle intervals must be positive (base: {base}, target: {target})")]
-    NonPositiveInterval {
-        /// The `base_interval` argument as supplied.
-        base: SignedDuration,
-        /// The `target` argument as supplied.
-        target: SignedDuration,
-    },
-    /// `base_interval` or `target` has a sub-millisecond component. Bucketing
-    /// operates at millisecond granularity (venue candle timestamps are
-    /// millisecond-resolution), so a sub-millisecond interval would silently
-    /// mis-bucket — it is rejected instead.
-    #[error("candle intervals must be whole milliseconds (base: {base}, target: {target})")]
-    SubMillisecondInterval {
-        /// The `base_interval` argument as supplied.
-        base: SignedDuration,
-        /// The `target` argument as supplied.
-        target: SignedDuration,
-    },
-    /// `target` is shorter than `base_interval` — aggregation only coarsens.
-    #[error(
-        "target interval must not be smaller than the base interval (base: {base}, target: {target})"
-    )]
-    TargetSmallerThanBase {
-        /// The `base_interval` argument as supplied.
-        base: SignedDuration,
-        /// The `target` argument as supplied.
-        target: SignedDuration,
-    },
-    /// `target` is not an integer multiple of `base_interval`, so base candles
-    /// cannot tile target buckets exactly.
-    #[error(
-        "target interval must be an integer multiple of the base interval (base: {base}, target: {target})"
-    )]
-    TargetNotMultipleOfBase {
-        /// The `base_interval` argument as supplied.
-        base: SignedDuration,
-        /// The `target` argument as supplied.
-        target: SignedDuration,
-    },
-    /// The input candle at `index` is not strictly later (by `close_time`) than
-    /// its predecessor. Strictness also rejects duplicate timestamps: no two
-    /// distinct fixed-interval candles can legitimately share a `close_time`,
-    /// so a duplicate is a data bug (e.g. an overlapping-page double fetch)
-    /// whose volume must not be double-counted.
-    #[error("input candles must be strictly ascending by close_time (violation at index {index})")]
-    NonMonotonicInput {
-        /// Index into the input slice of the offending candle.
-        index: usize,
-    },
-    /// A boundary computed for the candle at `index` falls outside the
-    /// representable [`Timestamp`] range. Three computations can fail this
-    /// way: the sub-bar `open` underflowed (input near the minimum instant);
-    /// the bucket's epoch-grid-floored open underflowed (flooring a
-    /// *representable* open onto a coarse `target` grid can still land below
-    /// the minimum instant); or the bucket `close_time` overflowed (input near
-    /// the maximum instant).
-    #[error("candle at index {index} yields a boundary outside the representable Timestamp range")]
-    TimestampOutOfRange {
-        /// Index into the input slice attributing the failure: the offending
-        /// candle itself for a sub-bar `open` underflow, or the affected
-        /// bucket's first sub-bar for a bucket-level boundary failure (whose
-        /// own sub-bar boundary need not be invalid).
-        index: usize,
-    },
-}
-
-/// Aggregate fixed-interval OHLCV [`Candle`]s into a coarser fixed interval.
-///
-/// A pure, venue-agnostic batch primitive: `candles` at resolution
-/// `base_interval` are bucketed onto the epoch-anchored `target` grid, and one
-/// aggregated [`Candle`] is emitted per **non-empty** bucket, ascending by
-/// `close_time`. All price/volume arithmetic is [`Decimal`]-exact — no
-/// floating point.
-///
-/// # Aggregation rule
-///
-/// Each output candle carries, over its bucket's sub-bars:
-///
-/// - `open`: the earliest sub-bar's `open`
-/// - `close`: the latest sub-bar's `close`
-/// - `high` / `low`: the maximum / minimum across the bucket
-/// - `volume` / `trade_count`: sums across the bucket
-/// - `spread`: the latest sub-bar's `spread`, since a spread is measured at the close
-/// - `period`: `target`, whatever the sub-bars say theirs is
-/// - `close_time`: the bucket's exclusive close boundary
-///   (`bucket_open + target`), computed via [`close_time_from_open`] so the
-///   [`Candle::close_time`] contract stays single-sourced
-///
-/// A **partial** bucket (fewer than `target / base_interval` sub-bars present)
-/// aggregates only the sub-bars actually present — `volume` is never scaled up
-/// to the bucket width.
-///
-/// # Bucketing: epoch anchoring
-///
-/// Each sub-bar's open (recovered as `close_time − base_interval` via
-/// [`open_time_from_close`]) is floored onto the grid of integer multiples of
-/// `target` since the Unix epoch. This is the natural anchoring for every
-/// target that divides a day (seconds through hours). **Caveat**: the Unix
-/// epoch was a *Thursday*, so for multi-day targets — e.g. 3-day or weekly
-/// buckets — the epoch grid diverges from venue-native anchoring (venues serve
-/// Monday-anchored weekly candles). Callers wanting venue-native weekly bars
-/// should fetch them from the venue rather than aggregate.
-///
-/// # Caller obligations
-///
-/// - **Strictly ascending**: input must be strictly ascending by `close_time`.
-///   Violations (including duplicate timestamps) surface as
-///   [`AggregateCandlesError::NonMonotonicInput`] — input is never silently
-///   reordered or deduplicated.
-/// - **Uniform resolution**: every input candle must span exactly
-///   `base_interval` (its open is `close_time − base_interval`). This is
-///   trusted, not checked: a [`Candle::period`] is optional, and is not read.
-/// - **Grid alignment is _not_ validated**: sub-bar opens are floored onto the
-///   epoch grid wherever they fall, so legitimately non-epoch-anchored input
-///   (e.g. venue-native Monday-anchored weekly bars) is accepted — but its
-///   buckets are epoch-anchored regardless (see above).
-/// - **Millisecond timestamps**: bucketing operates at millisecond
-///   granularity (venue candle timestamps are millisecond-resolution). A
-///   `close_time` with a sub-millisecond component has that component ignored
-///   during bucketing. Sub-millisecond *intervals* are rejected as
-///   [`AggregateCandlesError::SubMillisecondInterval`].
-///
-/// # Gap policy: none (deliberately)
-///
-/// A fully-empty bucket emits **no** output candle — synthesising flat bars
-/// (forward-fill) is consumer policy, not a library concern. The primitive is
-/// neutral about which side of the call that policy runs on:
-///
-/// - feed raw, sparse candles and gap-fill the *output*, or
-/// - feed a pre-gap-filled contiguous series — zero-volume fill bars aggregate
-///   consistently (they carry into `open`/`high`/`low`/`close`; volume sums
-///   are unchanged, so fills cannot double-count).
-///
-/// "Non-empty" means *has input candles*, not *has volume*: a bucket
-/// containing only zero-volume fill bars emits one flat zero-volume candle.
-///
-/// # Trailing bucket
-///
-/// Batch semantics: the final bucket is emitted even if the input merely
-/// *ends* mid-bucket — indistinguishable from a trailing gap. Live/streaming
-/// callers must withhold input until a bucket completes (or drop the tail)
-/// themselves — and should feed bounded windows, not re-aggregate a growing
-/// history buffer per event: every call re-validates and re-scans its entire
-/// input.
-///
-/// # Limitations
-///
-/// Fixed durations only: calendar-month aggregation (variable-length buckets,
-/// [`IntervalStep::Months`]) is out of scope. `target == base_interval` is
-/// accepted and acts as an identity/re-grid pass.
-///
-/// # Panics
-///
-/// Panics if a bucket's accumulated `volume` overflows [`Decimal`] or its
-/// accumulated `trade_count` overflows `u64`. Both require magnitudes no
-/// venue feed produces (~7.9 × 10²⁸ summed volume, ~1.8 × 10¹⁹ summed
-/// trades), so either indicates corrupt input; the panic keeps that failure
-/// loud on every build profile rather than wrapping silently.
-///
-/// # Errors
-///
-/// See [`AggregateCandlesError`]. Boundary computations that leave the
-/// representable [`Timestamp`] range — sub-bar open underflow near the
-/// minimum instant, epoch-grid flooring pushing a bucket's open below the
-/// minimum instant, or bucket `close_time` overflow near the maximum — surface
-/// as [`AggregateCandlesError::TimestampOutOfRange`] — never a silent
-/// plausible-but-wrong timestamp.
-pub fn aggregate_candles(
-    candles: &[Candle],
-    base_interval: SignedDuration,
-    target: SignedDuration,
-) -> Result<Vec<Candle>, AggregateCandlesError> {
-    if base_interval <= SignedDuration::ZERO || target <= SignedDuration::ZERO {
-        return Err(AggregateCandlesError::NonPositiveInterval {
-            base: base_interval,
-            target,
-        });
-    }
-    // Bucketing operates at millisecond granularity (venue candle timestamps
-    // are ms); a sub-ms interval would floor and silently mis-bucket.
-    if base_interval.subsec_nanos() % 1_000_000 != 0 || target.subsec_nanos() % 1_000_000 != 0 {
-        return Err(AggregateCandlesError::SubMillisecondInterval {
-            base: base_interval,
-            target,
-        });
-    }
-    if target < base_interval {
-        return Err(AggregateCandlesError::TargetSmallerThanBase {
-            base: base_interval,
-            target,
-        });
-    }
-    // Whole milliseconds, saturating: an interval beyond `i64` milliseconds (some 292 million
-    // years) is far past `Timestamp`'s range, so every bucket of it is reported out of range.
-    let millis = |interval: SignedDuration| i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
-    let (base_ms, target_ms) = (millis(base_interval), millis(target));
-    if target_ms % base_ms != 0 {
-        return Err(AggregateCandlesError::TargetNotMultipleOfBase {
-            base: base_interval,
-            target,
-        });
-    }
-
-    /// An in-progress epoch-grid bucket accumulator.
-    struct Bucket {
-        /// The bucket's open instant in epoch milliseconds (on the `target` grid).
-        open_ms: i64,
-        /// Index of the bucket's first sub-bar, for error attribution.
-        first_index: usize,
-        open: Decimal,
-        high: Decimal,
-        low: Decimal,
-        close: Decimal,
-        /// `None` if *any* sub-bar folded into this bucket had unknown volume —
-        /// an unknown component makes the sum unknown, never a silent under-count.
-        volume: Option<Decimal>,
-        /// `None` under the same any-`None`-poisons rule as [`volume`](Self::volume).
-        trade_count: Option<u64>,
-        /// The last sub-bar's: a spread is measured at the close, like
-        /// [`close`](Self::close).
-        spread: Option<Decimal>,
-    }
-
-    /// Emit a completed bucket as an aggregated [`Candle`], deriving its
-    /// exclusive close boundary through the shared [`close_time_from_open`]
-    /// helper.
-    fn flush(bucket: Bucket, target: SignedDuration) -> Result<Candle, AggregateCandlesError> {
-        let out_of_range = AggregateCandlesError::TimestampOutOfRange {
-            index: bucket.first_index,
-        };
-        // `open_ms` is grid-floored, so it can sit *below* a representable
-        // sub-bar open that already passed the per-candle range check —
-        // a distinct underflow that must surface here too.
-        let bucket_open = Timestamp::from_millisecond(bucket.open_ms).map_err(|_| out_of_range)?;
-        let close_time =
-            close_time_from_open(bucket_open, IntervalStep::Fixed(target)).ok_or(out_of_range)?;
-        Ok(Candle {
-            period: candle_period(bucket_open, close_time),
-            close_time,
-            open: bucket.open,
-            high: bucket.high,
-            low: bucket.low,
-            close: bucket.close,
-            volume: bucket.volume,
-            trade_count: bucket.trade_count,
-            spread: bucket.spread,
-        })
-    }
-
-    // Empty input is valid (arguments were still checked above) and needs no
-    // allocation at all — `Vec::new()` rather than the 1-slot hint below.
-    if candles.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Dense-case capacity estimate (one output per `target / base_interval`
-    // sub-bars), not an upper bound: sparse input can emit up to one bucket
-    // per candle, in which case the `Vec` grows normally past the hint. The
-    // `usize::MAX` fallback (quotient overflowing `usize` on 32-bit platforms,
-    // where `usize::MAX < i64::MAX`) degrades to a capacity of 1.
-    let sub_bars_per_bucket = usize::try_from(target_ms / base_ms).unwrap_or(usize::MAX);
-    let mut output = Vec::with_capacity(candles.len() / sub_bars_per_bucket + 1);
-    let mut bucket: Option<Bucket> = None;
-    let mut prev_close_time: Option<Timestamp> = None;
-
-    for (index, candle) in candles.iter().enumerate() {
-        if prev_close_time.is_some_and(|prev| candle.close_time <= prev) {
-            return Err(AggregateCandlesError::NonMonotonicInput { index });
-        }
-        prev_close_time = Some(candle.close_time);
-
-        // Recover the sub-bar's open through the shared boundary helper, then
-        // snap it onto the epoch grid. `div_euclid` (not `/`) floors toward
-        // negative infinity, which keeps pre-1970 instants correctly bucketed.
-        // The re-multiply cannot overflow: floor-then-remultiply stays within
-        // one `target_ms` of the input, and a representable `Timestamp` is
-        // ~±3.2 × 10¹⁴ ms — four orders of magnitude inside `i64`.
-        let sub_open = open_time_from_close(candle.close_time, IntervalStep::Fixed(base_interval))
-            .ok_or(AggregateCandlesError::TimestampOutOfRange { index })?;
-        // `as_millisecond` truncates toward zero; step back one for a negative sub-millisecond
-        // part so the bucket is floored before 1970 too.
-        let open_ms =
-            sub_open.as_millisecond() - i64::from(sub_open.subsec_nanosecond() % 1_000_000 < 0);
-        let bucket_open_ms = open_ms.div_euclid(target_ms) * target_ms;
-
-        match &mut bucket {
-            Some(current) if current.open_ms == bucket_open_ms => {
-                current.high = current.high.max(candle.high);
-                current.low = current.low.min(candle.low);
-                current.close = candle.close;
-                current.spread = candle.spread;
-                // Any-`None`-poisons: a bucket with one unknown component sums to
-                // an unknown total, never a silent under-count of the known parts.
-                current.volume = match (current.volume, candle.volume) {
-                    (Some(acc), Some(v)) => Some(acc + v),
-                    _ => None,
-                };
-                // A raw u64 `+=` would wrap silently in release builds (no
-                // overflow-checks profile); a checked add keeps overflow loud
-                // on every profile. The `expect` is the deliberate documented
-                // panic of `# Panics`: overflow means corrupt input, not a
-                // recoverable state. `None` on either side propagates unknown.
-                #[allow(clippy::expect_used)]
-                {
-                    current.trade_count = match (current.trade_count, candle.trade_count) {
-                        (Some(acc), Some(n)) => Some(
-                            acc.checked_add(n)
-                                .expect("bucket trade_count overflows u64"),
-                        ),
-                        _ => None,
-                    };
-                }
-            }
-            _ => {
-                if let Some(completed) = bucket.take() {
-                    output.push(flush(completed, target)?);
-                }
-                bucket = Some(Bucket {
-                    open_ms: bucket_open_ms,
-                    first_index: index,
-                    open: candle.open,
-                    high: candle.high,
-                    low: candle.low,
-                    close: candle.close,
-                    volume: candle.volume,
-                    trade_count: candle.trade_count,
-                    spread: candle.spread,
-                });
-            }
-        }
-    }
-
-    if let Some(last) = bucket.take() {
-        output.push(flush(last, target)?);
-    }
-
-    Ok(output)
-}
-
-/// Candle interval/resolution, shared across every venue that produces candles.
-///
-/// This is the **venue-agnostic union** of all supported candle resolutions — it
-/// is deliberately *not* gated to any one exchange's capabilities. Per-venue
-/// support rules (e.g. Hyperliquid rejecting `Sec1`/`Hour6`) live in the exchange
-/// layer, not on this enum (separation of concerns). Because the enum is a union,
-/// **each venue's interval guard must be re-reviewed whenever a variant is added.**
-///
-/// # String form
-///
-/// [`as_str`](Self::as_str) is the **single source of truth** for every string
-/// representation: [`Display`](std::fmt::Display), [`Serialize`], [`FromStr`] and [`Deserialize`] all
-/// delegate to it (or its inverse), so there is exactly one place mapping
-/// variant↔string. The strings follow Binance's kline `interval` convention and are
-/// **case-sensitive** — note `Month1 → "1M"` (uppercase) vs `Min1 → "1m"`. The union
-/// is a superset of any one venue's menu: `Sec5`/`Sec15`/`Sec30` have no Binance
-/// kline equivalent, so a string round-trip is *not* proof a venue serves it.
-///
-/// # Ordering
-///
-/// Variants are declared in **ascending duration** order. `Ord`/`PartialOrd` exist
-/// only as a compile requirement (the type embeds in
-/// [`Candles`], which must stay `Ord` to
-/// preserve the derived `Ord` on `Subscription`); the chronological declaration
-/// order makes the derived order at least sensible. Nothing currently sorts
-/// intervals semantically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub enum CandleInterval {
-    /// 1 second
-    Sec1,
-    /// 5 seconds
-    Sec5,
-    /// 15 seconds
-    Sec15,
-    /// 30 seconds
-    Sec30,
-    /// 1 minute
-    Min1,
-    /// 3 minutes
-    Min3,
-    /// 5 minutes
-    Min5,
-    /// 15 minutes
-    Min15,
-    /// 30 minutes
-    Min30,
-    /// 1 hour
-    Hour1,
-    /// 2 hours
-    Hour2,
-    /// 4 hours
-    Hour4,
-    /// 6 hours
-    Hour6,
-    /// 8 hours
-    Hour8,
-    /// 12 hours
-    Hour12,
-    /// 1 day
-    Day1,
-    /// 3 days
-    Day3,
-    /// 1 week
-    Week1,
-    /// 1 month
-    Month1,
-}
-
-impl CandleInterval {
-    /// Every [`CandleInterval`] variant, in ascending-duration declaration order.
-    ///
-    /// Lets variant-exhaustive tests (round-trip, channel-suffix drift guards)
-    /// iterate without hand-listing the variants.
-    ///
-    /// When adding a [`CandleInterval`] variant, add it here too: the length
-    /// literal and the `candle_interval_all_covers_every_variant_in_ascending_order`
-    /// test pin `ALL`'s length to the variant count, but full coverage is not
-    /// compile-enforced — the exhaustive `match`es elsewhere are the compile gate.
-    pub const ALL: [CandleInterval; 19] = [
-        Self::Sec1,
-        Self::Sec5,
-        Self::Sec15,
-        Self::Sec30,
-        Self::Min1,
-        Self::Min3,
-        Self::Min5,
-        Self::Min15,
-        Self::Min30,
-        Self::Hour1,
-        Self::Hour2,
-        Self::Hour4,
-        Self::Hour6,
-        Self::Hour8,
-        Self::Hour12,
-        Self::Day1,
-        Self::Day3,
-        Self::Week1,
-        Self::Month1,
-    ];
-
-    /// The exchange string form of this interval (e.g. `"1m"`, `"6h"`, `"1M"`).
-    ///
-    /// The **single source of truth** for all string representations — `Display`,
-    /// `Serialize`, `FromStr` and `Deserialize` all key off this. Case-sensitive:
-    /// `Month1 → "1M"`, every other variant lowercase.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Sec1 => "1s",
-            Self::Sec5 => "5s",
-            Self::Sec15 => "15s",
-            Self::Sec30 => "30s",
-            Self::Min1 => "1m",
-            Self::Min3 => "3m",
-            Self::Min5 => "5m",
-            Self::Min15 => "15m",
-            Self::Min30 => "30m",
-            Self::Hour1 => "1h",
-            Self::Hour2 => "2h",
-            Self::Hour4 => "4h",
-            Self::Hour6 => "6h",
-            Self::Hour8 => "8h",
-            Self::Hour12 => "12h",
-            Self::Day1 => "1d",
-            Self::Day3 => "3d",
-            Self::Week1 => "1w",
-            Self::Month1 => "1M",
-        }
-    }
-
-    /// Map this interval to the shared [`IntervalStep`] used to compute a candle's
-    /// exclusive `close_time` boundary via [`close_time_from_open`]. All intervals
-    /// are fixed-length except `1M`, which is a calendar month.
-    #[must_use]
-    pub fn to_step(self) -> IntervalStep {
-        match self {
-            Self::Sec1 => IntervalStep::Fixed(SignedDuration::from_secs(1)),
-            Self::Sec5 => IntervalStep::Fixed(SignedDuration::from_secs(5)),
-            Self::Sec15 => IntervalStep::Fixed(SignedDuration::from_secs(15)),
-            Self::Sec30 => IntervalStep::Fixed(SignedDuration::from_secs(30)),
-            Self::Min1 => IntervalStep::Fixed(SignedDuration::from_mins(1)),
-            Self::Min3 => IntervalStep::Fixed(SignedDuration::from_mins(3)),
-            Self::Min5 => IntervalStep::Fixed(SignedDuration::from_mins(5)),
-            Self::Min15 => IntervalStep::Fixed(SignedDuration::from_mins(15)),
-            Self::Min30 => IntervalStep::Fixed(SignedDuration::from_mins(30)),
-            Self::Hour1 => IntervalStep::Fixed(SignedDuration::from_hours(1)),
-            Self::Hour2 => IntervalStep::Fixed(SignedDuration::from_hours(2)),
-            Self::Hour4 => IntervalStep::Fixed(SignedDuration::from_hours(4)),
-            Self::Hour6 => IntervalStep::Fixed(SignedDuration::from_hours(6)),
-            Self::Hour8 => IntervalStep::Fixed(SignedDuration::from_hours(8)),
-            Self::Hour12 => IntervalStep::Fixed(SignedDuration::from_hours(12)),
-            Self::Day1 => IntervalStep::Fixed(SignedDuration::from_hours(24)),
-            Self::Day3 => IntervalStep::Fixed(SignedDuration::from_hours(72)),
-            Self::Week1 => IntervalStep::Fixed(SignedDuration::from_hours(168)),
-            Self::Month1 => IntervalStep::Months(1),
-        }
-    }
-}
-
-impl std::fmt::Display for CandleInterval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Error returned by [`CandleInterval::from_str`] for an unrecognised string.
-///
-/// The offending input is kept private and exposed via [`input`](Self::input) so
-/// the error's representation can evolve (e.g. gaining context) without a
-/// breaking change — mirroring `std`'s opaque parse-error types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseCandleIntervalError {
-    invalid: String,
-}
-
-impl ParseCandleIntervalError {
-    /// The input string that failed to parse.
-    #[must_use]
-    pub fn input(&self) -> &str {
-        &self.invalid
-    }
-}
-
-impl std::fmt::Display for ParseCandleIntervalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid candle interval: {:?}", self.invalid)
-    }
-}
-
-impl std::error::Error for ParseCandleIntervalError {}
-
-impl FromStr for CandleInterval {
-    type Err = ParseCandleIntervalError;
-
-    /// The inverse of [`CandleInterval::as_str`] — case-sensitive (`"1M"` is the
-    /// only uppercase form). Keeps variant↔string mapping in exactly one place.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "1s" => Ok(Self::Sec1),
-            "5s" => Ok(Self::Sec5),
-            "15s" => Ok(Self::Sec15),
-            "30s" => Ok(Self::Sec30),
-            "1m" => Ok(Self::Min1),
-            "3m" => Ok(Self::Min3),
-            "5m" => Ok(Self::Min5),
-            "15m" => Ok(Self::Min15),
-            "30m" => Ok(Self::Min30),
-            "1h" => Ok(Self::Hour1),
-            "2h" => Ok(Self::Hour2),
-            "4h" => Ok(Self::Hour4),
-            "6h" => Ok(Self::Hour6),
-            "8h" => Ok(Self::Hour8),
-            "12h" => Ok(Self::Hour12),
-            "1d" => Ok(Self::Day1),
-            "3d" => Ok(Self::Day3),
-            "1w" => Ok(Self::Week1),
-            "1M" => Ok(Self::Month1),
-            other => Err(ParseCandleIntervalError {
-                invalid: other.to_owned(),
-            }),
-        }
-    }
-}
-
-impl Serialize for CandleInterval {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for CandleInterval {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
-        raw.parse().map_err(de::Error::custom)
     }
 }
