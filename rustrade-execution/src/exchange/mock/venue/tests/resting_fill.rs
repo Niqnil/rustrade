@@ -353,8 +353,8 @@ fn the_first_bar_counts_for_no_order_on_its_extreme_if_it_is_of_unknown_length()
     }
 }
 
-/// Such as one that corrects it. It began where the last one did, not where that one ended, however
-/// late it comes.
+/// Such as one that corrects it. It began where the last one did, not where that one ended, and if
+/// it is of unknown length, however late it comes.
 #[test]
 fn a_second_bar_at_the_instant_of_the_last_counts_for_the_orders_that_one_did() {
     type Bar = fn(&str, &str, &str, &str) -> MarketObservation;

@@ -101,8 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A bar with no period no longer fills an order from a price that traded before it was sent, where
     a tick came between the order and the bar. It begins where the last bar ended, whatever ticks
     came since, so the first such bar's low and high count for no resting order.
-  - Nor does a second bar at the instant of the last one, such as a correction, for an order that
-    arrived partway through it. It begins where that one did, not where it ended.
+  - Nor does a correction of the last bar, observed at the same instant, for an order that arrived
+    partway through it. It begins where that bar did, not where it ended.
 
   The historical clients and streams in `rustrade-data` state each candle's period.
 - **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,

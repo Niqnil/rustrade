@@ -860,13 +860,14 @@ pub enum PostOnlyCrossing {
 /// [`NextBarPrice::Open`]'s `# When a bar began` says when that is. So where the instrument has a
 /// session calendar, the next day's bar counts for an order sent on a daily close, latency included,
 /// or overnight. Without one it counts only for an order there by the instant its period says it
-/// began, which is the close before if bars are stamped at the close. Give the calendar the hours
-/// the bars cover: if a bar holds trading from before its session, as on a feed of extended hours,
-/// an order sent before the open can fill from a price that traded before it was sent.
+/// began: from one trading day to the next, the close before if bars are stamped at the close. Give
+/// the calendar the hours the bars cover: if a bar holds trading from before its session, as on a
+/// feed of extended hours, an order sent before the open can fill from a price that traded before it
+/// was sent.
 ///
 /// A resting order is judged by the same instant as a market order held for the bar, with two
-/// differences. A held order may arrive up to
-/// [`next_bar_grace`](crate::client::mock::MockExecutionConfig::next_bar_grace) after it. And where
+/// differences. Under [`NextBarPrice::Open`], a held order still trades at the open if it arrived up
+/// to [`next_bar_grace`](crate::client::mock::MockExecutionConfig::next_bar_grace) after it. And where
 /// nothing says when a bar began, as for an instrument's first one if it states no period, a held
 /// order is taken as on time, while the bar's low and high count for no resting order.
 ///
