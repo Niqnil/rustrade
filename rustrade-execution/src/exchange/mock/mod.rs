@@ -188,8 +188,11 @@ impl MockExchange {
     ///
     /// # Market input
     /// Each [`MarketFeedEvent::Observation`] is applied with [`SimulatedVenue::apply_market`] as it
-    /// arrives, ahead of a request that is due at the same moment. An instrument the feed has not
-    /// yet observed refuses a market order, while a limit order on it rests.
+    /// arrives, at the clock's instant, ahead of a request that is due at the same moment. Give
+    /// each observation the instant the market itself was at, in [`MarketObservation::as_of`]:
+    /// without it a bar is dated by its arrival, and can fill an order from a price that traded
+    /// before the order was sent. An instrument the feed has not yet observed refuses a market
+    /// order, while a limit order on it rests.
     ///
     /// Each instrument a [`MarketFeedEvent::Stale`] names is marked with
     /// [`SimulatedVenue::mark_market_stale`] at the clock's instant.

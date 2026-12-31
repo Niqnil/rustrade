@@ -171,6 +171,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     partway through it. It begins where that bar did, not where it ended.
 
   The historical clients and streams in `rustrade-data` state each candle's period.
+- **A paper venue dates the market by the feed's own stamps, not by when they arrive**
+  (`rustrade`, `rustrade-execution`, #1430). A bar delivered late was taken to have begun late too,
+  by the same delay. **Paper trading on bars fills less often, as a backtest does:**
+  - A bar's low and high no longer fill a limit order sent after the bar began. An order sent in
+    reaction to a bar comes just after the next one began, which so tests it on its close alone.
+  - A bar that ends at the open and arrives after it no longer fills an order that waits for the
+    session, nor counts as the session having been seen.
+  - Where resting fills are capped by volume, a bar no longer fills an order again from the volume
+    of the prints it holds, nor when a feed delivers it twice.
+
+  The new `MarketObservation::as_of` carries the instant, with `with_as_of` to set it. Code that
+  feeds a `SimulatedVenue` or a market-driven `MockExchange` itself should set it, and is dated by
+  the instant of each `apply_market` call if it does not. A backtest gives its events' own instants
+  already, so only one with events out of order changes.
 - **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,
   #1421): one of an equity listed beside another on the same pair, where nothing says which of the
   two the pair's options are written on. The venue applied it, so its balances, orders, option

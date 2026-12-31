@@ -47,7 +47,7 @@ use rustrade_data::{
     books::Level,
     event::{DataKind, MarketEvent},
     streams::reconnect,
-    subscription::{book::OrderBookL1, trade::PublicTrade},
+    subscription::{book::OrderBookL1, candle::Candle, trade::PublicTrade},
 };
 use rustrade_execution::{
     AccountEventKind, AccountSnapshot,
@@ -399,6 +399,7 @@ fn observe(
         .with_depth(DataKind::depth(state))
         .with_bar(bar)
         .with_fresh(fresh)
+        .with_as_of(Some(event.time_exchange))
 }
 
 /// `config()` on a margin account, lending up to three times its value in usdt.
@@ -444,6 +445,62 @@ fn paper_build_with(
         .build();
     let venue = build.paper_venues.get(&EXCHANGE).unwrap().clone();
     (build, venue, market_tx)
+}
+
+/// The minute bar from the start to 60 s reaches the venue at 60.8 s. The order came 0.55 s into
+/// it, so the bar's low may have traded before that and fills nothing. The next bar began after the
+/// order came, and fills it when it is delivered.
+#[tokio::test(start_paused = true)]
+async fn a_bar_delivered_late_fills_no_order_sent_after_the_bar_began() {
+    let instruments = instruments();
+    let anchor = tokio::time::Instant::now();
+    let (build, _venue, market_tx) = paper_build(&instruments, config());
+    let mut execution = build.init().await.unwrap();
+    let execution_tx = execution
+        .execution_txs
+        .find(&ExchangeIndex(0))
+        .unwrap()
+        .clone();
+    let until = |offset_ms| tokio::time::sleep_until(anchor + Duration::from_millis(offset_ms));
+
+    until(500).await;
+    execution_tx
+        .send(ExecutionRequest::Open(OrderEvent {
+            key: OrderKey {
+                exchange: ExchangeIndex(0),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("paper"),
+                cid: ClientOrderId::new("resting"),
+            },
+            state: limit(Side::Buy, dec!(1), dec!(96), gtc()),
+        }))
+        .unwrap();
+
+    let mut fills = Vec::new();
+    for ended_ms in [60_000, 120_000] {
+        until(ended_ms + 800).await;
+        let closed = at(i64::try_from(ended_ms).unwrap());
+        market_tx
+            .unbounded_send(reconnect::Event::Item(MarketEvent {
+                time_exchange: closed,
+                time_received: closed,
+                exchange: EXCHANGE,
+                instrument: InstrumentIndex(0),
+                kind: DataKind::Candle(
+                    Candle::new(closed, dec!(100), dec!(101), dec!(95), dec!(100))
+                        .with_period(Some(Duration::from_secs(60))),
+                ),
+            }))
+            .unwrap();
+        until(ended_ms + 1_000).await;
+        fills.extend(delivered(&mut execution).into_iter().filter_map(|event| {
+            match booked(event.kind)? {
+                Booked::Fill { time, price, .. } => Some((time, price)),
+                Booked::Expired { .. } => None,
+            }
+        }));
+    }
+    assert_eq!(fills, [(at(120_800), dec!(96))]);
 }
 
 /// A paper venue's handle answers how much the account can borrow as the backtest's venue does

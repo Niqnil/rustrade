@@ -889,11 +889,11 @@ pub enum PostOnlyCrossing {
 ///   the fill to a volume. The sides a bar's spread quotes are a book, as from any other bar.
 /// - **A bar covers its opening instant and not its closing one,** so a print stamped at its open is
 ///   one it repeats.
-/// - **Bars of one timeframe are never taken as repeats of one another,** but for the last
-///   one delivered again, with the same `time_exchange`. Their labels can overlap,
-///   where a session cuts a bar short, or a daily bar is labelled from its first trade. A bar whose
-///   label begins inside the bar before it is taken to begin where that one ended. Periods of 28
-///   days or more that differ by up to three are one timeframe, since months vary in length.
+/// - **Bars of one timeframe are never taken as repeats of one another,** but for the last one
+///   delivered again, as of the same instant. Their labels can overlap, where a session cuts a bar
+///   short, or a daily bar is labelled from its first trade. A bar whose label begins inside the
+///   bar before it is taken to begin where that one ended. Periods of 28 days or more that differ
+///   by up to three are one timeframe, since months vary in length.
 /// - **A bar with no period is matched as if it were the only one,** so beside finer data it can
 ///   fill an order twice over under [`RestingLiquidity::Capped`], or from a price that traded
 ///   before the order arrived.
