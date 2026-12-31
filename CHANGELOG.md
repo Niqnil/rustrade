@@ -88,14 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies the action. A market event taken in at the very moment the venue books the split is
   skipped, with a warning, as its price may be the old one.
 - **Breaking: a backtest ends with an error if a simulated venue refuses a split the engine would
-  apply** (`rustrade`, #1423). The engine applied it alone, and the run went on with two share counts:
-  after a 1-for-10 reverse split of 10 shares with a call held, the engine held 1 share and the venue
-  still 10. `backtest`, `SimRunner` and `SimStepper` now report the new
+  apply** (`rustrade`, #1423). The engine applied it alone, and the run went on with two share
+  counts: after a 1-for-10 reverse split of 10 shares with a call held, the engine held 1 share and
+  the venue still 10. `backtest`, `SimRunner` and `SimStepper` now report the new
   `RustradeError::CorporateActionRefused`, with the venue, the instrument, the action and the
-  `CorporateActionRefusal`, before the engine is shown the split. A split both refuse, such as one of
-  an option, still changes nothing and the run goes on. To migrate: close the options on the equity
-  and cancel the orders that hold it before such a split, and add an arm to an exhaustive `match` on
-  `RustradeError`. With a paper venue, give the engine the split only once
+  `CorporateActionRefusal`, before the engine is shown the split. A split both refuse, such as one
+  of an option, still changes nothing and the run goes on. To migrate: close the options on the
+  equity and cancel the orders that hold it before such a split, and add an arm to an exhaustive
+  `match` on `RustradeError`. With a paper venue, give the engine the split only once
   `PaperVenue::apply_corporate_action` answers `Applied`.
 - **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
   reason. It also gains `Ord`, `Hash` and the serde impls.

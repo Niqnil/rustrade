@@ -327,8 +327,8 @@ impl SimulatedVenue {
             %instrument,
             ?kind,
             ?reason,
-            "SimulatedVenue refused a corporate action: {reason}. Nothing changed and the id is not \
-             recorded"
+            "SimulatedVenue refused a corporate action: {reason}. Nothing changed and the id is \
+             not recorded"
         );
         CorporateActionResponse::Refused(reason)
     }
