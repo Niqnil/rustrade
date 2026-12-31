@@ -330,8 +330,8 @@ impl MatchedSource {
 }
 
 impl Matched {
-    /// Whether `bar`, observed at `at`, repeats trading already matched. `observed_at` is that
-    /// instant as the caller gave it.
+    /// Whether `bar`, which began at `labelled` by its period, repeats trading already matched.
+    /// `observed_at` is the instant it was observed at, as the caller gave it.
     ///
     /// - After a print, it does if it began no later than the print: a bar holds its opening
     ///   instant, so a print stamped there is one of its own.
@@ -342,11 +342,13 @@ impl Matched {
     ///
     /// A bar that does not say its period is never taken as a repeat, since when it began is not
     /// known.
-    fn is_repeated_by(&self, bar: MarketBar, at: Timestamp, observed_at: Timestamp) -> bool {
-        let Some(period) = bar.period else {
-            return false;
-        };
-        let Some(began) = session::bar_start(at, period) else {
+    fn is_repeated_by(
+        &self,
+        bar: MarketBar,
+        labelled: Option<Timestamp>,
+        observed_at: Timestamp,
+    ) -> bool {
+        let (Some(period), Some(began)) = (bar.period, labelled) else {
             return false;
         };
         match self.source {
@@ -386,16 +388,21 @@ impl VenueInstrumentMarket {
         matches_in(self.trading, self.resumed_at)
     }
 
-    /// When `bar`, observed at `at` as the next of this market, began: its period before it ended,
-    /// but no earlier than the end of the last bar, if that was of its timeframe. For a bar that
+    /// When `bar`, observed as the next of this market, began: at `labelled`, its period before it
+    /// ended, but no earlier than the end of the last bar, if that was of its timeframe. For a bar that
     /// states no period, where the last bar ended, whatever ticks came between them. `None` for the
     /// first bar, if it states none.
     ///
-    /// `observed_at` is that instant as the caller gave it. A second bar at the instant of the last
-    /// one, such as a correction, does not follow it, but the bar before.
+    /// `observed_at` is the instant it was observed at, as the caller gave it. A second bar at the
+    /// instant of the last one, such as a correction, does not follow it, but the bar before.
     ///
     /// Without the instrument's sessions: see [`RestingBar::began`].
-    fn began(&self, bar: &MarketBar, at: Timestamp, observed_at: Timestamp) -> Option<Timestamp> {
+    fn began(
+        &self,
+        bar: &MarketBar,
+        labelled: Option<Timestamp>,
+        observed_at: Timestamp,
+    ) -> Option<Timestamp> {
         let before = self
             .last_bar
             .filter(|last| last.at != observed_at)
@@ -408,7 +415,7 @@ impl VenueInstrumentMarket {
                 .period
                 .is_some_and(|before| same_timeframe(before, period))
         });
-        session::bar_start(at, period).max(follows.map(|before| before.at))
+        labelled.max(follows.map(|before| before.at))
     }
 
     /// Records the trading state `observation` reports, if any, then whether it is the first to
@@ -430,17 +437,17 @@ impl VenueInstrumentMarket {
     }
 }
 
-/// What `bar`, observed at `at` on an instrument whose market was `last`, repeats of the trading
-/// already matched: see [`RestingBar::repeats`]. `observed_at` is that instant as the caller gave
-/// it. Asked before the observation replaces `last`.
+/// What `bar`, which began at `labelled` by its period, on an instrument whose market was `last`,
+/// repeats of the trading already matched: see [`RestingBar::repeats`]. `observed_at` is the instant
+/// it was observed at, as the caller gave it. Asked before the observation replaces `last`.
 fn repeated_by(
     last: Option<&VenueInstrumentMarket>,
     bar: MarketBar,
-    at: Timestamp,
+    labelled: Option<Timestamp>,
     observed_at: Timestamp,
 ) -> Option<Timestamp> {
     last.and_then(|last| last.matched)
-        .filter(|matched| matched.is_repeated_by(bar, at, observed_at))
+        .filter(|matched| matched.is_repeated_by(bar, labelled, observed_at))
         .map(|matched| matched.through)
 }
 
@@ -4234,10 +4241,10 @@ impl SimulatedVenue {
     ) -> RestingBar {
         let last = self.market.get(instrument);
         let previous = last.map(|last| (last.time_exchange, last.bar));
-        let repeats = repeated_by(last, bar, at, observed_at);
         // A bar of no length begins at `at`, and so holds no session but the one open there.
-        let labelled = bar.period.and_then(|period| session::bar_start(at, period));
-        let began = last.map_or(labelled, |last| last.began(&bar, at, observed_at));
+        let labelled = session::labelled_start(&bar, at);
+        let repeats = repeated_by(last, bar, labelled, observed_at);
+        let began = last.map_or(labelled, |last| last.began(&bar, labelled, observed_at));
         let first_open =
             began.and_then(|began| self.first_session_open(instrument, at, Some(began)));
         // Not looked up for a bar that is left out, which nothing asks it of.
@@ -4371,9 +4378,10 @@ impl SimulatedVenue {
         let (trading, resumed_at) = last.map_or((VenueTradingState::Trading, None), |market| {
             (market.trading, market.resumed_at)
         });
-        let repeats = observation
-            .bar
-            .and_then(|bar| repeated_by(last, bar, time_exchange, observed_at));
+        let repeats = observation.bar.and_then(|bar| {
+            let labelled = session::labelled_start(&bar, time_exchange);
+            repeated_by(last, bar, labelled, observed_at)
+        });
         let (trading, resumed_at) = trading_after(
             trading,
             resumed_at,

@@ -238,6 +238,11 @@ pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
     at.checked_sub(period).ok()
 }
 
+/// Where `bar`, ending at `at`, began by its period: see [`bar_start`]. `None` if it states none.
+pub(super) fn labelled_start(bar: &MarketBar, at: Timestamp) -> Option<Timestamp> {
+    bar.period.and_then(|period| bar_start(at, period))
+}
+
 /// Whether the market a venue last observed, stamped `at` and carrying `bar` if any, holds
 /// anything from the session that opened at `open`: stamped after the open, or at it unless it is
 /// a bar of known length, which ends at the open and so holds only what came before it.

@@ -672,6 +672,30 @@ fn a_daily_bar_counts_for_an_order_sent_before_its_session_opened() {
     }
 }
 
+/// Stamped after the session, it does not say that it holds its open, so an order it opens through
+/// fills at its own limit.
+#[test]
+fn a_bar_of_unknown_length_opens_a_session_only_if_stamped_in_it() {
+    // Midnight in New York, after Wednesday's session.
+    const WED_MIDNIGHT: &str = "2023-11-16T05:00:00Z";
+    for when_closed in [ClosedSessionPolicy::Off, ClosedSessionPolicy::Hold] {
+        for (end, price) in [("2023-11-15T21:00:00Z", "90"), (WED_MIDNIGHT, "95")] {
+            let mut venue =
+                session_venue_when_closed(RestingFill::TradeThrough, TUE_LAST_MINUTE, when_closed);
+            let last = bar_of_unknown_length("100", "100", "100", "100");
+            assert!(observe(&mut venue, last, at(TUE_CLOSE)).is_empty());
+            advance(&mut venue, at("2023-11-15T02:00:00Z"));
+            order(&mut venue, "buy", Side::Buy, "95");
+            let bar = bar_of_unknown_length("90", "101", "89", "100");
+            assert_eq!(
+                observe(&mut venue, bar, at(end)),
+                filled("buy", price),
+                "{when_closed:?}, stamped {end}"
+            );
+        }
+    }
+}
+
 /// An hourly bar over the open is labelled from before it.
 #[test]
 fn a_bar_over_the_open_counts_for_an_order_sent_before_it() {
