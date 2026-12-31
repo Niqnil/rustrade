@@ -411,11 +411,22 @@ where
                 let Some(split_target) = instruments.split_eligible_target(&instrument) else {
                     return;
                 };
-                // Unsupported action kind — the compiler-mandated arm for the `#[non_exhaustive]`
-                // `CorporateActionKind` (unreachable while `StockSplit` is its only variant). `id`
-                // not recorded.
-                let CorporateActionKind::StockSplit { ratio } = kind else {
-                    return;
+                let ratio = match &kind {
+                    CorporateActionKind::StockSplit { ratio } => *ratio,
+                    // Put back by the same prepare and commit the live handler calls, so the two
+                    // cannot drift. The live engine reported and logged it.
+                    CorporateActionKind::UndoStockSplit { id: undone } => {
+                        if let Ok(plan) = split_target.prepare_split_undo(undone) {
+                            let _ = self
+                                .replica_engine_state_mut()
+                                .instruments
+                                .commit_split_undo(&id, plan);
+                        }
+                        return;
+                    }
+                    // Unsupported action kind — the compiler-mandated arm for the
+                    // `#[non_exhaustive]` `CorporateActionKind`. `id` not recorded.
+                    _ => return,
                 };
                 // The typed `SplitRatio` (`ratio`) threads into `prepare_corporate_action_split`
                 // and each `commit_split`; the split arithmetic (including the option strike
@@ -446,6 +457,7 @@ where
                     &id,
                     ratio,
                     policy,
+                    effective_time,
                     adjust_options_in_place,
                 ) {
                     Ok(plan) => plan,
@@ -568,6 +580,7 @@ where
                         // let the replica double-divide a strike the live engine skipped. Written
                         // before the unheld early-out, exactly as the live handler does.
                         option_state.corporate_actions_processed.insert(id.clone());
+                        option_state.last_split = Some(opt_plan.record);
 
                         // Rescale the option's tracked orders, held or unheld (mirrors the live
                         // handler, which does so before its unheld early-out).
@@ -609,12 +622,14 @@ where
                     }
                 }
 
-                // Record `id` — the action has now been applied (mirrors the live handler).
-                self.replica_engine_state_mut()
+                // Record `id` and what the split changed — the action has now been applied
+                // (mirrors the live handler).
+                let instrument_state = self
+                    .replica_engine_state_mut()
                     .instruments
-                    .instrument_index_mut(&instrument)
-                    .corporate_actions_processed
-                    .insert(id);
+                    .instrument_index_mut(&instrument);
+                instrument_state.corporate_actions_processed.insert(id);
+                instrument_state.last_split = Some(split_plan.equity_record);
             }
         }
     }

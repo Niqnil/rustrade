@@ -64,6 +64,10 @@ pub mod data;
 /// Defines an `InstrumentFilter`, used to filter instrument-centric data structures.
 pub mod filter;
 
+mod split_undo;
+pub use split_undo::LastSplit;
+pub(crate) use split_undo::SplitUndoPlan;
+
 /// Collection of [`InstrumentState`]s indexed by [`InstrumentIndex`].
 ///
 /// Note that the same instruments with the same [`InstrumentNameExchange`] (eg/ "btc_usdt") but
@@ -98,6 +102,8 @@ pub(crate) struct SplitPlan {
     /// Every order the splitting equity tracks, rescaled (see "After a split" on
     /// [`TrackedOrder`](crate::engine::state::order::TrackedOrder)).
     pub(crate) equity_orders: PreparedOrdersSplit<ExchangeIndex, InstrumentIndex>,
+    /// What the splitting equity records of the split, for it to be undone.
+    pub(crate) equity_record: LastSplit,
     /// One entry per registered option on the underlying (held OR unheld) for a **standard** split;
     /// empty for a non-standard split (which touches no option state).
     pub(crate) options: Vec<OptionSplitPlan>,
@@ -123,6 +129,8 @@ pub(crate) struct OptionSplitPlan {
     pub(crate) positions: Vec<(PositionId, PreparedSplit)>,
     /// Every order this option tracks, rescaled: contracts × ratio, premium ÷ ratio.
     pub(crate) orders: PreparedOrdersSplit<ExchangeIndex, InstrumentIndex>,
+    /// What this option records of the split, for it to be undone.
+    pub(crate) record: LastSplit,
 }
 
 impl<InstrumentData> InstrumentStates<InstrumentData> {
@@ -288,6 +296,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         id: &SmolStr,
         ratio: SplitRatio,
         policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
         adjust_options_in_place: bool,
     ) -> Result<SplitPlan, UnsupportedCorporateActionReason> {
         let equity_state = self.target;
@@ -337,12 +346,21 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
             .prepare_split(ratio)
             .map_err(|SplitError::Overflow| UnsupportedCorporateActionReason::ArithmeticOverflow)?;
 
+        let equity_record = LastSplit::new(
+            id.clone(),
+            ratio,
+            effective_time,
+            equity_state,
+            &equity_positions,
+        );
+
         // Non-standard splits leave all option state untouched (the handler only emits a signal),
         // so there is nothing further to pre-compute.
         if !adjust_options_in_place {
             return Ok(SplitPlan {
                 equity_positions,
                 equity_orders,
+                equity_record,
                 options: Vec::new(),
                 options_already_adjusted: Vec::new(),
             });
@@ -418,6 +436,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
             options.push(OptionSplitPlan {
                 key: option_state.key,
                 strike_post_split,
+                record: LastSplit::new(id.clone(), ratio, effective_time, option_state, &positions),
                 positions,
                 orders,
             });
@@ -426,6 +445,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         Ok(SplitPlan {
             equity_positions,
             equity_orders,
+            equity_record,
             options,
             options_already_adjusted,
         })
@@ -1171,6 +1191,16 @@ pub struct InstrumentState<
     /// an option's record does not stand in for it.
     #[serde(default)]
     pub corporate_actions_processed: FnvHashSet<SmolStr>,
+
+    /// The last split applied to this instrument, kept for it to be undone, or `None` if there was
+    /// none, or it has been undone. See
+    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction)'s
+    /// `# Correcting a split`.
+    ///
+    /// `None` too in a state restored from a snapshot taken before this field existed, so a split
+    /// applied before that cannot be undone, though it is still not applied twice.
+    #[serde(default)]
+    pub last_split: Option<LastSplit>,
 
     /// Maps `ClientOrderId` → `PositionId` for hedging-mode fill routing.
     ///
@@ -3160,6 +3190,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         AssetKey: Debug + Clone + SameAsset,
         InstrumentKey: Debug + Clone + PartialEq,
     {
+        if let Some(split) = &mut self.last_split {
+            split.note_fill();
+        }
+
         // Before routing, which can return early. Only a fill of origin `Order` is ever queued for
         // replay, so this counts each forced fill once.
         if trade.origin.is_forced() {
@@ -3716,6 +3750,7 @@ where
         expiry_handling: _,
         expiration_processed: _,
         corporate_actions_processed: _,
+        last_split: _,
         position_ids: _,
         pending_fills: _,
         exchange_id_to_cid: _,
@@ -3805,6 +3840,7 @@ where
                         expiry_handling: ExpiryHandling::default(),
                         expiration_processed: false,
                         corporate_actions_processed: FnvHashSet::default(),
+                        last_split: None,
                         position_ids: FnvHashMap::default(),
                         pending_fills: Vec::new(),
                         exchange_id_to_cid: FnvHashMap::default(),
