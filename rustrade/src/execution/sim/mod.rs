@@ -469,7 +469,15 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// would go on with different share counts. An action the `Engine` refuses for the same reason,
 /// such as a split of an option, changes nothing on either side, and the run goes on. Undoing a
 /// split that can no longer be undone, as once it has traded, ends the run: correct the split and
-/// run again.
+/// run again. So does undoing one if the `Engine` was shown, after the split, a fill the venue made
+/// before it, as the `Engine` then counts a trade the venue does not.
+///
+/// **Known limitation:** an `Engine` that holds several positions in one instrument, under
+/// [`OmsMode::Hedging`](crate::engine::state::position::OmsMode::Hedging), rounds each by itself at
+/// a split under [`SplitRoundingPolicy::Floor`], and the venue rounds the one balance it holds. The
+/// two can then hold different share counts after the split. The `Engine` can also refuse, with an
+/// [`EngineOutput::UnsupportedCorporateAction`](crate::engine::EngineOutput::UnsupportedCorporateAction),
+/// to undo a split the venue undoes. The run goes on in both cases.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,

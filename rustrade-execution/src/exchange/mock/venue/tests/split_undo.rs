@@ -500,6 +500,13 @@ fn an_undo_takes_back_the_book_a_trade_was_observed_beside() {
         (expected, depth("3", "4"))
     );
 
+    // A new book is kept whole, though its sizes are what the split made of the old ones.
+    let since = book("49050", "49150");
+    assert_eq!(
+        observed_since(since, depth("30", "40")),
+        (since, depth("30", "40"))
+    );
+
     // Each side by itself, and the price by itself.
     let before = book("49000", "49100");
     let half = MarketSnapshot {
@@ -512,8 +519,8 @@ fn an_undo_takes_back_the_book_a_trade_was_observed_beside() {
         ..before
     };
     assert_eq!(
-        observed_since(half, depth("5", "40")),
-        (expected, depth("5", "4"))
+        observed_since(half, depth("30", "40")),
+        (expected, depth("30", "4"))
     );
 }
 

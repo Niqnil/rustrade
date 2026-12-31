@@ -51,8 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   venue now record what a split changes and put it back: positions, strikes, balances, and the
   orders or market from before it. Either refuses once the equity or an option on it has traded
   since, as such a fill is on the market's own scale: see `EngineEvent::CorporateAction`. A
-  backtest whose venue refuses ends with an error. `EngineOutput::SplitUndone` reports an undone
-  split. `SplitHistory::from_actions` refuses an action that undoes one.
+  backtest whose venue refuses ends with an error, as does one where only the engine would, having
+  been shown a fill since the split that the venue made before it. `EngineOutput::SplitUndone`
+  reports an undone split. `SplitHistory::from_actions` refuses an action that undoes one.
   - **Breaking:** `InstrumentDataState` has a new required method,
     `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
     also takes the state. `before` is the state as it was just before the split, which the engine

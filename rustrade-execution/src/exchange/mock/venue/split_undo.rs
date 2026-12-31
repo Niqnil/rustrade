@@ -426,17 +426,21 @@ fn undo_market(
     // beside the book held before it. What still equals the split's own value is taken back.
     take_back(&mut market.bar, before.bar, after.bar);
     take_back(&mut market.band, before.band, after.band);
-    let (held, before_split, restated) = (&mut market.snapshot, before.snapshot, after.snapshot);
-    take_back(&mut held.best_bid, before_split.best_bid, restated.best_bid);
-    take_back(&mut held.best_ask, before_split.best_ask, restated.best_ask);
     take_back(
-        &mut held.last_price,
-        before_split.last_price,
-        restated.last_price,
+        &mut market.snapshot.last_price,
+        before.snapshot.last_price,
+        after.snapshot.last_price,
     );
-    let (held, before_split, restated) = (&mut market.depth, before.depth, after.depth);
-    take_back(&mut held.best_bid, before_split.best_bid, restated.best_bid);
-    take_back(&mut held.best_ask, before_split.best_ask, restated.best_ask);
+    // The price says which book a side is from, and the size goes with it: a new book can well show
+    // a size the split made of an old one.
+    if market.snapshot.best_bid == after.snapshot.best_bid {
+        market.snapshot.best_bid = before.snapshot.best_bid;
+        market.depth.best_bid = before.depth.best_bid;
+    }
+    if market.snapshot.best_ask == after.snapshot.best_ask {
+        market.snapshot.best_ask = before.snapshot.best_ask;
+        market.depth.best_ask = before.depth.best_ask;
+    }
 }
 
 /// Sets `held` to what it was `before` a split, if it is still what the split made of it.
