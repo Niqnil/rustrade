@@ -1314,6 +1314,141 @@ fn a_split_the_engine_refuses_too_does_not_end_the_session() {
         .unwrap();
 }
 
+fn action(
+    instrument: usize,
+    secs: i64,
+    id: &str,
+    action: CorporateActionKind,
+) -> EngineEvent<DataKind> {
+    EngineEvent::CorporateAction {
+        id: id.into(),
+        instrument: InstrumentIndex::new(instrument),
+        kind: action,
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(secs),
+    }
+}
+
+fn split_by(ratio: Decimal) -> CorporateActionKind {
+    let ratio = SplitRatio::new(ratio).unwrap();
+    CorporateActionKind::StockSplit { ratio }
+}
+
+fn undo_of(id: &str) -> CorporateActionKind {
+    CorporateActionKind::UndoStockSplit { id: id.into() }
+}
+
+/// The venue and the engine agree after the undo: the whole position sells at the price it was
+/// bought at, on the scale before the split.
+#[test]
+fn a_split_undone_leaves_the_venue_and_the_engine_as_they_were() {
+    let mut s = session(0, holding_btc());
+    s.stepper
+        .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+        .unwrap();
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [action(BTC, 2, "wrong", split_by(dec!(10)))],
+        )
+        .unwrap();
+    assert_eq!(balance(&s.engine, "btc"), dec!(20));
+    assert_eq!(price(&s.engine, BTC), Some(dec!(10)));
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [action(BTC, 3, "undo", undo_of("wrong"))],
+        )
+        .unwrap();
+
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90)))
+    );
+    assert_eq!(balance(&s.engine, "btc"), dec!(2));
+    assert_eq!(price(&s.engine, BTC), Some(dec!(100)));
+    s.stepper
+        .step(&mut s.engine, at(4), [bar(BTC, 4, dec!(100))])
+        .unwrap();
+    s.engine.action(&order(BTC, Side::Sell, dec!(2), "close"));
+    s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(position(&s.engine, BTC), None);
+    assert_eq!(balance(&s.engine, "btc"), Decimal::ZERO);
+}
+
+/// Neither can put the split right once it has traded, and the run cannot go on as if it had.
+#[test]
+fn an_undo_after_a_trade_ends_the_session() {
+    let mut s = session(0, holding_btc());
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [action(BTC, 2, "wrong", split_by(dec!(10)))],
+        )
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(50))])
+        .unwrap();
+    s.engine.action(&order(BTC, Side::Sell, dec!(5), "sell"));
+    s.stepper.settle(&mut s.engine).unwrap();
+
+    let refused = s
+        .stepper
+        .step(
+            &mut s.engine,
+            at(4),
+            [action(BTC, 4, "undo", undo_of("wrong"))],
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            RustradeError::CorporateActionRefused {
+                refusal: CorporateActionRefusal::TradedSinceSplit,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+}
+
+/// The engine keeps applied ids by instrument, so the venue must too, or the second position could
+/// not be sold.
+#[test]
+fn one_id_used_for_the_splits_of_two_instruments_is_applied_to_both_by_both() {
+    let mut s = session(0, usdt(dec!(100_000)));
+    let bars = |secs, close| [bar(BTC, secs, close), bar(ETH, secs, close)];
+    s.stepper
+        .step(&mut s.engine, at(1), bars(1, dec!(100)))
+        .unwrap();
+    for (instrument, cid) in [(BTC, "btc"), (ETH, "eth")] {
+        s.engine
+            .action(&order(instrument, Side::Buy, dec!(10), cid));
+    }
+    s.stepper.settle(&mut s.engine).unwrap();
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [BTC, ETH].map(|instrument| action(instrument, 2, "split", split_by(dec!(2)))),
+        )
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(3), bars(3, dec!(50)))
+        .unwrap();
+
+    for (instrument, cid) in [(BTC, "sell-btc"), (ETH, "sell-eth")] {
+        s.engine
+            .action(&order(instrument, Side::Sell, dec!(20), cid));
+        s.stepper.settle(&mut s.engine).unwrap();
+        assert_eq!(position(&s.engine, instrument), None, "{cid}");
+    }
+}
+
 /// The client order ids of the orders the `Engine` tracks on `instrument`.
 fn tracked<Strategy>(engine: &TestEngine<Strategy>, instrument: usize) -> Vec<ClientOrderId> {
     engine

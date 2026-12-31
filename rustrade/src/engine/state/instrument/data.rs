@@ -129,6 +129,15 @@ pub trait InstrumentDataState<
     /// whole contracts times a whole ratio leave nothing to round. Prices and sizes in the market
     /// are not rounded by it.
     ///
+    /// # When a split is undone
+    ///
+    /// The `Engine` calls this again, with the split's own `effective_time` and
+    /// [`ratio.inverse()`](SplitRatio::inverse), under
+    /// [`Fractional`](SplitRoundingPolicy::Fractional). What was observed before the split goes
+    /// back to its scale, within the rounding of the inverse, and what came since is left alone, as
+    /// it was at the split. A state that remembers a split, to restate what arrives late, forgets
+    /// it then.
+    ///
     /// # What it does not cover
     ///
     /// An observation from before the split that arrives after this call. The library's states hold

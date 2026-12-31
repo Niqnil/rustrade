@@ -94,14 +94,24 @@ impl StockCalls {
     /// Restates what the account held of `stock` for a split of `ratio`, so that the split is not
     /// taken for a trade.
     pub(super) fn split(&mut self, stock: &AssetNameExchange, ratio: Decimal) {
+        // A split whose restated holding overflows was refused before it got here, and the
+        // position at an earlier cutoff only sets what a trade is measured from.
+        self.rescale(stock, |held| held.saturating_mul(ratio));
+    }
+
+    /// Takes back [`split`](Self::split).
+    pub(super) fn undo_split(&mut self, stock: &AssetNameExchange, ratio: Decimal) {
+        // Only a ratio below one enlarges it, where a split enlarged what is taken back.
+        self.rescale(stock, |held| held.checked_div(ratio).unwrap_or(held));
+    }
+
+    fn rescale(&mut self, stock: &AssetNameExchange, scale: impl Fn(Decimal) -> Decimal) {
         let positions = self
             .held
             .iter_mut()
             .chain(self.initial.as_mut().map(|call| &mut call.before));
         for held in positions.filter_map(|positions| positions.get_mut(stock)) {
-            // A split whose restated holding overflows was refused before it got here, and the
-            // position at an earlier cutoff only sets what a trade is measured from.
-            *held = held.saturating_mul(ratio);
+            *held = scale(*held);
         }
     }
 }

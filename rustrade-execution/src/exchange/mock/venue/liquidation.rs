@@ -546,7 +546,7 @@ impl SimulatedVenue {
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(),
+            id: self.trade_id_sequence_fetch_add(&instrument),
             order_id,
             instrument,
             strategy: StrategyId::unknown(),

@@ -1,10 +1,11 @@
 //! Undoing the last split applied to an instrument.
 //!
 //! A split is recorded as it is applied, with what it changed as it was before: see [`LastSplit`].
-//! An
-//! [`UndoStockSplit`](rustrade_instrument::corporate_action::CorporateActionKind::UndoStockSplit)
-//! then puts that back rather than working it out, because dividing a strike by 3 and multiplying
-//! it by 3 again need not give the strike.
+//! The action [`CorporateActionKind::UndoStockSplit`] then puts that back rather than working it
+//! out, because dividing a strike by 3 and multiplying it by 3 again need not give the strike.
+//!
+//! [`CorporateActionKind::UndoStockSplit`]:
+//! rustrade_instrument::corporate_action::CorporateActionKind::UndoStockSplit
 //!
 //! Undoing is exact only while nothing has traded since. A fill after the split is on the scale the
 //! market really trades at, which is not the one the split gave the position, so the two cannot be

@@ -137,7 +137,7 @@ async fn main() {
     let split = Timed::new(
         EngineEvent::CorporateAction {
             // 1: a unique action id (the sole idempotency key). A same-day correction would be a
-            //    second event with a *different* id (a reversal followed by the corrected split).
+            //    second event with a *different* id (an `UndoStockSplit`, then the right split).
             id: "EXAMPLE-2025-03-24-split".into(),
             instrument: split_instrument,
             // A 2-for-1 forward split: `ratio = split_to / split_from = 2`. `SplitRatio` validates

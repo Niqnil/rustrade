@@ -82,6 +82,38 @@ impl PriceWindow {
         })
     }
 
+    /// Takes back a split of `ratio` that [`rescaled`](Self::rescaled) `before` to what this
+    /// window started from, keeping what was recorded since, which no split restated.
+    ///
+    /// `before` can hold instants the window has forgotten since: the next
+    /// [`record`](Self::record) forgets them again, and no reading reaches back to them.
+    pub(super) fn undo_split(&mut self, before: Self, ratio: Decimal) {
+        // The plan that rescaled it found that it fits.
+        let split = before.rescaled(ratio).unwrap_or_default();
+        let mut undone = before;
+        for entry in self.lows.iter().filter(|entry| !split.lows.contains(entry)) {
+            while undone.lows.back().is_some_and(|(_, low)| *low >= entry.1) {
+                undone.lows.pop_back();
+            }
+            undone.lows.push_back(*entry);
+        }
+        for entry in self
+            .highs
+            .iter()
+            .filter(|entry| !split.highs.contains(entry))
+        {
+            while undone
+                .highs
+                .back()
+                .is_some_and(|(_, high)| *high <= entry.1)
+            {
+                undone.highs.pop_back();
+            }
+            undone.highs.push_back(*entry);
+        }
+        *self = undone;
+    }
+
     /// The lowest price recorded at or after `since`, or `None` if none was.
     pub(super) fn low(&self, since: Timestamp) -> Option<Decimal> {
         first_since(&self.lows, since)
@@ -117,6 +149,37 @@ mod tests {
 
     fn d(value: &str) -> Decimal {
         Decimal::from_str(value).unwrap()
+    }
+
+    /// On the split's scale, 9 is below the 50 recorded since and hides nothing, but the high of 11
+    /// is dropped for 50. Undone, 110 is the high again.
+    #[test]
+    fn an_undone_split_gives_back_a_price_a_later_one_replaced() {
+        let mut before = PriceWindow::default();
+        before.record(at(10), d("90"), d("110"), at(0));
+        let mut window = before.rescaled(d("10")).unwrap();
+        window.record(at(20), d("50"), d("50"), at(0));
+        assert_eq!(window.high(at(0)), Some(d("50")));
+
+        window.undo_split(before.clone(), d("10"));
+
+        assert_eq!(window.high(at(0)), Some(d("110")));
+        assert_eq!(window.high(at(11)), Some(d("50")));
+        assert_eq!(window.low(at(0)), Some(d("50")));
+        assert_eq!(window.lows.len(), 1, "90 is no low once 50 follows it");
+
+        let mut nothing_since = before.rescaled(d("10")).unwrap();
+        nothing_since.undo_split(before.clone(), d("10"));
+        assert_eq!(nothing_since, before);
+
+        // The other way about: a higher price since ends the old high.
+        let mut higher = before.rescaled(d("10")).unwrap();
+        higher.record(at(20), d("120"), d("120"), at(0));
+        higher.undo_split(before, d("10"));
+        assert_eq!(higher.low(at(0)), Some(d("90")));
+        assert_eq!(higher.low(at(11)), Some(d("120")));
+        assert_eq!(higher.high(at(0)), Some(d("120")));
+        assert_eq!(higher.highs.len(), 1);
     }
 
     #[test]

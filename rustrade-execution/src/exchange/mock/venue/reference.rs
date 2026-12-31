@@ -123,6 +123,29 @@ impl ReferenceInputs {
             reported,
         })
     }
+
+    /// Takes back a split that [`rescaled`](Self::rescaled) `before` to `after`, keeping what was
+    /// recorded since, which no split restated.
+    pub(super) fn undo_split(&mut self, before: Self, after: &Self) {
+        if self.reported == after.reported {
+            self.reported = before.reported;
+        }
+        // A feed that reports a reference keeps no trades.
+        let Some((oldest, _)) = self.trades.front().copied() else {
+            return;
+        };
+        let since = self
+            .trades
+            .iter()
+            .filter(|trade| !after.trades.contains(trade));
+        // What the window forgot since stays forgotten.
+        let kept = before.trades.iter().filter(|(at, _)| *at >= oldest);
+        self.trades = kept.chain(since).copied().collect();
+        self.sum = self
+            .trades
+            .iter()
+            .try_fold(Decimal::ZERO, |sum, (_, price)| sum.checked_add(*price));
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +255,44 @@ mod tests {
             Some(dec!(51.666666666666666666666666667))
         );
         assert_eq!(inputs.reference(mean(), at(305)), Some(dec!(52.5)));
+    }
+
+    /// The trades from before the split count at their own prices again, but for one the window has
+    /// forgotten since, and so does the one since.
+    #[test]
+    fn an_undone_split_gives_back_the_prices_before_it_and_keeps_those_since() {
+        let window = SignedDuration::from_secs(300);
+        let before = recorded(&[(0, dec!(100)), (10, dec!(110))]);
+        let after = before.rescaled(dec!(10)).unwrap();
+        let mut inputs = after.clone();
+        inputs.record_trade(at(305), dec!(120), window);
+
+        inputs.undo_split(before.clone(), &after);
+
+        assert_eq!(inputs.trades, [(at(10), dec!(110)), (at(305), dec!(120))]);
+        assert_eq!(inputs.sum, Some(dec!(230)));
+
+        let mut nothing_since = after.clone();
+        nothing_since.undo_split(before.clone(), &after);
+        assert_eq!(nothing_since, before);
+    }
+
+    #[test]
+    fn an_undone_split_gives_back_a_reported_reference_unless_reported_since() {
+        let price = |price| Some(VenueReferencePrice::Price(price));
+        let mut before = ReferenceInputs::default();
+        before.report(VenueReferencePrice::Price(dec!(100)));
+        let after = before.rescaled(dec!(10)).unwrap();
+        assert_eq!(after.reported, price(dec!(10)));
+
+        let mut unreported = after.clone();
+        unreported.undo_split(before.clone(), &after);
+        assert_eq!(unreported.reported, before.reported);
+
+        let mut reported = after.clone();
+        reported.report(VenueReferencePrice::Price(dec!(101)));
+        reported.undo_split(before, &after);
+        assert_eq!(reported.reported, price(dec!(101)));
     }
 
     /// Once the feed reports a reference, the trades are forgotten and later ones not kept.

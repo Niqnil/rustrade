@@ -1078,7 +1078,12 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     ///    strike-divided twice — surfaced as a per-option
     ///    [`EngineOutput::CorporateActionAlreadyProcessed`]. The non-standard path mutates no option
     ///    state and therefore records nothing on the options.
-    /// 6. Record `id` in the **target's** `corporate_actions_processed`.
+    /// 6. Record `id` in the **target's** `corporate_actions_processed`, and what the split changed
+    ///    in its `last_split`, as step 5 does on each option it adjusts.
+    ///
+    /// An [`UndoStockSplit`](CorporateActionKind::UndoStockSplit) takes steps 0 to 2, then puts
+    /// back what the split it names recorded: see `# Correcting a split` on
+    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction).
     ///
     /// # Missing last price
     /// If the instrument's last price is unavailable the split is **still applied** and the `id`
@@ -1138,7 +1143,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 instrument = ?key,
                 effective_time = ?engine_time,
                 "CorporateAction id already processed — skipping (idempotent). Ensure each \
-                 action (incl. same-day corrections) carries a unique id."
+                 action, the undoing of a split included, carries a unique id."
             );
             // Surface the idempotent skip on the output/audit stream (distinct from the
             // rejection paths' UnsupportedCorporateAction — this is a non-mutating no-op, not a
@@ -1963,7 +1968,8 @@ pub enum EngineOutput<
     },
 
     /// The orders an instrument tracked when a split was applied, with the terms the engine
-    /// rescaled each to.
+    /// rescaled each to. Also those it put back when the split was undone: there, `pre_split` holds
+    /// the terms before the undoing and `post_split` those after it.
     ///
     /// The engine rescales its **view** of each order exactly (quantity and filled quantity × the
     /// ratio, prices ÷ the ratio, no rounding) and takes the venue's next report of it whatever it

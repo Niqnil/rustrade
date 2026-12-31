@@ -83,7 +83,7 @@ use rustrade_instrument::{
 };
 use rustrade_integration::collection::snapshot::Snapshot;
 use serde::{Deserialize, Serialize};
-use smol_str::{SmolStr, ToSmolStr};
+use smol_str::ToSmolStr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -103,6 +103,7 @@ mod reference;
 mod sell_out;
 mod session;
 mod snapshot;
+mod split_undo;
 mod spot_pairs;
 mod taker_pricing;
 mod us_equity;
@@ -1616,9 +1617,10 @@ pub struct SimulatedVenue {
     /// [`with_session_calendar`](Self::with_session_calendar) to place; the venue refuses to run
     /// while any remain.
     expiry_rules_unplaced: Vec<(ExpiryRule, InstrumentNameExchange)>,
-    /// The id of every corporate action this venue has applied, so that applying one again changes
-    /// nothing. See [`apply_corporate_action`](Self::apply_corporate_action).
-    corporate_actions_applied: FnvHashSet<SmolStr>,
+    /// The corporate actions this venue has applied, by instrument, so that applying one again
+    /// changes nothing, and what each equity's last split changed, so that it can be undone. See
+    /// [`apply_corporate_action`](Self::apply_corporate_action).
+    actions: split_undo::AppliedActions,
     /// The strike a split has given each option it restated, by option: what a
     /// [`snapshot`](Self::snapshot) carries so that a restored venue trades the options on the
     /// strikes this one does. Empty until a standard split restates an option.
@@ -1885,7 +1887,7 @@ impl SimulatedVenue {
             lapse_instructed: FnvHashSet::default(),
             located: BTreeMap::new(),
             expiry_rules_unplaced: Vec::new(),
-            corporate_actions_applied: FnvHashSet::default(),
+            actions: split_undo::AppliedActions::default(),
             restated_strikes: FnvHashMap::default(),
             split: config.split,
             order_rules: config
@@ -3016,7 +3018,7 @@ impl SimulatedVenue {
     ) -> Trade<AssetNameExchange, InstrumentNameExchange> {
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(),
+            id: self.trade_id_sequence_fetch_add(instrument),
             order_id,
             instrument: instrument.clone(),
             strategy: StrategyId::unknown(),
@@ -5992,7 +5994,7 @@ impl SimulatedVenue {
         self.record_fill(terms, &order.key.instrument, order.side, fill);
 
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(),
+            id: self.trade_id_sequence_fetch_add(&order.key.instrument),
             order_id: order.state.id.or_client_id(&order.key.cid),
             instrument: order.key.instrument.clone(),
             strategy: order.key.strategy.clone(),
@@ -9851,7 +9853,7 @@ impl SimulatedVenue {
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
-            id: self.trade_id_sequence_fetch_add(),
+            id: self.trade_id_sequence_fetch_add(&request.key.instrument),
             order_id: order_id.clone(),
             instrument: request.key.instrument.clone(),
             strategy: request.key.strategy.clone(),
@@ -11106,7 +11108,11 @@ impl SimulatedVenue {
     /// Not derived from the order's id: one order can print twice — filling in part on arrival and
     /// again when its remainder is crossed — and two trades under one id would be indistinguishable
     /// to anything reconciling them. See [`TradeId`] for what a consumer may assume of one.
-    fn trade_id_sequence_fetch_add(&mut self) -> TradeId {
+    ///
+    /// Every trade of `instrument` passes here, so this is also where a split that adjusted it is
+    /// marked as one that can no longer be undone.
+    fn trade_id_sequence_fetch_add(&mut self, instrument: &InstrumentNameExchange) -> TradeId {
+        self.actions.note_trade(instrument);
         let sequence = self.trade_sequence;
         self.trade_sequence += 1;
         TradeId(sequence.to_smolstr())
@@ -25980,6 +25986,7 @@ mod tests {
     mod sell_out;
     mod session_close;
     mod snapshot;
+    mod split_undo;
     mod stock_borrow;
     mod us_equity;
     mod venue_options;

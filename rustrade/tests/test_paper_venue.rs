@@ -822,6 +822,9 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
 /// The first fails where the tap is not told of the split, the second where the tap restates a
 /// book by when the split arrives rather than by when it took effect. The trade that follows is
 /// what the venue does not price from.
+///
+/// Undone, the venue prices from the book as it was before the split, or from the one since, which
+/// was never restated.
 #[tokio::test(start_paused = true)]
 async fn a_paper_venue_prices_from_the_last_book_at_the_new_scale_after_a_split() {
     let call = InstrumentKind::Option(OptionContract {
@@ -859,12 +862,16 @@ async fn a_paper_venue_prices_from_the_last_book_at_the_new_scale_after_a_split(
     };
     let equity = InstrumentNameExchange::new("btc_usdt");
 
-    for (listed, late) in instruments
-        .instruments()
-        .iter()
-        .flat_map(|listed| [(listed, false), (listed, true)])
-    {
-        let case = format!("{}, late: {late}", listed.value.name_exchange);
+    let cases = instruments.instruments().iter().flat_map(|listed| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |late| [(listed, late, false), (listed, late, true)])
+    });
+    for (listed, late, undone) in cases {
+        let case = format!(
+            "{}, late: {late}, undone: {undone}",
+            listed.value.name_exchange
+        );
         let traded = listed.key;
         let anchor = tokio::time::Instant::now();
         let until = |ms| tokio::time::sleep_until(anchor + Duration::from_millis(ms));
@@ -895,6 +902,18 @@ async fn a_paper_venue_prices_from_the_last_book_at_the_new_scale_after_a_split(
             )
             .await;
         assert_eq!(answer.unwrap(), CorporateActionResponse::Applied, "{case}");
+        if undone {
+            let answer = venue
+                .apply_corporate_action(
+                    "undo".into(),
+                    equity.clone(),
+                    CorporateActionKind::UndoStockSplit { id: "split".into() },
+                    SplitRoundingPolicy::Fractional,
+                    at(2_200),
+                )
+                .await;
+            assert_eq!(answer.unwrap(), CorporateActionResponse::Applied, "{case}");
+        }
 
         until(3_000).await;
         market_tx
@@ -927,6 +946,10 @@ async fn a_paper_venue_prices_from_the_last_book_at_the_new_scale_after_a_split(
                 Booked::Expired { .. } => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(prices, [dec!(10)], "{case}");
+        let expected = match undone && !late {
+            true => dec!(100),
+            false => dec!(10),
+        };
+        assert_eq!(prices, [expected], "{case}");
     }
 }

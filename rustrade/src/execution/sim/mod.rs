@@ -15,7 +15,7 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
-use market::FoldSplit;
+use market::{FoldSplit, FoldedSplits};
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
@@ -46,6 +46,7 @@ use rustrade_integration::{
     channel::UnboundedRx,
     collection::{FnvIndexMap, snapshot::Snapshot},
 };
+use smol_str::SmolStr;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, VecDeque},
@@ -465,7 +466,9 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// option on the equity: see [`CorporateActionRefusal`]. The run then ends with
 /// [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split, as the two
 /// would go on with different share counts. An action the `Engine` refuses for the same reason,
-/// such as a split of an option, changes nothing on either side, and the run goes on.
+/// such as a split of an option, changes nothing on either side, and the run goes on. Undoing a
+/// split that can no longer be undone, as once it has traded, ends the run: correct the split and
+/// run again.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
@@ -1197,6 +1200,8 @@ where
     /// two venues trading it see one market, and folding the stream once is both cheaper and the
     /// only way they cannot disagree.
     market: FnvHashMap<InstrumentIndex, MarketKind::State>,
+    /// The splits `market` is restated for.
+    splits: FoldedSplits,
     /// Each venue's queued wake-up for its own next deadline.
     pub(crate) wakeups: Wakeups,
     /// The opens of each cancel-then-open group held for each venue, as its `ExecutionManager`
@@ -1282,6 +1287,7 @@ where
             feedback_limit,
             since_source: 0,
             market: FnvHashMap::default(),
+            splits: FoldedSplits::default(),
             wakeups,
             held: FnvHashMap::default(),
             deferred: None,
@@ -1365,6 +1371,7 @@ where
         let routed = route_market(
             &mut self.venues,
             &mut self.market,
+            &mut self.splits,
             &mut self.pending,
             &mut self.seq,
             &mut self.wakeups,
@@ -1534,6 +1541,7 @@ where
 fn route_market<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
@@ -1563,6 +1571,7 @@ where
             route_corporate_action::<MarketKind>(
                 venues,
                 market,
+                splits,
                 pending,
                 seq,
                 wakeups,
@@ -1673,8 +1682,8 @@ where
 /// already rescaled.
 ///
 /// When a venue applies it, the market folded so far for `instrument`, and for each option the split
-/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds. The next
-/// event then adds to a fold on the new scale.
+/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds, and taken
+/// back when the split is undone. The next event then adds to a fold on the scale it is on.
 ///
 /// # Errors
 /// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
@@ -1683,10 +1692,11 @@ where
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
-    id: &str,
+    id: &SmolStr,
     instrument: InstrumentIndex,
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
@@ -1715,7 +1725,7 @@ where
                 RustradeError::CorporateActionRefused {
                     exchange: slot.indexer.map.exchange.value,
                     instrument: name.clone(),
-                    id: id.into(),
+                    id: id.clone(),
                     time: effective_time,
                     refusal,
                 },
@@ -1724,7 +1734,7 @@ where
         if outcome.response == CorporateActionResponse::Applied
             && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
         {
-            split.restate::<MarketKind>(market);
+            splits.restate::<MarketKind>(instrument, id, &split, market);
         }
 
         // The action moves the venue's clock, and cancelling an order can end a loan, so either
@@ -1753,7 +1763,8 @@ where
 /// Any other refusal ends the run, a reason added later included, so that none leaves the two sides
 /// apart. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
 /// index lists the instrument is asked, so a venue that does not know it is out of step with the
-/// `Engine`.
+/// `Engine`. One that cannot undo a split ends it too: the `Engine` most likely cannot either, but
+/// a fill still on its way to the `Engine` is one only the venue has seen.
 ///
 /// `KindNotSupported` belongs here only while the `Engine` and the venue model the same kinds.
 fn engine_refuses_too(refusal: CorporateActionRefusal) -> bool {
@@ -3362,6 +3373,10 @@ mod tests {
             assert!(engine_refuses_too(shared), "{shared:?}");
         }
         for venue_alone in [
+            SplitNotApplied,
+            SplitNotLast,
+            SplitPaidOutFraction,
+            TradedSinceSplit,
             UnknownInstrument,
             HeldByAnotherInstrument,
             FractionalShortUnderFloor,
