@@ -690,8 +690,8 @@ fn markers_stay_in_their_panel_however_many_there_are() {
     // The square is the last of them, below the others.
     assert!(says(&svg, "Buy with no change"));
     let squares = paths(&svg, "fill", UP).into_iter();
-    let squares = squares.filter(|path| path.contains("h7v7h-7z"));
-    let square = boxes_of(squares.last().unwrap())[0];
+    let mut squares = squares.filter(|path| path.contains("h7v7h-7z"));
+    let square = boxes_of(squares.next_back().unwrap())[0];
     let bottom = panels(&svg)[0].0;
     assert!(near(square[1] + 3.5, bottom - 4.0), "{square:?} {bottom}");
 }
