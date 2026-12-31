@@ -238,8 +238,8 @@ pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
     at.checked_sub(period).ok()
 }
 
-/// Where `bar`, ending at `at`, began by its period: see [`bar_start`]. `None` if it states none, or
-/// one that reaches back further than the clock does.
+/// Where `bar`, ending at `at`, began by its period: see [`bar_start`]. `None` if it states none,
+/// or one that reaches back further than the clock does.
 ///
 /// `at` is the instant the venue takes the bar at, later than the one its caller gave where the
 /// venue had moved past that.

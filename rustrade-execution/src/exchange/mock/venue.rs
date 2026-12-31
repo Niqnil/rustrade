@@ -390,9 +390,9 @@ impl VenueInstrumentMarket {
     }
 
     /// When `bar`, observed as the next of this market, began: at `labelled`, its period before it
-    /// ended (see [`session::labelled_start`]), but no earlier than the end of the last bar, if that
-    /// was of its timeframe. For a bar that states no period, where the last bar ended, whatever
-    /// ticks came between them. `None` for the first bar, if it states none.
+    /// ended (see [`session::labelled_start`]), but no earlier than the end of the last bar, if
+    /// that was of its timeframe. For a bar that states no period, where the last bar ended,
+    /// whatever ticks came between them. `None` for the first bar, if it states none.
     ///
     /// `observed_at` is the instant it was observed at, as the caller gave it. A second bar at the
     /// instant of the last one, such as a correction, does not follow it, but the bar before.
