@@ -45,7 +45,10 @@ use rustrade_data::{
 };
 use rustrade_execution::{
     AccountSnapshot,
-    client::mock::{MockExecutionConfig, SessionCalendarConfig, VenueLatency},
+    client::mock::{
+        ClosedSessionPolicy, MockExecutionConfig, SessionCalendarConfig, SessionConfig,
+        VenueLatency,
+    },
     holding_cost::{DayCount, RateSeries},
     margin::{MarginEffect, PeriodicMarginInterest, SpotMarginConfig},
     order::{
@@ -88,11 +91,12 @@ struct Bars {
     start: i64,
     /// Seconds from the start to the end of bar 0.
     first: i64,
-    /// Seconds between bars.
+    /// Seconds between bars. Daily bars leave out the weekends.
     every: i64,
     /// Whether a bar says how long it is.
     period: bool,
-    /// Whether the venue trades 09:30 to 16:00 in New York only.
+    /// Whether the venue trades only from 09:30 to 16:00 on weekdays in New York, and holds what
+    /// it is sent outside them.
     calendar: bool,
 }
 
@@ -105,11 +109,11 @@ const SECONDS: Bars = Bars {
     calendar: false,
 };
 
-/// 16:00 in New York on Monday 2024-04-01. New York's clocks do not change in the `STEPS` days
+/// 16:00 in New York on Monday 2024-04-01. New York's clocks do not change in the `STEPS` weekdays
 /// after it, so every daily bar ends at a close.
 const NEW_YORK_CLOSE: i64 = 1_712_001_600;
 
-/// Daily bars, each ending at 16:00 in New York.
+/// Daily bars, each ending at 16:00 on a weekday in New York.
 const DAILY: Bars = Bars {
     start: NEW_YORK_CLOSE,
     first: 0,
@@ -131,7 +135,14 @@ impl Bars {
     }
 
     fn end(&self, step: usize) -> Timestamp {
-        Timestamp::from_second(self.start + self.first + step as i64 * self.every).unwrap()
+        let step = step as i64;
+        let bars = if self.every == DAY {
+            // From a Monday, five bars to a week.
+            step / 5 * 7 + step % 5
+        } else {
+            step
+        };
+        Timestamp::from_second(self.start + self.first + bars * self.every).unwrap()
     }
 }
 
@@ -169,14 +180,16 @@ fn session(bars: Bars) -> Session {
         .unwrap(),
     );
     if bars.calendar {
-        config = config.with_sessions(SessionCalendarConfig::Daily(
-            DailySession::new(
-                jiff::civil::time(9, 30, 0, 0),
-                jiff::civil::time(16, 0, 0, 0),
-                zone::new_york().clone(),
-            )
-            .unwrap(),
-        ));
+        let sessions = DailySession::new(
+            jiff::civil::time(9, 30, 0, 0),
+            jiff::civil::time(16, 0, 0, 0),
+            zone::new_york().clone(),
+        )
+        .unwrap();
+        config = config.with_sessions(
+            SessionConfig::new(SessionCalendarConfig::Daily(sessions))
+                .with_when_closed(ClosedSessionPolicy::Hold),
+        );
     }
     let interest = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
         .with_rates(
