@@ -1033,9 +1033,9 @@ impl SessionCalendarConfig {
 ///   observation in a session that releases held orders: the first fresh one, or the next bar
 ///   under [`MarketOrderTiming::NextBar`], and fills at its price. A held limit order rests on the
 ///   book, and the first observation in a session that crosses it fills it at the order's own
-///   limit, as every resting order fills here, so a buy queued overnight gains nothing from an
-///   open below its limit. Neither fills at an opening auction's single price, which this venue
-///   does not model.
+///   limit, as every resting order fills here. The exception is a session whose first observation
+///   is a bar that opens through the limit: its open, the nearest this venue has to an opening
+///   auction's single price, fills the order.
 /// - **[`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) and
 ///   [`FillOrKill`](TimeInForce::FillOrKill) are refused**, since neither waits for the open.
 /// - **An amend of an order that arrived while closed is refused until its session opens**, as a

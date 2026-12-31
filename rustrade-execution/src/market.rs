@@ -178,17 +178,16 @@ impl MarketSnapshot {
 ///
 /// The period also says when the bar began, and so which resting orders its low and high count
 /// for: only those that joined their queue by then, since what traded before an order arrived
-/// could not have filled it. A bar with no period is taken to have begun at the venue's previous
-/// observation of the instrument, which is exact for a feed of contiguous bars and nothing else.
-/// If the instrument's first observation is a bar with no period, its low and high count for no
-/// resting order. An order that reaches the venue after a bar began, latency included, is tested
-/// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
-/// count for an order".
+/// could not have filled it. An order that reaches the venue after a bar began, latency included,
+/// is tested against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which
+/// bars count for an order". It says too whether a market order held for the bar was there for its
+/// open: see [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
 ///
-/// It says too whether a market order held for the bar was there for its open. For that, a bar with
-/// no period is taken to have begun where the instrument's last bar ended, whatever was observed
-/// between them, and any bar no earlier than its session: see
-/// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open).
+/// For both, a bar with no period is taken to have begun where the instrument's last bar ended,
+/// whatever was observed between them, which is exact for a feed of contiguous bars and nothing
+/// else. Nothing says when the instrument's first bar began if it has no period: its low and high
+/// count for no resting order. Any bar begins no earlier than the first session it holds anything
+/// from, where the instrument has a calendar.
 ///
 /// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
 /// than one, or trades beside bars, does not match its resting orders against the same trading

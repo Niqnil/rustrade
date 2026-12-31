@@ -329,8 +329,8 @@ impl MatchedSource {
 }
 
 impl Matched {
-    /// Whether `bar`, which began at `began` and was observed at `observed_at`, as its caller gave
-    /// it, repeats trading already matched.
+    /// Whether `bar`, observed at `at`, repeats trading already matched. `observed_at` is that
+    /// instant as the caller gave it.
     ///
     /// - After a print, it does if it began no later than the print: a bar holds its opening
     ///   instant, so a print stamped there is one of its own.
@@ -341,13 +341,11 @@ impl Matched {
     ///
     /// A bar that does not say its period is never taken as a repeat, since when it began is not
     /// known.
-    fn is_repeated_by(
-        &self,
-        bar: MarketBar,
-        began: Option<Timestamp>,
-        observed_at: Timestamp,
-    ) -> bool {
-        let (Some(period), Some(began)) = (bar.period, began) else {
+    fn is_repeated_by(&self, bar: MarketBar, at: Timestamp, observed_at: Timestamp) -> bool {
+        let Some(period) = bar.period else {
+            return false;
+        };
+        let Some(began) = session::bar_start(at, period) else {
             return false;
         };
         match self.source {
@@ -379,20 +377,24 @@ impl VenueInstrumentMarket {
         matches_in(self.trading, self.resumed_at)
     }
 
-    /// When `bar`, observed at `at` as the next of this market, began, as an order held for it is
-    /// judged: its period before it ended, but no earlier than the end of the last bar, if that was
-    /// of its timeframe. For a bar that states no period, where the last bar ended, whatever ticks
-    /// came between them. `None` for the first bar, if it states none.
+    /// When `bar`, observed at `at` as the next of this market, began: its period before it ended,
+    /// but no earlier than the end of the last bar, if that was of its timeframe. For a bar that
+    /// states no period, where the last bar ended, whatever ticks came between them. `None` for the
+    /// first bar, if it states none.
     ///
-    /// Not [`RestingBar::began`], which a print since the last bar moves.
-    fn began(&self, bar: &MarketBar, at: Timestamp) -> Option<Timestamp> {
+    /// `observed_at` is that instant as the caller gave it. A second bar at the instant of the last
+    /// one does not follow it, so the last says nothing of when it began.
+    ///
+    /// Without the instrument's sessions: see [`SimulatedVenue::bar_began`].
+    fn began(&self, bar: &MarketBar, at: Timestamp, observed_at: Timestamp) -> Option<Timestamp> {
+        let last_ended = self.bar_at.filter(|ended| *ended != observed_at);
         let Some(period) = bar.period else {
-            return self.bar_at;
+            return last_ended;
         };
         let follows = self
             .bar_period
             .is_some_and(|last| same_timeframe(last, period));
-        session::bar_start(at, period).max(self.bar_at.filter(|_| follows))
+        session::bar_start(at, period).max(last_ended.filter(|_| follows))
     }
 
     /// Records the trading state `observation` reports, if any, then whether it is the first to
@@ -414,38 +416,18 @@ impl VenueInstrumentMarket {
     }
 }
 
-/// When a bar began, and what it repeats of the trading already matched.
-#[derive(Debug, Clone, Copy)]
-struct BarSpan {
-    /// See [`RestingBar::began`].
-    began: Option<Timestamp>,
-    /// See [`RestingBar::repeats`].
-    repeats: Option<Timestamp>,
-}
-
-/// The span of `bar`, observed at `at` on an instrument whose market was `last`. `observed_at` is
-/// that instant as the caller gave it. Asked before the observation replaces `last`.
-fn span_of(
+/// What `bar`, observed at `at` on an instrument whose market was `last`, repeats of the trading
+/// already matched: see [`RestingBar::repeats`]. `observed_at` is that instant as the caller gave
+/// it. Asked before the observation replaces `last`.
+fn repeated_by(
     last: Option<&VenueInstrumentMarket>,
     bar: MarketBar,
     at: Timestamp,
     observed_at: Timestamp,
-) -> BarSpan {
-    let matched = last.and_then(|last| last.matched);
-    let began = match bar.period {
-        // Bars of one timeframe follow one another, however they are labelled: one whose label
-        // begins inside the bar before it begins where that one ended.
-        Some(period) => session::bar_start(at, period).map(|began| {
-            matched
-                .filter(|matched| matched.source.is_of_timeframe(period))
-                .map_or(began, |matched| began.max(matched.through))
-        }),
-        None => last.map(|last| last.time_exchange),
-    };
-    let repeats = matched
-        .filter(|matched| matched.is_repeated_by(bar, began, observed_at))
-        .map(|matched| matched.through);
-    BarSpan { began, repeats }
+) -> Option<Timestamp> {
+    last.and_then(|last| last.matched)
+        .filter(|matched| matched.is_repeated_by(bar, at, observed_at))
+        .map(|matched| matched.through)
 }
 
 /// Whether an observation the driver says is `fresh` is evidence of the market at its own instant.
@@ -4084,11 +4066,12 @@ impl SimulatedVenue {
             time_exchange,
         );
         let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
-        // Before the observation replaces what the venue last observed, which says where a bar of
-        // unknown length began and whether this one is the first of its session.
+        // Before the observation replaces what the venue last observed, which says when this bar
+        // began and whether it is the first of its session.
         let resting_bar =
             bar.map(|bar| self.resting_bar(instrument, bar, time_exchange, observed_at));
         let repeats = resting_bar.and_then(|bar| bar.repeats);
+        let began = resting_bar.and_then(|bar| bar.began);
         let renews = renews_market(fresh, repeats);
         let takes_print = self.takes_print(&snapshot);
         let entry = self.market.entry(instrument.clone()).or_default();
@@ -4128,8 +4111,6 @@ impl SimulatedVenue {
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
-        // Before this bar replaces the last, which says where it began.
-        let began = bar.and_then(|bar| entry.began(&bar, time_exchange));
         // A bar at the instant of the last one opened before anything sent on that one arrived.
         let next_bar = bar.filter(|_| entry.bar_at != Some(observed_at));
         if bar.is_some() {
@@ -4158,12 +4139,9 @@ impl SimulatedVenue {
             MarketOrderTiming::NextBar(price) => {
                 if let Some(bar) = next_bar {
                     let releases = self.bar_releases(&observation, repeats, matches);
-                    // Asked first, so that a bar with nothing held for it looks up no session.
                     if releases != BarReleases::Nothing && self.account.orders().holds(instrument) {
                         let on_time_until = match price {
-                            NextBarPrice::Open => {
-                                self.on_time_until(instrument, began, time_exchange)
-                            }
+                            NextBarPrice::Open => self.on_time_until(began),
                             // The same whenever the order arrived.
                             NextBarPrice::AdverseExtreme => Timestamp::MAX,
                         };
@@ -4226,7 +4204,8 @@ impl SimulatedVenue {
 
     /// `bar`, observed for `instrument` at `at`, as its resting orders see it: see
     /// [`RestingBar`]. `observed_at` is that instant as the caller gave it, which `at` is later
-    /// than where the venue had moved past it. Asked before the observation replaces what the venue last observed.
+    /// than where the venue had moved past it. Asked before the observation replaces what the venue
+    /// last observed.
     fn resting_bar(
         &mut self,
         instrument: &InstrumentNameExchange,
@@ -4236,14 +4215,36 @@ impl SimulatedVenue {
     ) -> RestingBar {
         let last = self.market.get(instrument);
         let previous = last.map(|last| (last.time_exchange, last.bar));
-        let BarSpan { began, repeats } = span_of(last, bar, at, observed_at);
+        let repeats = repeated_by(last, bar, at, observed_at);
         RestingBar {
             bar,
-            began,
+            began: self.bar_began(instrument, &bar, at, observed_at),
             repeats,
             // Not looked up for a bar that is left out, which nothing asks it of.
             opens_session: repeats.is_none() && self.opens_session(instrument, at, &bar, previous),
         }
+    }
+
+    /// When `bar`, observed for `instrument` at `at`, began, as the orders waiting for it are
+    /// judged, held and resting alike: see [`VenueInstrumentMarket::began`], but no earlier than
+    /// the first session it holds anything from. A daily bar begins at the close before, and an
+    /// order sent overnight is there for all it traded. `None` if nothing says.
+    ///
+    /// `observed_at` is that instant as the caller gave it. Asked before the observation replaces
+    /// what the venue last observed.
+    fn bar_began(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        bar: &MarketBar,
+        at: Timestamp,
+        observed_at: Timestamp,
+    ) -> Option<Timestamp> {
+        let began = match self.market.get(instrument) {
+            Some(last) => last.began(bar, at, observed_at),
+            None => bar.period.and_then(|period| session::bar_start(at, period)),
+        }?;
+        let open = self.first_session_open(instrument, at, Some(began));
+        Some(open.map_or(began, |open| began.max(open)))
     }
 
     /// Adds what `snapshot` and `bar` say `instrument` traded at, at `time_exchange`, to its
@@ -4360,7 +4361,7 @@ impl SimulatedVenue {
         });
         let repeats = observation
             .bar
-            .and_then(|bar| span_of(last, bar, time_exchange, observed_at).repeats);
+            .and_then(|bar| repeated_by(last, bar, time_exchange, observed_at));
         let (trading, resumed_at) = trading_after(
             trading,
             resumed_at,
@@ -4514,26 +4515,14 @@ impl SimulatedVenue {
         }
     }
 
-    /// The last instant an order may have arrived at `instrument` and still trade at the open of a
-    /// bar that `began` then and is observed at `at`: [`next_bar_grace`](Self::next_bar_grace)
-    /// after the bar's trading began.
-    ///
-    /// Its trading begins no earlier than the first session it holds anything from: a daily bar
-    /// begins at the close before, and an order sent overnight is there for its open.
-    fn on_time_until(
-        &mut self,
-        instrument: &InstrumentNameExchange,
-        began: Option<Timestamp>,
-        at: Timestamp,
-    ) -> Timestamp {
+    /// The last instant an order may have arrived and still trade at the open of a bar that
+    /// [`began`](Self::bar_began) then: [`next_bar_grace`](Self::next_bar_grace) after it.
+    fn on_time_until(&self, began: Option<Timestamp>) -> Timestamp {
         let Some(began) = began else {
             // The first bar this venue has seen of the instrument, with no period, as after a
             // restore that brought back a held order. Nothing says the order was late.
             return Timestamp::MAX;
         };
-        let began = self
-            .first_session_open(instrument, at, Some(began))
-            .map_or(began, |open| began.max(open));
         // A grace past the last instant there is makes no order late.
         SignedDuration::try_from(self.next_bar_grace)
             .ok()
@@ -11624,9 +11613,7 @@ fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct RestingBar {
     bar: MarketBar,
-    /// When the bar began: its observation's instant less its [`period`](MarketBar::period), but
-    /// no earlier than the end of a bar of the same timeframe matched just before it. For a bar of
-    /// unknown length, the venue's previous observation of the instrument. `None` if neither says.
+    /// When the bar began: see [`SimulatedVenue::bar_began`].
     began: Option<Timestamp>,
     /// Up to when the trading that the bar repeats went on, where it repeats trading the resting
     /// orders were already matched against, so that it is no evidence for them: see
@@ -11848,7 +11835,7 @@ struct Place {
 /// - **The bar's extreme, under `rule`:** its low for a buy, its high for a sell. Only a bar known
 ///   to have begun at or after the order joined its queue counts: the order did not exist for
 ///   what traded before it, and the order of the prices within the bar is unknown. A bar whose
-///   start is unknown (no period, and no earlier observation) does not count.
+///   start is unknown (no period, and no earlier bar) does not count.
 /// - **The last trade, under `rule`,** on a feed whose snapshot has no book. For an order the bar
 ///   does not count for, this is the bar's close, which traded after the order joined. A book
 ///   that quotes only the order's own side is still a book: its empty far side says that no one

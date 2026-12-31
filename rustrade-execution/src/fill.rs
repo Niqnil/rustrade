@@ -856,6 +856,14 @@ pub enum PostOnlyCrossing {
 /// errs towards fewer fills: live, such an order misses only what traded in the first moments of
 /// the next bar, before it arrived.
 ///
+/// [`NextBarPrice::Open`]'s `# When a bar began` says when that is. So where the instrument has a
+/// session calendar, the next day's bar counts for an order sent on a daily close or overnight, and
+/// without one it does so only for an order there by the close itself. Give the calendar the hours
+/// the bars cover: if a bar holds trading from before its session, as on a feed of extended hours,
+/// an order sent before the open can fill from a price that traded before it was sent. The one
+/// difference is a bar whose beginning nothing says, which is the first one if it states no period:
+/// it counts for no resting order.
+///
 /// # A feed of more than one timeframe
 /// A bar repeats the trades, or the finer bars, that it was built from. So a bar that says its
 /// [`period`](crate::market::MarketBar::period) is left out for resting orders if it began before
