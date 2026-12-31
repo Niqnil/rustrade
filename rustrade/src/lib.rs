@@ -301,9 +301,9 @@ pub enum EngineEvent<
     /// the undo the instant it is injected at as its `effective_time`: the split's own is on
     /// record. `policy` is not used.
     ///
-    /// The record is part of the engine's state, but not of an
-    /// [`EngineCheckpoint`](engine::state::position::EngineCheckpoint): see its
-    /// `# After a split`.
+    /// The record is part of the engine's state, and of an
+    /// [`EngineCheckpoint`](engine::state::position::EngineCheckpoint), so an engine restored from
+    /// one can still undo the split: see its `# After a split`.
     ///
     /// Undo a split before trading on it. The undo is refused, with an
     /// [`EngineOutput::UnsupportedCorporateAction`](engine::EngineOutput::UnsupportedCorporateAction)

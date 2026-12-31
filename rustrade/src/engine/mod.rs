@@ -556,6 +556,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                     return UpdateFromAccountOutput::Checkpoint(Box::new(EngineCheckpoint::new(
                         (**venue).clone(),
                         self.state.position_checkpoints(event.exchange),
+                        self.state.corporate_action_checkpoints(event.exchange),
                     )));
                 }
                 let AccountEventKind::Snapshot(snapshot) = &event.kind else {
@@ -2231,8 +2232,9 @@ pub enum EngineOutput<
     OrderNotAdopted(Box<OrderNotAdopted<ExchangeKey, InstrumentKey>>),
 
     /// A simulated venue's checkpoint reached the engine, and this is the engine's answer: the
-    /// venue's state and the engine's positions on that venue, at the same point in the account
-    /// stream. See [`EngineCheckpoint`] for how to restore both from it.
+    /// venue's state, and the engine's positions and applied corporate actions on that venue, at
+    /// the same point in the account stream. See [`EngineCheckpoint`] for how to restore both from
+    /// it.
     ///
     /// Emitted for the
     /// [`VenueCheckpoint`](rustrade_execution::AccountEventKind::VenueCheckpoint) account event,

@@ -65,8 +65,8 @@ pub mod data;
 pub mod filter;
 
 mod split_undo;
-pub use split_undo::LastSplit;
 pub(crate) use split_undo::SplitUndoPlan;
+pub use split_undo::{CorporateActionsCheckpoint, CorporateActionsRestoreError, LastSplit};
 
 /// Collection of [`InstrumentState`]s indexed by [`InstrumentIndex`].
 ///

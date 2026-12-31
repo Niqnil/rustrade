@@ -21,12 +21,13 @@ use rustrade::{
         process_with_audit,
         state::{
             EngineState,
+            builder::EngineStateBuildError,
             global::DefaultGlobalData,
             instrument::{
-                InstrumentState,
+                CorporateActionsCheckpoint, CorporateActionsRestoreError, InstrumentState,
                 data::{DefaultInstrumentMarketData, InstrumentDataState},
             },
-            position::{OmsMode, Position, SplitRoundingPolicy},
+            position::{EngineCheckpoint, OmsMode, Position, SplitRoundingPolicy},
             trading::TradingState,
         },
     },
@@ -40,7 +41,9 @@ use rustrade_data::{
     subscription::trade::PublicTrade,
 };
 use rustrade_execution::{
-    AccountEvent, AccountEventKind,
+    AccountEvent, AccountEventKind, AccountSnapshot,
+    client::mock::{MockExecutionConfig, VenueLatency},
+    exchange::mock::SimulatedVenue,
     order::{
         Order, OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
@@ -102,9 +105,10 @@ impl Pair {
         Self::with_mode(OmsMode::Netting)
     }
 
-    fn with_mode(mode: OmsMode) -> Self {
+    /// The call and the equity, as listed before any split.
+    fn instruments() -> IndexedInstruments {
         let pair = || Underlying::new("spy", "usd");
-        let instruments = IndexedInstruments::builder()
+        IndexedInstruments::builder()
             .add_instrument(Instrument::new(
                 ExchangeId::Mock,
                 "a_call",
@@ -129,7 +133,11 @@ impl Pair {
                 pair(),
                 None,
             ))
-            .build();
+            .build()
+    }
+
+    fn with_mode(mode: OmsMode) -> Self {
+        let instruments = Self::instruments();
         let state = EngineState::builder(&instruments, DefaultGlobalData, |_| {
             DefaultInstrumentMarketData::default()
         })
@@ -138,6 +146,41 @@ impl Pair {
         .trading_state(TradingState::Disabled)
         .build();
         Self::from_state(state)
+    }
+
+    /// A new engine of the instruments as listed, given the engine half of `checkpoint`.
+    fn restored(checkpoint: EngineCheckpoint) -> Self {
+        let state = EngineState::builder(&Self::instruments(), DefaultGlobalData, |_| {
+            DefaultInstrumentMarketData::default()
+        })
+        .time_engine_start(at(0))
+        .trading_state(TradingState::Disabled)
+        .restored_positions(checkpoint.positions)
+        .restored_corporate_actions(checkpoint.corporate_actions)
+        .build();
+        Self::from_state(state)
+    }
+
+    /// The checkpoint the engine answers a venue's with, written out and read back.
+    fn checkpoint(&mut self) -> EngineCheckpoint {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Mock,
+            AccountSnapshot {
+                exchange: ExchangeId::Mock,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        let venue = SimulatedVenue::new(&config, Default::default()).checkpoint();
+        let outputs = self.process(account(AccountEventKind::VenueCheckpoint(Box::new(venue))));
+        let [EngineOutput::Checkpoint(checkpoint)] = &outputs[..] else {
+            panic!("a checkpoint is answered with one: {outputs:?}");
+        };
+        let json = serde_json::to_string(checkpoint).unwrap();
+        let read = serde_json::from_str(&json).unwrap();
+        assert_eq!(**checkpoint, read);
+        read
     }
 
     fn from_state(state: State) -> Self {
@@ -696,4 +739,202 @@ fn a_restored_state_undoes_a_split_only_with_its_record() {
     assert_eq!(whole.held(EQUITY).unwrap().0, dec!(11));
 
     restored(true).refused("undo", "wrong", Reason::SplitNotLast);
+}
+
+/// Restored from a checkpoint taken after a split, an engine built with the instruments as listed
+/// holds the strike the split left, and skips the split when it is delivered again.
+#[test]
+fn an_engine_restored_after_a_split_has_its_strike_and_applies_it_once() {
+    let mut saved = holding();
+    saved.process(split(10, "s", dec!(2)));
+    let held = [CALL, EQUITY].map(|key| saved.held(key).unwrap());
+
+    let mut restored = Pair::restored(saved.checkpoint());
+
+    assert_eq!(restored.strike(), dec!(119));
+    assert_eq!([CALL, EQUITY].map(|key| restored.held(key).unwrap()), held);
+    for key in [CALL, EQUITY] {
+        assert_eq!(
+            restored.state(key).corporate_actions_processed,
+            saved.state(key).corporate_actions_processed
+        );
+    }
+
+    let outputs = restored.process(split(10, "s", dec!(2)));
+
+    assert!(
+        matches!(
+            &outputs[..],
+            [EngineOutput::CorporateActionAlreadyProcessed { .. }]
+        ),
+        "{outputs:?}"
+    );
+    assert_eq!(restored.strike(), dec!(119));
+    assert_eq!([CALL, EQUITY].map(|key| restored.held(key).unwrap()), held);
+}
+
+/// A restored engine undoes the last split as the one that saved it would. It keeps the prices it
+/// was given since the restore, having none from before the split, and leaves an order as the venue
+/// reported it. A checkpoint taken after the undo holds no split to undo again.
+#[test]
+fn a_restored_engine_undoes_the_last_split() {
+    let mut saved = holding();
+    let before = [CALL, EQUITY].map(|key| saved.held(key).unwrap());
+    saved.process(split(10, "wrong", dec!(3)));
+
+    let mut restored = Pair::restored(saved.checkpoint());
+    restored.process(order(11, EQUITY, "shares", dec!(33), dec!(21), dec!(6)));
+    restored.process(price(12, EQUITY, dec!(100)));
+    let outputs = restored.process(undo(20, "undo", "wrong"));
+
+    assert_eq!(
+        outputs,
+        [EngineOutput::SplitUndone {
+            instrument: EQUITY,
+            id: "wrong".into(),
+            ratio: SplitRatio::new(dec!(3)).unwrap(),
+            options: vec![CALL],
+        }]
+    );
+    assert_eq!(restored.strike(), STRIKE);
+    assert_eq!(
+        [CALL, EQUITY].map(|key| restored.held(key).unwrap()),
+        before
+    );
+    assert_eq!(restored.state(EQUITY).data.price(), Some(dec!(100)));
+    assert_eq!(restored.state(CALL).data.price(), None);
+    assert_eq!(
+        restored.order(EQUITY, "shares"),
+        (Some(dec!(33)), dec!(21), dec!(6))
+    );
+
+    let mut again = Pair::restored(restored.checkpoint());
+    assert_eq!(again.strike(), STRIKE);
+    again.refused("again", "wrong", Reason::SplitNotLast);
+}
+
+/// What stops a split being undone is saved with it: a fill since, whether it came before the
+/// checkpoint or after the restore, and a fraction taken off a position.
+#[test]
+fn a_restored_engine_refuses_an_undo_the_saved_one_would() {
+    let sold = |hours| fill(hours, CALL, Side::Sell, dec!(1), dec!(7));
+    let mut saved = holding();
+    saved.process(split(10, "wrong", dec!(3)));
+    let untraded = saved.checkpoint();
+    // Bought back, so the position is again what the split left and only the record tells.
+    saved.process(sold(11));
+    saved.process(fill(12, CALL, Side::Buy, dec!(1), dec!(7)));
+    Pair::restored(saved.checkpoint()).refused("undo", "wrong", Reason::TradedSinceSplit);
+
+    let mut restored = Pair::restored(untraded);
+    restored.process(sold(11));
+    restored.refused("undo", "wrong", Reason::TradedSinceSplit);
+
+    let mut disposed = Pair::new();
+    disposed.process(price(1, EQUITY, dec!(100)));
+    disposed.process(fill(2, EQUITY, Side::Buy, dec!(11), dec!(100)));
+    disposed.process(split(10, "wrong", dec!(0.1)));
+    Pair::restored(disposed.checkpoint()).refused("undo", "wrong", Reason::SplitDisposedFraction);
+}
+
+/// An engine that applied no action saves none. A checkpoint written before they were saved reads
+/// as holding none, so the engine has the listed strike and applies the split again.
+#[test]
+fn a_checkpoint_without_corporate_actions_restores_none() {
+    assert_eq!(holding().checkpoint().corporate_actions, []);
+
+    let mut saved = holding();
+    saved.process(split(10, "s", dec!(2)));
+    let mut older = serde_json::to_value(saved.checkpoint()).unwrap();
+    let actions = older.as_object_mut().unwrap().remove("corporate_actions");
+    assert_eq!(actions.unwrap().as_array().unwrap().len(), 2);
+
+    let mut restored = Pair::restored(serde_json::from_value(older).unwrap());
+
+    assert_eq!(restored.strike(), STRIKE);
+    restored.process(split(10, "s", dec!(2)));
+    assert_eq!(restored.held(EQUITY).unwrap().0, dec!(44));
+}
+
+/// The actions are listed in instrument order, with what each holds readable, and those that do
+/// not fit the instruments the engine is built with are refused.
+#[test]
+fn restored_corporate_actions_must_fit_the_instruments() {
+    let mut saved = holding();
+    saved.process(split(10, "s", dec!(2)));
+    saved.process(split(11, "r", dec!(2)));
+    let actions = saved.checkpoint().corporate_actions;
+    let listed = actions
+        .iter()
+        .map(|saved| {
+            let name = saved.instrument().name().as_str();
+            (name, saved.applied().to_vec(), saved.strike())
+        })
+        .collect::<Vec<_>>();
+    let ids = vec!["r".into(), "s".into()];
+    assert_eq!(
+        listed,
+        [
+            ("a_call", ids.clone(), Some(dec!(59.5))),
+            ("spy", ids, None)
+        ]
+    );
+    assert_eq!(
+        saved
+            .engine
+            .state
+            .corporate_action_checkpoints(ExchangeIndex(1)),
+        []
+    );
+
+    let build = |actions| {
+        EngineState::builder(&Pair::instruments(), DefaultGlobalData, |_| {
+            DefaultInstrumentMarketData::default()
+        })
+        .restored_corporate_actions(actions)
+        .try_build::<DefaultInstrumentMarketData>()
+        .map(|_| ())
+    };
+    let [call, equity] = &actions[..] else {
+        panic!("one for each instrument: {actions:?}");
+    };
+    let edited = |saved: &CorporateActionsCheckpoint, edit: fn(&mut serde_json::Value)| {
+        let mut json = serde_json::to_value(saved).unwrap();
+        edit(&mut json);
+        serde_json::from_value::<CorporateActionsCheckpoint>(json).unwrap()
+    };
+    let refused = |error| Err(EngineStateBuildError::CorporateActions(error));
+    let name = |saved: &CorporateActionsCheckpoint| saved.instrument().clone();
+
+    assert_eq!(build(actions.clone()), Ok(()));
+    assert_eq!(
+        build(vec![equity.clone(), equity.clone()]),
+        refused(CorporateActionsRestoreError::DuplicateInstrument(name(
+            equity
+        )))
+    );
+    let unknown = edited(equity, |json| json["instrument"] = "qqq".into());
+    assert_eq!(
+        build(vec![unknown.clone()]),
+        refused(CorporateActionsRestoreError::UnknownInstrument(name(
+            &unknown
+        )))
+    );
+    // Each strike by itself: the current one, and the one the last split changed.
+    for (saved, edit) in [
+        (
+            call,
+            (|json| json["strike"] = serde_json::Value::Null) as fn(&mut serde_json::Value),
+        ),
+        (call, |json| {
+            json["last_split"]["strike"] = serde_json::Value::Null
+        }),
+        (equity, |json| json["strike"] = "5".into()),
+        (equity, |json| json["last_split"]["strike"] = "5".into()),
+    ] {
+        assert_eq!(
+            build(vec![edited(saved, edit)]),
+            refused(CorporateActionsRestoreError::StrikeMismatch(name(saved)))
+        );
+    }
 }

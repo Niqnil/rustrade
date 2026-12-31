@@ -402,8 +402,10 @@ impl PaperOptions {
     /// the venue that took it stopped, rather than starting from the configuration's
     /// `initial_state`.
     ///
-    /// Restore the `Engine`'s positions from the same checkpoint, with
-    /// [`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions),
+    /// Restore the `Engine`'s half from the same checkpoint, with
+    /// [`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions)
+    /// and
+    /// [`EngineStateBuilder::restored_corporate_actions`](crate::engine::state::builder::EngineStateBuilder::restored_corporate_actions),
     /// so the two agree. The venue is given the same configuration and [`venue`](Self::venue)
     /// models as before: the checkpoint holds state, not configuration. See
     /// [`SimulatedVenueSnapshot`](rustrade_execution::exchange::mock::venue::SimulatedVenueSnapshot)

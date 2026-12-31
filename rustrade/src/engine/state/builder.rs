@@ -3,7 +3,10 @@ use crate::{
         EngineState,
         asset::generate_empty_indexed_asset_states,
         connectivity::generate_empty_indexed_connectivity_states,
-        instrument::{ExpiryHandling, generate_indexed_instrument_states},
+        instrument::{
+            CorporateActionsCheckpoint, CorporateActionsRestoreError, ExpiryHandling,
+            generate_indexed_instrument_states,
+        },
         order::Orders,
         position::{OmsMode, PositionCheckpoint, PositionManager, PositionSeed, PositionSeedError},
         trading::TradingState,
@@ -54,6 +57,12 @@ pub enum EngineStateBuildError {
     /// [`IndexedInstruments`] trades on, so the setting would reach no instrument.
     #[error("expiry handling set for {0}, an exchange none of the instruments trades on")]
     UnknownExpiryExchange(ExchangeId),
+
+    /// A [`CorporateActionsCheckpoint`] given to
+    /// [`EngineStateBuilder::restored_corporate_actions`] was invalid: see
+    /// [`CorporateActionsRestoreError`].
+    #[error(transparent)]
+    CorporateActions(#[from] CorporateActionsRestoreError),
 }
 
 /// Builder utility for an [`EngineState`] instance.
@@ -84,6 +93,9 @@ pub struct EngineStateBuilder<'a, GlobalData, FnInstrumentData> {
     /// Positions to place in the built state exactly as a checkpoint saved them — see
     /// [`EngineStateBuilder::restored_positions`].
     restored_positions: Vec<PositionCheckpoint>,
+    /// Corporate actions to put back on their instruments — see
+    /// [`EngineStateBuilder::restored_corporate_actions`].
+    restored_corporate_actions: Vec<CorporateActionsCheckpoint>,
     /// [`ExpiryHandling`] per exchange — see [`EngineStateBuilder::expiry_handling`]. An exchange
     /// not named keeps the default, [`ExpiryHandling::Engine`] with
     /// [`LongOptionExpiry::Exercise`](crate::engine::state::instrument::LongOptionExpiry::Exercise).
@@ -115,6 +127,7 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             execution_venues: None,
             positions: Vec::new(),
             restored_positions: Vec::new(),
+            restored_corporate_actions: Vec::new(),
             expiry_handling: FnvHashMap::default(),
         }
     }
@@ -292,13 +305,40 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         self
     }
 
+    /// Optionally provide the corporate actions an earlier engine applied, exactly as an
+    /// [`EngineCheckpoint`](crate::engine::state::position::EngineCheckpoint) saved them, to
+    /// restore an engine to that checkpoint. Pass them whenever
+    /// [`restored_positions`](Self::restored_positions) are passed: the positions are on the scale
+    /// the actions left them.
+    ///
+    /// For each instrument named, the built engine:
+    /// - skips an action delivered again under an id it had applied;
+    /// - gives an option the strike it had, whatever strike the [`IndexedInstruments`] list it
+    ///   with. The `instrument_data_init` function is still given the listed one;
+    /// - can undo the last split, on the same terms as the engine that saved it. What
+    ///   `instrument_data_init` returns stands for the instrument's data from before the split, as
+    ///   the checkpoint holds none. So a state that keeps positions of its own, and is restored
+    ///   here with them as they were after the split, does not get back those from before it.
+    ///
+    /// Validated by [`Self::try_build`]: an instrument the builder was not given, one named twice,
+    /// or one now listed as an option and then not, or the other way round, is refused. Repeated
+    /// calls append.
+    pub fn restored_corporate_actions<Iter>(mut self, actions: Iter) -> Self
+    where
+        Iter: IntoIterator<Item = CorporateActionsCheckpoint>,
+    {
+        self.restored_corporate_actions.extend(actions);
+        self
+    }
+
     /// Use the builder data to generate the associated [`EngineState`].
     ///
     /// If optional data is not provided (eg/ Balances), default values are used (eg/ zero Balance).
     ///
     /// # Panics
     /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or a [`PositionCheckpoint`]
-    /// provided via [`Self::restored_positions`] is invalid, if [`Self::balances`] names an
+    /// provided via [`Self::restored_positions`] is invalid, if a [`CorporateActionsCheckpoint`]
+    /// provided via [`Self::restored_corporate_actions`] is, if [`Self::balances`] names an
     /// exchange asset the [`IndexedInstruments`] do not index, or if [`Self::expiry_handling`]
     /// names an exchange none of them trades on — see [`Self::try_build`], which returns those as
     /// an [`EngineStateBuildError`] instead.
@@ -314,8 +354,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`], balance or expiry handling
-    /// instead of panicking.
+    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`] or
+    /// [`CorporateActionsCheckpoint`], balance or expiry handling instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
     /// non-positive quantity, targets a slot another seed already filled, names a slot that
@@ -330,9 +370,12 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// [`EngineStateBuildError::UnknownExpiryExchange`] if it names an exchange none of them
     /// trades on.
     ///
+    /// Restored corporate actions are rejected as [`EngineStateBuildError::CorporateActions`]: see
+    /// [`Self::restored_corporate_actions`].
+    ///
     /// Only the first fault found is reported. Balances are checked first, then expiry handling,
-    /// then positions; among several faulty balances, or several unknown expiry exchanges, which
-    /// one is reported is unspecified.
+    /// then positions, then corporate actions; among several faulty balances, or several unknown
+    /// expiry exchanges, which one is reported is unspecified.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
@@ -358,6 +401,7 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             execution_venues,
             positions,
             restored_positions,
+            restored_corporate_actions,
             expiry_handling,
         } = self;
 
@@ -409,7 +453,7 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             time_engine_start,
             move || PositionManager::new(oms_mode),
             Orders::default,
-            instrument_data_init,
+            &instrument_data_init,
         );
 
         // Apply each exchange's ExpiryHandling to its instruments
@@ -446,6 +490,28 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
                     instrument: restored.instrument().clone(),
                 })?;
             restored.restore_into(&mut state.position, state.key, exchange, &assets)?;
+        }
+
+        // Put back the corporate actions, which the restored positions are on the scale of
+        for restored in restored_corporate_actions {
+            let Some((state, listed)) =
+                instruments
+                    .0
+                    .get_mut(restored.instrument())
+                    .and_then(|state| {
+                        let listed = indexed_instruments
+                            .instruments()
+                            .iter()
+                            .find(|listed| listed.key == state.key)?;
+                        Some((state, listed))
+                    })
+            else {
+                return Err(CorporateActionsRestoreError::UnknownInstrument(
+                    restored.instrument().clone(),
+                )
+                .into());
+            };
+            restored.restore_into(state, || instrument_data_init(listed))?;
         }
 
         Ok(EngineState {

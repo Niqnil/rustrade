@@ -9216,7 +9216,8 @@ fn test_venue_checkpoint_is_answered_with_the_engine_positions() {
         outputs,
         vec![EngineOutput::Checkpoint(Box::new(EngineCheckpoint::new(
             venue_checkpoint,
-            positions
+            positions,
+            vec![]
         )))]
     );
     assert_eq!(engine.state, before);

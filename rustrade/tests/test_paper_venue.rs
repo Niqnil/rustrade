@@ -19,10 +19,14 @@ use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
+    EngineEvent,
     engine::{
         clock::{EngineClock, TokioClock},
         execution_tx::ExecutionTxMap,
-        state::position::EngineCheckpoint,
+        state::{
+            EngineState, global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
+            position::EngineCheckpoint,
+        },
     },
     execution::{
         Execution,
@@ -31,7 +35,10 @@ use rustrade::{
         request::ExecutionRequest,
         sim::VenueMarketUpdate,
     },
+    risk::DefaultRiskManager,
     shutdown::AsyncShutdown,
+    strategy::DefaultStrategy,
+    system::builder::{SystemArgs, SystemBuilder},
 };
 use rustrade_data::{
     books::Level,
@@ -715,7 +722,7 @@ async fn a_paper_venue_restored_from_its_checkpoint_carries_on_where_it_stopped(
         .find_map(|event| btc_balance(event, btc))
         .unwrap();
     assert_eq!(btc_before.margin.unwrap().borrowed, dec!(5));
-    let checkpoint = EngineCheckpoint::new((**checkpoint).clone(), vec![]);
+    let checkpoint = EngineCheckpoint::new((**checkpoint).clone(), vec![], vec![]);
 
     // The process restarts later, on a fresh clock.
     let (build, venue, _market_tx) = paper_build_with(
@@ -736,12 +743,57 @@ async fn a_paper_venue_restored_from_its_checkpoint_carries_on_where_it_stopped(
     assert_eq!(venue.checkpoint().await.unwrap(), 2);
 }
 
+/// A system built with a restored paper venue gives its engine the checkpoint's corporate actions,
+/// as it does the positions.
+#[tokio::test(start_paused = true)]
+async fn a_system_restores_the_corporate_actions_of_a_paper_venue_s_checkpoint() {
+    let instruments = instruments();
+    let btc = &instruments.instruments()[0].value.name_internal;
+    let mut venue = backtest_venue(&config()).1;
+    let mut json =
+        serde_json::to_value(EngineCheckpoint::new(venue.checkpoint(), vec![], vec![])).unwrap();
+    json["corporate_actions"] = serde_json::json!([
+        { "instrument": btc, "applied": ["split"], "strike": null, "last_split": null }
+    ]);
+    let checkpoint = serde_json::from_value::<EngineCheckpoint>(json).unwrap();
+    let (_market_tx, market_rx) = futures::channel::mpsc::unbounded::<
+        reconnect::Event<ExchangeId, MarketEvent<InstrumentIndex, DataKind>>,
+    >();
+    let (tap, feed) = PaperMarketFeed::tap(market_rx);
+    type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
+
+    let system = SystemBuilder::new(SystemArgs::new(
+        &instruments,
+        vec![],
+        TokioClock::starting_at(start()),
+        DefaultStrategy::<State>::default(),
+        DefaultRiskManager::<State>::default(),
+        tap,
+        DefaultGlobalData,
+        |_| DefaultInstrumentMarketData::default(),
+    ))
+    .paper_venue(
+        config(),
+        PaperOptions::default().with_checkpoint(checkpoint),
+        &feed,
+    )
+    .build::<EngineEvent, _>()
+    .unwrap();
+
+    let state = system
+        .engine
+        .state
+        .instruments
+        .instrument_index(&InstrumentIndex(0));
+    assert!(state.corporate_actions_processed.contains("split"));
+}
+
 /// A checkpoint of another exchange, or whose halves hold different positions, fails the build.
 #[tokio::test(start_paused = true)]
 async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
     let instruments = instruments();
     let mut venue = backtest_venue(&margin_config()).1;
-    let checkpoint = EngineCheckpoint::new(venue.checkpoint(), vec![]);
+    let checkpoint = EngineCheckpoint::new(venue.checkpoint(), vec![], vec![]);
     let (_market_tx, market_rx) = futures::channel::mpsc::unbounded::<
         reconnect::Event<ExchangeId, MarketEvent<InstrumentIndex, DataKind>>,
     >();
