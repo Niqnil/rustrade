@@ -484,8 +484,8 @@ pub enum VenueOptionsPolicy {
 ///   estimating fill rates against other participants.
 /// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
 /// - On a feed of bars, an order sent on a bar's close reaches the venue after the next bar began,
-///   where that one begins at that close, as within a session or around the clock. So that bar's low
-///   and high do not count for it if it rests: see [`RestingFill`]'s "Which bars count for an
+///   where that one begins at that close, as within a session or around the clock. So that bar's
+///   low and high do not count for it if it rests: see [`RestingFill`]'s "Which bars count for an
 ///   order".
 /// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
 ///   with no delay; data replayed at the times it was recorded as received already carries the
