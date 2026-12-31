@@ -353,18 +353,56 @@ fn the_first_bar_counts_for_no_order_on_its_extreme_if_it_is_of_unknown_length()
     }
 }
 
-/// Such as one that corrects it. It began no later than the last one did, not where that one ended.
+/// Such as one that corrects it. It began where the last one did, not where that one ended, however
+/// late it comes.
 #[test]
-fn a_second_bar_at_the_instant_of_the_last_does_not_count_for_an_order_sent_during_it() {
-    for bar in [minute_bar, bar_of_unknown_length] {
+fn a_second_bar_at_the_instant_of_the_last_counts_for_the_orders_that_one_did() {
+    type Bar = fn(&str, &str, &str, &str) -> MarketObservation;
+    for (bar, late) in [
+        (minute_bar as Bar, false),
+        (bar_of_unknown_length, false),
+        (bar_of_unknown_length, true),
+    ] {
+        for (sent, counts) in [(0, true), (30, false)] {
+            let mut venue = venue_under(RestingFill::TradeThrough);
+            assert!(observe(&mut venue, bar("100", "100", "100", "100"), time(0)).is_empty());
+            advance(&mut venue, time(sent));
+            order(&mut venue, "buy", Side::Buy, "95");
+            assert!(observe(&mut venue, bar("100", "101", "96", "100"), time(60)).is_empty());
+            if late {
+                advance(&mut venue, time(90));
+            }
+            // Twice, as a feed may correct a bar more than once.
+            assert!(observe(&mut venue, bar("100", "101", "95.5", "100"), time(60)).is_empty());
+            assert_eq!(
+                observe(&mut venue, bar("100", "101", "94", "100"), time(60)),
+                if counts { filled("buy", "95") } else { vec![] },
+                "sent at {sent}, late: {late}"
+            );
+        }
+    }
+}
+
+/// A bar labelled from inside the bar before it began where that one ended, and so did its
+/// correction.
+#[test]
+fn a_correction_of_a_bar_cut_short_begins_where_the_bar_before_it_ended() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    for (sent, counts) in [(60 * 60, true), (60 * 60 + 1, false)] {
         let mut venue = venue_under(RestingFill::TradeThrough);
-        assert!(observe(&mut venue, bar("100", "100", "100", "100"), time(0)).is_empty());
-        advance(&mut venue, time(30));
+        let first = bar_lasting(HOUR, ["100", "100", "100", "100"]);
+        assert!(observe(&mut venue, first, time(60 * 60)).is_empty());
+        advance(&mut venue, time(sent));
         order(&mut venue, "buy", Side::Buy, "95");
-        assert!(observe(&mut venue, bar("100", "101", "96", "100"), time(60)).is_empty());
-        assert!(
-            observe(&mut venue, bar("100", "101", "94", "100"), time(60)).is_empty(),
-            "the low may have traded before the order arrived"
+        // Half an hour later, labelled an hour.
+        let end = time(90 * 60);
+        let short = bar_lasting(HOUR, ["100", "101", "96", "100"]);
+        assert!(observe(&mut venue, short, end).is_empty());
+        let corrected = bar_lasting(HOUR, ["100", "101", "94", "100"]);
+        assert_eq!(
+            observe(&mut venue, corrected, end),
+            if counts { filled("buy", "95") } else { vec![] },
+            "sent at {sent}"
         );
     }
 }

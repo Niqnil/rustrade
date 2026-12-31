@@ -255,6 +255,23 @@ fn observed_since(open: Timestamp, at: Timestamp, bar: Option<&MarketBar>) -> bo
     }
 }
 
+/// Whether a bar is the first observation of a session, so that its open is that session's first
+/// trade: `previous`, the instant and bar the venue last observed of the instrument, if any, holds
+/// nothing from the session that opened at `first_open`, the first the bar holds anything from.
+///
+/// `first_open` is [`first_session_open`](SimulatedVenue::first_session_open) for the bar as its
+/// period labels it, wherever the bar before it ended. A bar that began before the open and ends in
+/// the session holds it, and its open, which traded before the session, is taken as the session's
+/// first trade.
+pub(super) fn opens_session(
+    first_open: Option<Timestamp>,
+    previous: Option<(Timestamp, Option<MarketBar>)>,
+) -> bool {
+    first_open.is_some_and(|open| {
+        !previous.is_some_and(|(time, bar)| observed_since(open, time, bar.as_ref()))
+    })
+}
+
 impl SimulatedVenue {
     /// The session rule `instrument` trades under: its own from
     /// [`MockExecutionConfig::session_overrides`](crate::client::mock::MockExecutionConfig::session_overrides),
@@ -300,42 +317,18 @@ impl SimulatedVenue {
         }
     }
 
-    /// Whether `bar`, observed for `instrument` at `at`, is the first observation of a session of
-    /// the instrument's calendar, so that its open is that session's first trade: the first
-    /// session the bar holds anything from is one `previous`, the instant and bar the venue last
-    /// observed of the instrument, if any, holds nothing from.
+    /// When the first session of `instrument`'s calendar that a bar from `start` to `at` holds
+    /// anything from opened. `None` where it holds none, for an instrument trading around the clock,
+    /// which has no sessions to open, and, with a warning the first time for the instrument, when
+    /// its calendar cannot place `at`.
     ///
-    /// A bar of known length holds the sessions its span `(at - period, at]` overlaps, as a daily
-    /// bar stamped at midnight holds its day's, and one stamped mid-session the end of the day
-    /// before's as well. A bar of unknown or zero length holds the session open at `at`, if any.
-    /// One of known length stamped at the open ends there, and holds nothing from it.
+    /// A bar of known length holds the sessions its span `(start, at]` overlaps, as a daily bar
+    /// stamped at midnight holds its day's, and one stamped mid-session the end of the day before's
+    /// as well. A bar of unknown or zero length holds the session open at `at`, if any. One of known
+    /// length stamped at the open ends there, and holds nothing from it.
     ///
-    /// A bar that began before the open and ends in the session holds it, and its open, which
-    /// traded before the session, is taken as the session's first trade.
-    ///
-    /// `false` for an instrument trading around the clock, which has no sessions to open, and,
-    /// with a warning the first time for the instrument, when its calendar cannot place `at`.
     /// Read whatever the [`ClosedSessionPolicy`], since a calendar's sessions open under every
     /// policy.
-    pub(super) fn opens_session(
-        &mut self,
-        instrument: &InstrumentNameExchange,
-        at: Timestamp,
-        bar: &MarketBar,
-        previous: Option<(Timestamp, Option<MarketBar>)>,
-    ) -> bool {
-        // A bar of no length begins at `at`, and so holds no session but the one open there.
-        let start = bar.period.and_then(|period| bar_start(at, period));
-        self.first_session_open(instrument, at, start)
-            .is_some_and(|open| {
-                !previous.is_some_and(|(time, bar)| observed_since(open, time, bar.as_ref()))
-            })
-    }
-
-    /// When the first session of `instrument`'s calendar that a bar from `start` to `at` holds
-    /// anything from opened: see [`opens_session`](Self::opens_session). For a bar whose `start` is
-    /// not known, the session open at `at`. `None` where it holds none, or there is no calendar to
-    /// say.
     pub(super) fn first_session_open(
         &mut self,
         instrument: &InstrumentNameExchange,

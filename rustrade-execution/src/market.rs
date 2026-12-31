@@ -186,7 +186,8 @@ impl MarketSnapshot {
 /// For both, a bar with no period is taken to have begun where the instrument's last bar ended,
 /// whatever was observed between them, which is exact for a feed of contiguous bars and nothing
 /// else. Nothing says when the instrument's first bar began if it has no period: its low and high
-/// count for no resting order. Any bar begins no earlier than the first session it holds anything
+/// count for no resting order. A second bar at the instant of the last one, such as a correction,
+/// began where that one did. Any bar begins no earlier than the first session it holds anything
 /// from, where the instrument has a calendar.
 ///
 /// It also tells apart bars of different timeframes of one instrument, so that a venue fed more
