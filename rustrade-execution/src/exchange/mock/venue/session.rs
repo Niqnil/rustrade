@@ -318,14 +318,14 @@ impl SimulatedVenue {
     }
 
     /// When the first session of `instrument`'s calendar that a bar from `start` to `at` holds
-    /// anything from opened. `None` where it holds none, for an instrument trading around the clock,
-    /// which has no sessions to open, and, with a warning the first time for the instrument, when
-    /// its calendar cannot place `at`.
+    /// anything from opened. `None` where it holds none, for an instrument trading around the
+    /// clock, which has no sessions to open, and, with a warning the first time for the instrument,
+    /// when its calendar cannot place `at`.
     ///
     /// A bar of known length holds the sessions its span `(start, at]` overlaps, as a daily bar
     /// stamped at midnight holds its day's, and one stamped mid-session the end of the day before's
-    /// as well. A bar of unknown or zero length holds the session open at `at`, if any. One of known
-    /// length stamped at the open ends there, and holds nothing from it.
+    /// as well. A bar of unknown or zero length holds the session open at `at`, if any. One of
+    /// known length stamped at the open ends there, and holds nothing from it.
     ///
     /// Read whatever the [`ClosedSessionPolicy`], since a calendar's sessions open under every
     /// policy.

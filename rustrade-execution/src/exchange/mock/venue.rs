@@ -296,8 +296,8 @@ pub struct VenueInstrumentMarket {
     /// dropped for its prices leaves in place.
     last_bar: Option<BarEnd>,
 
-    /// The last bar observed at another instant than [`last_bar`](Self::last_bar). It says when that
-    /// one began, and so when a second bar at the same instant, such as a correction, did.
+    /// The last bar observed at another instant than [`last_bar`](Self::last_bar). It says when
+    /// that one began, and so when a second bar at the same instant, such as a correction, did.
     bar_before: Option<BarEnd>,
 }
 
