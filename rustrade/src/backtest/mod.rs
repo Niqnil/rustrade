@@ -429,6 +429,10 @@ where
 /// several orders runs ahead of the data, so it is reported instead of being run. See
 /// [`SimRunner`].
 ///
+/// Returns [`RustradeError::CorporateActionRefused`] when a simulated venue refuses a split the
+/// engine would have applied, such as a reverse split while the account holds an option on the
+/// equity. The two would go on with different share counts, so there is no result.
+///
 /// Returns [`RustradeError::VenueFeed`] when a [venue feed](BacktestArgsConstant::with_venue_feed)
 /// is not in time order, when none of it reached a venue, or when the market data has a bar with no
 /// period on an instrument it covers. An error the feed itself yields is returned as it is. In each

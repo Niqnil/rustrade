@@ -33,7 +33,9 @@ use rustrade_instrument::{
     },
 };
 use rustrade_integration::collection::snapshot::Snapshot;
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use thiserror::Error;
 use tracing::warn;
 
 /// Response type of [`SimulatedVenue::apply_corporate_action`].
@@ -58,14 +60,19 @@ pub enum CorporateActionResponse {
 ///
 /// `#[non_exhaustive]`, so a reason can be added without breaking a caller.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, Error,
+)]
 pub enum CorporateActionRefusal {
     /// The venue does not trade the instrument.
+    #[error("the venue does not trade the instrument")]
     UnknownInstrument,
     /// The instrument is not the deliverable equity: see
     /// [`InstrumentKind::is_split_eligible`](rustrade_instrument::instrument::kind::InstrumentKind::is_split_eligible).
+    #[error("the instrument is not the deliverable equity")]
     InstrumentKindNotSupported,
     /// The venue does not model this kind of action.
+    #[error("the venue does not model this kind of action")]
     KindNotSupported,
     /// The venue lists another split-eligible instrument on the same pair. A split of either would
     /// adjust the options on that pair, and nothing says which of the two those are written on.
@@ -74,14 +81,20 @@ pub enum CorporateActionRefusal {
     ///
     /// Applying the action again does not help, as a venue's instruments are fixed when it is
     /// built. Build it with one split-eligible instrument for each pair.
+    #[error(
+        "the venue lists another equity on the same pair, so nothing says which one the \
+         pair's options are written on"
+    )]
     AmbiguousSplitTarget,
     /// An order on another instrument holds the equity, as a sell of it against another quote
     /// asset does. The venue would have to restate that order's hold with the split, which it
     /// does not model. Cancel the order, then apply the action again.
+    #[error("an order on another instrument holds the equity")]
     HeldByAnotherInstrument,
     /// Under [`SplitRoundingPolicy::Floor`], the split leaves fractional what the account owes of
     /// the equity, or a holding below zero. How a whole-share broker settles a fractional short is
     /// not modelled.
+    #[error("under Floor, the split leaves a short or a loan of the equity fractional")]
     FractionalShortUnderFloor,
     /// Under [`SplitRoundingPolicy::Floor`], the split leaves a fractional share to pay out as
     /// cash in lieu, and the venue holds no market for the equity to price it at. Feed the venue
@@ -89,8 +102,13 @@ pub enum CorporateActionRefusal {
     /// again. A [`RequestPriced`](super::VenueRegime::RequestPriced) venue is fed
     /// no market, so it applies such a split only under
     /// [`Fractional`](SplitRoundingPolicy::Fractional), or for a holding the split leaves whole.
+    #[error(
+        "under Floor, the split leaves cash in lieu to pay and the venue holds no market to \
+         price it"
+    )]
     NoPriceForCashInLieu,
     /// A holding or a price the split restates does not fit a [`Decimal`].
+    #[error("a restated holding or price overflows")]
     Overflow,
     /// A [non-standard](SplitAdjustmentKind::NonStandard) split (a reverse split, or a forward
     /// split by a ratio that is not a whole number), while the account holds a position in, or
@@ -98,12 +116,14 @@ pub enum CorporateActionRefusal {
     /// delivers rather than its strike and contract count, and listed options then trade under a
     /// new symbol, closing only. The venue does not model that. Close the positions and cancel
     /// the orders, then apply the action again.
+    #[error("a non-standard split would change what the account's options on the equity deliver")]
     OptionExposureAtNonStandardSplit,
     /// A [standard](SplitAdjustmentKind::Standard) split restates a short put the account holds,
     /// and the collateral its restated strike and position call for exceeds what it holds by more
     /// than the account has free of the quote asset. Dividing the strike exactly can round the
     /// collateral up by a step of the last decimal place. Free some of the quote asset, then
     /// apply the action again.
+    #[error("a restated short put calls for more collateral than the account has free")]
     OptionCollateralShortfall,
 }
 
@@ -301,44 +321,13 @@ impl SimulatedVenue {
         kind: &CorporateActionKind,
         reason: CorporateActionRefusal,
     ) -> CorporateActionResponse {
-        let why = match reason {
-            CorporateActionRefusal::UnknownInstrument => "the venue does not trade the instrument",
-            CorporateActionRefusal::InstrumentKindNotSupported => {
-                "the instrument is not the deliverable equity"
-            }
-            CorporateActionRefusal::KindNotSupported => {
-                "the venue does not model this kind of action"
-            }
-            CorporateActionRefusal::AmbiguousSplitTarget => {
-                "the venue lists another equity on the same pair, so nothing says which one the \
-                 pair's options are written on"
-            }
-            CorporateActionRefusal::HeldByAnotherInstrument => {
-                "an order on another instrument holds the equity"
-            }
-            CorporateActionRefusal::FractionalShortUnderFloor => {
-                "under Floor, the split leaves a short or a loan of the equity fractional"
-            }
-            CorporateActionRefusal::NoPriceForCashInLieu => {
-                "under Floor, the split leaves cash in lieu to pay and the venue holds no market \
-                 to price it"
-            }
-            CorporateActionRefusal::Overflow => "a restated holding or price overflows",
-            CorporateActionRefusal::OptionExposureAtNonStandardSplit => {
-                "a non-standard split would change what the account's options on the equity \
-                 deliver"
-            }
-            CorporateActionRefusal::OptionCollateralShortfall => {
-                "a restated short put calls for more collateral than the account has free"
-            }
-        };
         warn!(
             exchange = %self.exchange,
             %id,
             %instrument,
             ?kind,
             ?reason,
-            "SimulatedVenue refused a corporate action: {why}. Nothing changed and the id is not \
+            "SimulatedVenue refused a corporate action: {reason}. Nothing changed and the id is not \
              recorded"
         );
         CorporateActionResponse::Refused(reason)

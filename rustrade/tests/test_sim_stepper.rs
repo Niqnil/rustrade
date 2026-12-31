@@ -72,6 +72,7 @@ use rustrade_execution::{
     balance::{AssetBalance, Balance, MarginDetails},
     cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, SplitConfig},
+    exchange::mock::CorporateActionRefusal,
     fill::{MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
     holding_cost::{DayCount, RateSeries},
     order::{
@@ -1254,6 +1255,63 @@ fn a_corporate_action_effective_at_another_instant_is_refused() {
             found: at(4),
         })
     );
+}
+
+/// A split of `instrument` by `ratio`, effective at `secs`, rounding down to whole shares.
+fn floored_split(instrument: usize, secs: i64, ratio: Decimal) -> EngineEvent<DataKind> {
+    EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(instrument),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(ratio).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Floor,
+        effective_time: at(secs),
+    }
+}
+
+/// The venue has no price to pay the half share out at. Applied by the `Engine` alone, the split
+/// would leave the two holding different share counts for the rest of the session.
+#[test]
+fn a_split_the_venue_refuses_ends_the_session_before_the_engine_applies_it() {
+    let mut s = session(0, holding_btc());
+
+    let refused = s
+        .stepper
+        .step(&mut s.engine, at(3), [floored_split(BTC, 3, dec!(0.25))])
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            RustradeError::CorporateActionRefused {
+                exchange: EXCHANGE,
+                refusal: CorporateActionRefusal::NoPriceForCashInLieu,
+                time,
+                ..
+            } if *time == at(3)
+        ),
+        "{refused}"
+    );
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90))),
+        "the engine was not shown the split"
+    );
+    assert_eq!(s.stepper.settle(&mut s.engine).unwrap_err(), refused);
+}
+
+/// Neither side splits a CFD, so both stay as they were and the session goes on.
+#[test]
+fn a_split_the_engine_refuses_too_does_not_end_the_session() {
+    let mut s = session(0, usdt(dec!(10_000)));
+
+    s.stepper
+        .step(&mut s.engine, at(3), [floored_split(SPX, 3, dec!(2))])
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(4), [bar(SPX, 4, dec!(100))])
+        .unwrap();
 }
 
 /// The client order ids of the orders the `Engine` tracks on `instrument`.

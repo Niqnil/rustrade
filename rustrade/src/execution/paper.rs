@@ -591,6 +591,11 @@ impl PaperVenue {
     /// this type), and stamps what it causes then. What it causes goes on its account stream
     /// before this call answers with what it did.
     ///
+    /// **Check the answer before feeding the `Engine`.** On
+    /// [`Refused`](rustrade_execution::exchange::mock::CorporateActionResponse::Refused) the venue
+    /// changed nothing. Give the `Engine` the action only once the venue has applied it, or the two
+    /// go on with different share counts. A backtest ends the run there instead.
+    ///
     /// # The market after a split
     /// `effective_time` is the first instant the instrument trades at the new scale: give the
     /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what

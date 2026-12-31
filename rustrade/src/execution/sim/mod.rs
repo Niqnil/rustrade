@@ -20,7 +20,9 @@ use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
     error::OrderError,
-    exchange::mock::{CorporateActionResponse, SimulatedVenue, VenueOutcome},
+    exchange::mock::{
+        CorporateActionRefusal, CorporateActionResponse, SimulatedVenue, VenueOutcome,
+    },
     indexer::AccountEventIndexer,
     market::MarketObservation,
     order::{
@@ -458,6 +460,13 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///
 /// The market this runner holds for the instrument and those options is restated with
 /// [`VenueMarketUpdate::apply_split`], so the venue goes on pricing them as the `Engine` does.
+///
+/// A venue can refuse a split it cannot settle, such as a reverse split while the account holds an
+/// option on the equity: see
+/// [`CorporateActionRefusal`](rustrade_execution::exchange::mock::CorporateActionRefusal). The run
+/// then ends with [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split,
+/// as the two would go on with different share counts. An action the `Engine` refuses for the same
+/// reason, such as a split of an option, changes nothing on either side, and the run goes on.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
@@ -1027,14 +1036,15 @@ where
                     // order the `Engine` sends in reaction to the tick at `T` must be matched
                     // against the market as of `T`, not `T-1`. Returning first and routing on the
                     // next poll would reverse that at zero latency.
-                    match core
-                        .route_source(timed.time, timed.value)
-                        .unwrap_or_else(panic_on_fault)
-                    {
-                        Some(event) => Poll::Ready(Some(event)),
+                    match core.route_source(timed.time, timed.value) {
+                        Ok(Some(event)) => Poll::Ready(Some(event)),
                         // Held back behind the fill it released, which the next iteration
                         // delivers first.
-                        None => continue,
+                        Ok(None) => continue,
+                        Err(RouteFault::Misconfigured(fault)) => panic_on_fault(fault),
+                        Err(RouteFault::Diverged(error)) => {
+                            return abandon_run(core, this.error, this.terminated, error);
+                        }
                     }
                 }
                 Poll::Ready(None) => {
@@ -1119,6 +1129,22 @@ pub(crate) struct SimFault(String);
 impl std::fmt::Display for SimFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Why a source event could not be routed to the venues, and so ends the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteFault {
+    /// The simulation is misconfigured: see [`SimFault`].
+    Misconfigured(SimFault),
+    /// The venues and the `Engine` would go on from different states. Reported as an error, not a
+    /// panic, by both drivers: it depends on what the run holds, not on how it was set up.
+    Diverged(RustradeError),
+}
+
+impl From<SimFault> for RouteFault {
+    fn from(fault: SimFault) -> Self {
+        Self::Misconfigured(fault)
     }
 }
 
@@ -1333,7 +1359,7 @@ where
         &mut self,
         time: Timestamp,
         event: EngineEvent<MarketKind>,
-    ) -> Result<Option<EngineEvent<MarketKind>>, SimFault> {
+    ) -> Result<Option<EngineEvent<MarketKind>>, RouteFault> {
         // A source event is the only thing that proves simulated time is advancing.
         self.since_source = 0;
 
@@ -1514,7 +1540,7 @@ fn route_market<MarketKind>(
     wakeups: &mut Wakeups,
     time: Timestamp,
     event: &EngineEvent<MarketKind>,
-) -> Result<Routed, SimFault>
+) -> Result<Routed, RouteFault>
 where
     MarketKind: VenueMarketUpdate,
 {
@@ -1552,7 +1578,7 @@ where
         _ => return Ok(Routed::Now),
     };
 
-    apply_to_venues(venues, market, pending, seq, wakeups, event).map(|applied| applied.routed)
+    Ok(apply_to_venues(venues, market, pending, seq, wakeups, event)?.routed)
 }
 
 /// What [`apply_to_venues`] did with one market event.
@@ -1650,6 +1676,10 @@ where
 /// When a venue applies it, the market folded so far for `instrument`, and for each option the split
 /// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds. The next
 /// event then adds to a fold on the new scale.
+///
+/// # Errors
+/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
+/// [`engine_refuses_too`].
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
@@ -1662,7 +1692,7 @@ fn route_corporate_action<MarketKind>(
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
     effective_time: Timestamp,
-) -> Result<(), SimFault>
+) -> Result<(), RouteFault>
 where
     MarketKind: VenueMarketUpdate,
 {
@@ -1679,6 +1709,19 @@ where
         let outcome = slot
             .venue
             .apply_corporate_action(id, name, kind, policy, effective_time);
+        if let CorporateActionResponse::Refused(refusal) = outcome.response
+            && !engine_refuses_too(refusal)
+        {
+            return Err(RouteFault::Diverged(
+                RustradeError::CorporateActionRefused {
+                    exchange: slot.indexer.map.exchange.value,
+                    instrument: name.clone(),
+                    id: id.into(),
+                    time: effective_time,
+                    refusal,
+                },
+            ));
+        }
         if outcome.response == CorporateActionResponse::Applied
             && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
         {
@@ -1703,6 +1746,21 @@ where
     }
 
     Ok(())
+}
+
+/// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
+/// then change nothing, and the run can go on.
+///
+/// Any other refusal depends on what the venue holds. A reason added later is taken as one of
+/// those, so that it ends a run rather than let the two sides part.
+fn engine_refuses_too(refusal: CorporateActionRefusal) -> bool {
+    matches!(
+        refusal,
+        CorporateActionRefusal::UnknownInstrument
+            | CorporateActionRefusal::InstrumentKindNotSupported
+            | CorporateActionRefusal::KindNotSupported
+            | CorporateActionRefusal::AmbiguousSplitTarget
+    )
 }
 
 /// Decide whether emitting another account deliverable would exceed the feedback budget.
@@ -3255,6 +3313,63 @@ mod tests {
             "the post-split book is kept"
         );
         assert_eq!(market.split_at, None, "the repeated split marked nothing");
+    }
+
+    /// The venue holds 100 BTC and no market, so it cannot price the half share a 1-for-8 split
+    /// leaves. The `Engine` could apply it, and would go on with a share count the venue does not
+    /// have.
+    #[tokio::test]
+    async fn a_split_only_the_venue_refuses_ends_the_run_before_the_engine_sees_it() {
+        let mut reverse = split(10);
+        let EngineEvent::CorporateAction { kind, policy, .. } = &mut reverse.value else {
+            unreachable!("`split` builds a corporate action");
+        };
+        *kind = CorporateActionKind::StockSplit {
+            ratio: rustrade_instrument::corporate_action::SplitRatio::new(dec!(0.125)).unwrap(),
+        };
+        *policy = SplitRoundingPolicy::Floor;
+        let mut harness = Harness::new(0, vec![reverse, market(20, dec!(800))]);
+
+        assert_eq!(harness.rest().await, vec!["snapshot"]);
+        assert!(harness.runner.is_terminated());
+        assert_eq!(
+            harness.runner.error(),
+            Some(&RustradeError::CorporateActionRefused {
+                exchange: EXCHANGE,
+                instrument: harness.runner.venues()[0]
+                    .indexer
+                    .map
+                    .find_own_instrument_name_exchange(instrument_key())
+                    .unwrap()
+                    .clone(),
+                id: "split".into(),
+                time: at(10),
+                refusal: CorporateActionRefusal::NoPriceForCashInLieu,
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_the_engine_shares_lets_a_run_go_on() {
+        use CorporateActionRefusal::*;
+        for shared in [
+            UnknownInstrument,
+            InstrumentKindNotSupported,
+            KindNotSupported,
+            AmbiguousSplitTarget,
+        ] {
+            assert!(engine_refuses_too(shared), "{shared:?}");
+        }
+        for venue_alone in [
+            HeldByAnotherInstrument,
+            FractionalShortUnderFloor,
+            NoPriceForCashInLieu,
+            Overflow,
+            OptionExposureAtNonStandardSplit,
+            OptionCollateralShortfall,
+        ] {
+            assert!(!engine_refuses_too(venue_alone), "{venue_alone:?}");
+        }
     }
 
     /// Simulated latency moves a fill to a later instant, and the source is read up to it.
