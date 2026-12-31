@@ -1403,21 +1403,31 @@ fn an_undo_after_a_fill_from_before_the_split_arrived_ends_the_session() {
     };
     let undo = |secs| [action(BTC, secs, "undo", undo_of("wrong"))];
 
-    let mut s = split_with_fills_on_their_way();
-    s.stepper
-        .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(100))])
-        .unwrap();
-    let refused = s.stepper.step(&mut s.engine, at(30), undo(30)).unwrap_err();
-    assert!(
-        matches!(
-            &refused,
-            RustradeError::CorporateActionRefused {
-                refusal: CorporateActionRefusal::TradedSinceSplit,
-                ..
-            }
-        ),
-        "{refused}"
-    );
+    // Whether or not the engine is still waiting for something else, here a buy on its way.
+    for (waiting, undone_at) in [(false, 30), (true, 21)] {
+        let mut s = split_with_fills_on_their_way();
+        s.stepper
+            .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(100))])
+            .unwrap();
+        if waiting {
+            s.engine.action(&order(ETH, Side::Buy, dec!(1), "eth"));
+            s.stepper.settle(&mut s.engine).unwrap();
+        }
+        let refused = s
+            .stepper
+            .step(&mut s.engine, at(undone_at), undo(undone_at))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                RustradeError::CorporateActionRefused {
+                    refusal: CorporateActionRefusal::TradedSinceSplit,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+    }
 
     // Still on their way when the split is undone, they are booked at the scale they were made at.
     let mut s = split_with_fills_on_their_way();
