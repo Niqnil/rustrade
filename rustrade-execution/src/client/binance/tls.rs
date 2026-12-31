@@ -20,7 +20,9 @@
 //! - **No P-256** (`SECP256R1`) among the key exchange groups. A server chooses from the groups it
 //!   is offered, and Binance's production spot WebSocket API, which speaks only TLS 1.2, chose
 //!   P-256 whenever it was there. Without it, that host chooses P-384. A host that supports none of
-//!   the groups left (the hybrid, X25519 and P-384) is refused at the handshake.
+//!   the groups left (the hybrid, X25519 and P-384) is refused at the handshake. So is one that
+//!   speaks only TLS 1.2 and presents an ECDSA P-256 certificate: in TLS 1.2 this list also limits
+//!   the curve of the server's certificate (RFC 8422, section 5.1).
 //! - **The system's trust store**, through the platform verifier, including a CA an organisation
 //!   installs on its hosts.
 //! - **ALPN** `http/1.1` for REST and none for the WebSocket, which upgrades an HTTP/1.1

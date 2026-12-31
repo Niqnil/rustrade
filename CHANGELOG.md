@@ -54,9 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Binance clients no longer offer P-256 as a key exchange** (`rustrade-execution`, `binance`
   feature, #1438). Binance's production spot WebSocket API, which speaks only TLS 1.2, chose it
   whenever it was offered, and now chooses P-384. The other Binance hosts keep the post-quantum
-  exchange. A host or proxy that supports none of `X25519MLKEM768`, X25519 and P-384 is now
-  refused at the handshake. On a host with no readable CA certificate, the clients fall back to
-  binance-sdk's own TLS, which still offers P-256.
+  exchange. Refused at the handshake from now on: a host or proxy that supports none of
+  `X25519MLKEM768`, X25519 and P-384, and one that speaks only TLS 1.2 and presents an ECDSA P-256
+  certificate. To connect to one, give the client a TLS configuration that offers P-256, through
+  `with_network`. Two connections still offer it: `BinanceMargin`'s account stream, which uses the
+  workspace's own WebSocket TLS, and binance-sdk's own TLS, which the clients fall back to where no
+  CA certificate can be read.
 - **Breaking: a split restates the market an instrument's state holds** (`rustrade`,
   `rustrade-data`, #1392). After a stock split the engine marked the position at the last price from
   before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's

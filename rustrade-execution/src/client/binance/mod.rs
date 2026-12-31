@@ -214,11 +214,17 @@
 //! binance-sdk is built without its default system OpenSSL, on its `rustls-tls-aws-lc-rs` feature.
 //! Its REST client and its WS-API WebSocket connect over rustls with the aws-lc-rs provider and
 //! offer the hybrid `X25519MLKEM768` key exchange first. A host that does not support it, or speaks
-//! only TLS 1.2, gets a classical exchange without an extra round trip.
+//! only TLS 1.2, gets a classical exchange without an extra round trip. Binance's production spot
+//! WS-API endpoint speaks TLS 1.2 only, so that connection stays classical, on P-384, until Binance
+//! moves it to TLS 1.3. A TLS configuration given through a client's `with_network` replaces this
+//! one, its key exchange groups included.
 //!
 //! - **No P-256.** The classical groups offered are X25519 and P-384. P-256 (`SECP256R1`) is left
 //!   out, because Binance's production spot WS-API endpoint chooses it whenever it is offered. A
-//!   host or proxy that supports only P-256 is refused at the handshake.
+//!   host or proxy that supports only P-256 is refused at the handshake. So is one that speaks only
+//!   TLS 1.2 and presents an ECDSA P-256 certificate, whatever groups it supports, because in
+//!   TLS 1.2 the groups offered also limit the certificate's curve. A configuration that offers
+//!   P-256, given through `with_network`, connects to either.
 //! - **Trust store.** Certificates are verified against the system's trust store. On Linux these
 //!   are the usual CA bundle paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` where set; OpenSSL's own
 //!   configuration is not read. On Linux they are read once per process, when the first client
@@ -243,9 +249,7 @@
 //!   fails the build when its `openssl-tls` or `rustls-tls` is on beside that one.
 //! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
 //!   WebSocket stack, not binance-sdk's, so it takes rustls's default order, which puts
-//!   `X25519MLKEM768` first from rustls 0.23.48 and still offers P-256. Binance's production spot
-//!   WS-API endpoint speaks TLS 1.2 only, so that connection stays classical, on P-384, until
-//!   Binance moves it to TLS 1.3.
+//!   `X25519MLKEM768` first from rustls 0.23.48 and still offers P-256.
 //!
 //! # Logging: `binance_sdk` writes request credentials at `DEBUG`
 //!
