@@ -271,7 +271,7 @@ fn bench_backtests_concurrent(
         DefaultRiskManager<EngineState<DefaultGlobalData, LoseMoneyInstrumentData>>,
     >,
 ) {
-    let bench_func = |b: &mut criterion::Bencher, num_concurrent| {
+    let bench_func = |b: &mut criterion::Bencher, num_concurrent, parallel: bool| {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -287,7 +287,12 @@ fn bench_backtests_concurrent(
             },
             |(constant, dynamics)| {
                 rt.block_on(async move {
-                    backtest::run_backtests(constant, dynamics).await.unwrap();
+                    if parallel {
+                        let sweep = backtest::run_backtests_parallel(constant, dynamics, None);
+                        assert!(sweep.await.runs.iter().all(|run| run.result.is_ok()));
+                    } else {
+                        backtest::run_backtests(constant, dynamics).await.unwrap();
+                    }
                 });
             },
             criterion::BatchSize::SmallInput,
@@ -300,7 +305,8 @@ fn bench_backtests_concurrent(
     group.warm_up_time(std::time::Duration::from_secs(1));
     group.measurement_time(std::time::Duration::from_secs(15));
     group.sample_size(50);
-    group.bench_function("10", |b| bench_func(b, 10));
+    group.bench_function("10", |b| bench_func(b, 10, false));
+    group.bench_function("10 on several cores", |b| bench_func(b, 10, true));
     group.finish();
 
     // 500 concurrent backtests
@@ -309,7 +315,7 @@ fn bench_backtests_concurrent(
     group.warm_up_time(std::time::Duration::from_secs(10));
     group.measurement_time(std::time::Duration::from_secs(120));
     group.sample_size(10);
-    group.bench_function("500", |b| bench_func(b, 500));
+    group.bench_function("500", |b| bench_func(b, 500, false));
     group.finish();
 }
 
