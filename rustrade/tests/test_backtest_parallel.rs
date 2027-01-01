@@ -320,17 +320,7 @@ async fn each_run_gives_what_it_gives_in_run_backtests() {
 
     assert_eq!(ids(&parallel), ["0", "1", "2", "3", "4", "5", "6"]);
     for (run, expected) in parallel.runs.iter().zip(&expected.summaries) {
-        let summary = run.result.as_ref().unwrap();
-        assert_eq!(summary.id, expected.id);
-        assert_eq!(summary.risk_free_return, expected.risk_free_return);
-        assert_eq!(
-            summary.trading_summary.instruments,
-            expected.trading_summary.instruments
-        );
-        assert_eq!(
-            summary.trading_summary.assets,
-            expected.trading_summary.assets
-        );
+        assert_eq!(run.result.as_ref().unwrap(), expected);
     }
 }
 
@@ -643,22 +633,24 @@ impl std::io::Write for Logged {
     }
 }
 
-/// The only test that sets the process's subscriber, which the other tests then log to as well.
+/// Under a filter for warnings only, which are the lines that most need it. The only test that sets
+/// the process's subscriber, which the other tests then log to as well.
 #[tokio::test]
 async fn what_a_run_logs_names_the_run() {
     let logged = Logged::default();
     let writer = logged.clone();
     tracing_subscriber::fmt()
         .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
         .with_writer(move || writer.clone())
         .init();
     let constant = constant(PerRun::new(|_| {
-        tracing::info!("opened by the run of this test");
+        tracing::warn!("opened by the run of this test");
         std::future::ready(trades()).boxed()
     }));
 
     let sweep = run_backtests_parallel(constant, [dynamic(41), dynamic(42)], limit(1));
-    sweep.instrument(tracing::info_span!("my_sweep")).await;
+    sweep.instrument(tracing::error_span!("my_sweep")).await;
 
     let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
     let lines = logged

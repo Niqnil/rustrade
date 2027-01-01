@@ -46,7 +46,7 @@ use std::{
     thread,
 };
 use tokio::runtime::Handle;
-use tracing::info_span;
+use tracing::error_span;
 
 /// Run multiple backtests on several cores, each with different strategy parameters.
 ///
@@ -79,15 +79,15 @@ use tracing::info_span;
 ///
 /// # The Tokio runtime
 /// The runs do not use the runtime's worker threads, so they use several cores on a current-thread
-/// runtime too. The runtime only drives the timers and sockets a data source may use. A
-/// current-thread one does that only while a thread is in
+/// runtime too. The runtime drives the timers and sockets a data source may use, and runs any task
+/// it spawns. A current-thread one does that only while a thread is in
 /// [`Runtime::block_on`](tokio::runtime::Runtime::block_on), so await the sweep from there, as
 /// `#[tokio::main]` and `#[tokio::test]` do, or such a source waits for ever.
 ///
 /// # Logging
 /// What a run logs is in a span named `backtest` with its `id`, within the span the sweep is
-/// awaited in. As with a spawned task, a subscriber set for the current thread alone does not see
-/// it.
+/// awaited in. It logs from its own thread, so a subscriber set for the current thread alone does
+/// not see it.
 ///
 /// # Panics
 /// The future panics when first polled outside a Tokio runtime.
@@ -176,7 +176,9 @@ where
             let (stop, stopped) = AbortHandle::new_pair();
             let args_constant = Arc::clone(&args_constant);
             let runtime = runtime.clone();
-            let span = info_span!("backtest", %id);
+            // At `error`, or a filter for warnings only would drop the span, and the caller's with
+            // it, from the warnings it keeps.
+            let span = error_span!("backtest", %id);
             let result = on_own_thread({
                 let stop = stop.clone();
                 move || {
