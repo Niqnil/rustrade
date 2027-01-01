@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded yet.
   - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
     it can no longer be built outside the crate, nor matched without `..`.
+- **`run_backtests_parallel`** (`rustrade`, #1391) runs a sweep's backtests on several cores,
+  which `run_backtests` does not: over data in memory its runs go one after another. Each run has
+  a thread of its own, and at most `max_at_once` go at a time, or as many as there are cores when
+  `None`. Each has its own result in `ParallelBacktestSummary::runs`, in the order the
+  configurations were given, so a run that fails or panics leaves the others going, where
+  `run_backtests` fails as a whole. Dropping the future stops the sweep, runs over data in memory
+  included. It needs the market data, the venue feed, the auxiliary events, the summary interval
+  and the engine's state to be `Sync`. Each run reads a streamed source for itself, so runs at
+  once multiply its files and requests.
 - **`rustrade-chart`, a new crate that draws a recorded run** (#1389) as one interactive HTML file:
   candles with the run's fills on them, volume, position, PnL and drawdown, for each instrument and
   in total, picked from a selector. `Chart::new(&recording).with_candles(..).to_html()` returns the

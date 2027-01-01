@@ -1,4 +1,4 @@
-use crate::{recording::Recording, statistic::summary::TradingSummary};
+use crate::{error::RustradeError, recording::Recording, statistic::summary::TradingSummary};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use std::time::Duration;
@@ -28,6 +28,27 @@ impl<Interval> MultiBacktestSummary<Interval> {
             summaries,
         }
     }
+}
+
+/// What each run of [`run_backtests_parallel`](super::run_backtests_parallel) gave.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParallelBacktestSummary<Interval> {
+    /// Total execution time for all backtests.
+    pub duration: Duration,
+    /// One entry for each configuration, in the order they were given.
+    pub runs: Vec<ParallelRun<Interval>>,
+}
+
+/// One run of [`run_backtests_parallel`](super::run_backtests_parallel).
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParallelRun<Interval> {
+    /// The [`BacktestArgsDynamic::id`](super::BacktestArgsDynamic::id) of its configuration, which
+    /// names a failed run too.
+    pub id: SmolStr,
+    /// Its summary, or why it has none.
+    pub result: Result<BacktestSummary<Interval>, RustradeError>,
 }
 
 /// Full result of a single [`backtest`](super::backtest) run: the aggregate [`BacktestSummary`]
