@@ -57,7 +57,9 @@
 //! # Limits
 //!
 //! - While a stream is down nothing it would have sent is known, and every series holds its last
-//!   value. [`marks`](Recording::marks) says when that was, and what else may be missing.
+//!   value. [`marks`](Recording::marks) says when that was, and what else may be missing. They are
+//!   per exchange, so an outage of one of several market data connections can look shorter than it
+//!   was: see [`RecordedMarkKind::StreamUp`].
 //! - Between two of the strategy's own market events an open position's price does not move. With a
 //!   [venue feed](crate::backtest::BacktestArgsConstant::with_venue_feed), which the engine never
 //!   sees, the PnL between the strategy's bars is known only at fills.
@@ -93,7 +95,7 @@ use rustrade_instrument::{
     exchange::{ExchangeId, ExchangeIndex},
     instrument::{Instrument, InstrumentIndex},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use std::time::Duration;
 
 mod engine;
@@ -105,9 +107,9 @@ pub use recorder::Recorder;
 /// The [`Recording::format`] this version writes. It goes up when what a field means changes, not
 /// when a field is added.
 //
-// So that an older recording still loads, a field added to any type a `Recording` holds needs
-// `#[serde(default)]`: those in other modules and crates too, such as `Trade` and `Instrument`.
-// `tests/data/recording_format_1.json` has one of each struct.
+// So that an older recording still loads, a field added to any type a `Recording` holds, once one
+// has been released, needs `#[serde(default)]`: those in other modules and crates too, such as
+// `Trade` and `Instrument`. `tests/data/recording_format_1.json` has one of each struct.
 pub const RECORDING_FORMAT: u32 = 1;
 
 /// How a run is recorded. [`Default`] samples the PnL at every instant it changes.
@@ -257,18 +259,25 @@ pub struct RecordedMark {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum RecordedMarkKind {
-    /// A stream went down. Until its [`StreamUp`](Self::StreamUp), every series holds the value it
-    /// had, whatever happened meanwhile: a market stream's prices are missing, and an account
-    /// stream's fills and balances, unless the venue sends them later. Marked once, however often
-    /// the stream then tries to reconnect.
+    /// A stream went down. Until its [`StreamUp`](Self::StreamUp), what it would have sent is
+    /// missing, and the series that depend on it hold the value they had: a market stream's prices,
+    /// or an account stream's fills and balances, unless the venue sends them later. Marked once,
+    /// however often the stream then tries to reconnect.
+    ///
+    /// An exchange's market data can come over several connections, which the engine cannot tell
+    /// apart. This is then any one of them.
     StreamDown {
         /// The exchange it is a stream of.
         exchange: ExchangeIndex,
         /// Which of the exchange's two it is.
         stream: ConnectivityDimension,
     },
-    /// The first event of a stream that was down. One that went down before the recording began has
-    /// none.
+    /// A stream that was down sent something again. One that went down before the recording began
+    /// has none.
+    ///
+    /// For an account stream that is the account snapshot it starts with when it is opened again,
+    /// just after any fills it recovered. For market data it is the exchange's next event, which
+    /// can come over a connection that never went down while the other still is.
     StreamUp {
         /// The exchange it is a stream of.
         exchange: ExchangeIndex,
@@ -286,6 +295,9 @@ pub enum RecordedMarkKind {
     /// An account snapshot reported a position that differs from the engine's. The recording's
     /// positions and PnL are the engine's. Marked for each snapshot that does.
     PositionDrift(PositionDrift),
+    /// A mark a newer version wrote, of a kind this one does not know. What it said is dropped.
+    #[serde(untagged, deserialize_with = "anything")]
+    Unknown,
 }
 
 /// A position the engine held when a recording began.
@@ -524,6 +536,11 @@ fn supported_format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D
         )));
     }
     Ok(format)
+}
+
+/// Accepts any value, and drops it.
+fn anything<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
 /// Whether `balance` states a debt.

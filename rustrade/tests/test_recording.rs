@@ -19,6 +19,7 @@ use rustrade::{
     },
     engine::{
         Engine, Processor,
+        audit::{EngineAudit, ProcessAudit},
         clock::{EngineClock, HistoricalClock},
         command::Command,
         execution_tx::MultiExchangeTxMap,
@@ -181,6 +182,8 @@ struct Planned {
 struct Plan {
     orders: Vec<Planned>,
     sent: Mutex<HashSet<usize>>,
+    /// The instrument it attributes every account-level cash flow to.
+    flows_to: Option<InstrumentIndex>,
 }
 
 impl Plan {
@@ -197,6 +200,7 @@ impl Plan {
         Self {
             orders,
             sent: Mutex::default(),
+            flows_to: None,
         }
     }
 }
@@ -269,7 +273,7 @@ impl CashFlowAttributionStrategy for Plan {
         _: ExchangeIndex,
         _: &CashFlow<AssetIndex, InstrumentIndex>,
     ) -> Option<InstrumentIndex> {
-        None
+        self.flows_to
     }
 }
 
@@ -995,6 +999,54 @@ fn account_snapshot(balances: Vec<AssetBalance<AssetIndex>>) -> EngineEvent<Data
         balances,
         instruments: vec![],
     }))
+}
+
+/// A loop that calls the engine's methods itself, as [`Recorder`]'s docs show, records what one
+/// processing every event does: a cash flow the strategy gives a position is in its carry, and a
+/// clock that follows events is moved.
+#[test]
+fn a_callers_own_loop_records_a_cash_flow_where_the_strategy_puts_it() {
+    let events = [
+        EngineEvent::Market(market((1, BTC, dec!(100)))),
+        fill("more", 2, Side::Buy, dec!(1), dec!(100)),
+        cash_flow(3, None, dec!(5)),
+    ];
+    let engine = || {
+        let (mut engine, ..) = venue(0, 0, &vec![], vec![seed(BTC, dec!(1))]);
+        engine.strategy.flows_to = Some(InstrumentIndex::new(BTC));
+        engine
+    };
+    let mut processed = RecordingEngine::new(engine(), RecordingOptions::default());
+    for event in events.clone() {
+        processed.process(event);
+    }
+
+    let mut engine = engine();
+    let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
+    for event in events {
+        let audit = match event {
+            EngineEvent::Account(mut event) => {
+                engine
+                    .clock
+                    .process(&EngineEvent::<DataKind>::Account(event.clone()));
+                if let AccountStreamEvent::Item(event) = &mut event {
+                    engine.attribute_cash_flow(event);
+                }
+                let output = engine.update_from_account_stream(&event);
+                let event = EngineEvent::Account(event);
+                EngineAudit::Process(ProcessAudit::with_account_update(event, output))
+            }
+            event => engine.process(event),
+        };
+        recorder.record(&engine, &[audit]);
+    }
+    let recording = recorder.finish();
+    let last = of(&recording, BTC).pop().unwrap();
+    assert_eq!(
+        (last.time, last.quantity, last.carry),
+        (at(3), dec!(2), dec!(5))
+    );
+    assert_eq!(recording, processed.finish().1);
 }
 
 /// What the account opened with is the first statement of each asset's balance, if a snapshot or the

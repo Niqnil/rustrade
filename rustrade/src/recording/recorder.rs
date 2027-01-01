@@ -66,13 +66,19 @@ use tracing::warn;
 /// let audit = engine.process(EngineEvent::Market(event));
 /// recorder.record(&engine, &[audit]);
 ///
+/// // Before the update, or a cash flow the strategy would give a position stays on the account:
+/// if let AccountStreamEvent::Item(event) = &mut event {
+///     engine.attribute_cash_flow(event);
+/// }
 /// let output = engine.update_from_account_stream(&event);
 /// // ... act on the output, then hand it over:
 /// let audit = ProcessAudit::with_account_update(EngineEvent::Account(event), output);
 /// recorder.record(&engine, &[EngineAudit::Process(audit)]);
 /// ```
 ///
-/// A corporate action a venue announces is not applied by that call: add the outputs of
+/// That call does not move a clock driven by events, such as a
+/// [`HistoricalClock`](crate::engine::clock::HistoricalClock): have the clock process the event
+/// first. And a corporate action a venue announces is not applied by it: add the outputs of
 /// [`Engine::process_venue_corporate_action`] to the audit before recording it.
 ///
 /// For a run loop, use a [`RecordingEngine`](super::RecordingEngine).
@@ -539,13 +545,21 @@ impl Recorder {
         };
         match &audit.event {
             EngineEvent::Market(MarketStreamEvent::Item(event)) => {
-                self.mark_up(ConnectivityDimension::MarketData, |recording| {
-                    recording.exchange_index(event.exchange)
-                });
+                // Almost always none is down: the exchange is not looked up for every event.
+                if !self.down.is_empty()
+                    && let Some(exchange) = self.recording.exchange_index(event.exchange)
+                {
+                    self.mark_up(ConnectivityDimension::MarketData, exchange);
+                }
                 self.dirty_instruments.add(event.instrument.index());
             }
             EngineEvent::Account(AccountStreamEvent::Item(event)) => {
-                self.mark_up(ConnectivityDimension::Account, |_| Some(event.exchange));
+                // A stream opened again starts with a snapshot. No other event shows that it is up:
+                // a failed attempt to open it is one, and so is the answer to an order request,
+                // which does not travel on it.
+                if matches!(event.kind, AccountEventKind::Snapshot(_)) {
+                    self.mark_up(ConnectivityDimension::Account, event.exchange);
+                }
                 self.observe_account(event);
             }
             EngineEvent::Market(MarketStreamEvent::Reconnecting(exchange)) => {
@@ -614,19 +628,8 @@ impl Recorder {
         }
     }
 
-    /// Mark the `stream` as up again if it was down, now that it sent an event of `exchange`'s.
-    fn mark_up(
-        &mut self,
-        stream: ConnectivityDimension,
-        exchange: impl FnOnce(&Recording) -> Option<ExchangeIndex>,
-    ) {
-        // Almost always so: the exchange is not looked up for every event.
-        if self.down.is_empty() {
-            return;
-        }
-        let Some(exchange) = exchange(&self.recording) else {
-            return;
-        };
+    /// Mark the `stream` of `exchange` as up again, if it was down.
+    fn mark_up(&mut self, stream: ConnectivityDimension, exchange: ExchangeIndex) {
         let down = self
             .down
             .iter()

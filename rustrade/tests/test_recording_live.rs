@@ -46,6 +46,9 @@ use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
     balance::{AssetBalance, Balance},
     client::mock::{MockExecutionConfig, VenueLatency},
+    error::{
+        AccountReinitFailure, AccountStreamInitError, ClientError, ConnectivityError, OrderError,
+    },
     fee::{FeeModelConfig, PercentageFeeModel},
     fill_recovery::{FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope},
     order::{
@@ -237,6 +240,24 @@ fn flat_at_venue() -> AccountStreamEvent {
         balances: vec![],
         instruments: vec![btc],
     }))
+}
+
+fn reinit_failed() -> AccountStreamEvent {
+    let error = ClientError::Connectivity(ConnectivityError::Timeout);
+    let failure = AccountReinitFailure::new(1, AccountStreamInitError::Client(error));
+    account(AccountEventKind::ReinitFailed(failure))
+}
+
+/// The answer to a cancel, which does not travel on the account stream.
+fn cancel_refused() -> AccountStreamEvent {
+    let key = OrderKey {
+        exchange: ExchangeIndex(0),
+        instrument: BTC,
+        strategy: StrategyId::new("live"),
+        cid: ClientOrderId::new("gone"),
+    };
+    let state = Err(OrderError::Connectivity(ConnectivityError::Timeout));
+    account(AccountEventKind::OrderCancelled(OrderEvent { key, state }))
 }
 
 fn recovery_gap() -> FillRecoveryGap<InstrumentIndex> {
@@ -494,7 +515,7 @@ fn a_callers_own_loop_records_what_a_recording_engine_does() {
 #[test]
 fn a_stream_is_marked_once_as_it_goes_down_and_once_as_it_is_back() {
     let market = |exchange| EngineEvent::Market(MarketStreamEvent::Reconnecting(exchange));
-    let events: [(i64, Event); 11] = [
+    let events: [(i64, Event); 13] = [
         // Up from the start, so neither is marked.
         (1, price(1, dec!(100))),
         (1, EngineEvent::Account(usdt_balance(dec!(10)))),
@@ -507,8 +528,10 @@ fn a_stream_is_marked_once_as_it_goes_down_and_once_as_it_is_back() {
             5,
             EngineEvent::Account(AccountStreamEvent::Reconnecting(EXCHANGE)),
         ),
-        // Each comes back with an event of its own.
-        (6, EngineEvent::Account(usdt_balance(dec!(20)))),
+        // An attempt to open it again fails, and an order is answered: it is still down.
+        (6, EngineEvent::Account(reinit_failed())),
+        (6, EngineEvent::Account(cancel_refused())),
+        (6, EngineEvent::Account(flat_at_venue())),
         (
             7,
             EngineEvent::Market(price_at(UNTRACKED, at(0), dec!(101))),
@@ -557,6 +580,32 @@ fn what_may_be_missing_or_wrong_is_marked() {
     );
     let json = serde_json::to_string(&recording).unwrap();
     assert_eq!(serde_json::from_str::<Recording>(&json).unwrap(), recording);
+}
+
+/// A mark of a kind added later is kept as unknown, rather than the recording refused.
+#[test]
+fn a_mark_of_a_newer_kind_still_loads() {
+    let events = [(
+        1,
+        EngineEvent::Account(AccountStreamEvent::Reconnecting(EXCHANGE)),
+    )];
+    let recording = recorded(dec!(0), RecordingOptions::default(), events);
+    let mut stored = serde_json::to_value(&recording).unwrap();
+    let marks_stored = stored["marks"].as_array_mut().unwrap();
+    for kind in [
+        serde_json::json!({"Later": {"why": [1, 2]}}),
+        "Later".into(),
+    ] {
+        marks_stored.push(serde_json::json!({"time": at(2), "kind": kind}));
+    }
+    let loaded = serde_json::from_value::<Recording>(stored).unwrap();
+    let unknown = (at(2), RecordedMarkKind::Unknown);
+    assert_eq!(
+        marks(&loaded),
+        [(at(1), down(Account)), unknown.clone(), unknown]
+    );
+    let again = serde_json::to_string(&loaded).unwrap();
+    assert_eq!(serde_json::from_str::<Recording>(&again).unwrap(), loaded);
 }
 
 #[test]
