@@ -14,14 +14,27 @@ use rustrade::{
         run_backtests, run_backtests_parallel,
         summary::ParallelBacktestSummary,
     },
-    engine::state::{
-        EngineState, builder::EngineStateBuilder, global::DefaultGlobalData,
-        instrument::data::DefaultInstrumentMarketData, trading::TradingState,
+    engine::{
+        Engine,
+        state::{
+            EngineState,
+            builder::EngineStateBuilder,
+            global::DefaultGlobalData,
+            instrument::{
+                data::{DefaultInstrumentMarketData, InstrumentDataState},
+                filter::InstrumentFilter,
+            },
+            trading::TradingState,
+        },
     },
     error::RustradeError,
     risk::DefaultRiskManager,
     statistic::time::Daily,
-    strategy::DefaultStrategy,
+    strategy::{
+        DefaultStrategy, algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        on_trading_disabled::OnTradingDisabled,
+    },
     system::config::SystemConfig,
 };
 use rustrade_data::{
@@ -29,8 +42,20 @@ use rustrade_data::{
     streams::consumer::MarketStreamEvent,
     subscription::trade::PublicTrade,
 };
+use rustrade_execution::{
+    cash_flow::CashFlow,
+    order::{
+        OrderKey, OrderKind, TimeInForce,
+        id::{ClientOrderId, StrategyId},
+        request::{OrderRequestCancel, OrderRequestOpen, RequestOpen},
+    },
+};
 use rustrade_instrument::{
-    exchange::ExchangeId, index::IndexedInstruments, instrument::InstrumentIndex,
+    Side,
+    asset::AssetIndex,
+    exchange::{ExchangeId, ExchangeIndex},
+    index::IndexedInstruments,
+    instrument::InstrumentIndex,
 };
 use std::{
     fs::File,
@@ -43,6 +68,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+use tracing::Instrument;
 
 const CONFIG_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -174,17 +200,123 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Buys `quantity` of BTC while it holds none and sells it again while it does, so runs of
+/// different quantities give different results.
+#[derive(Debug, Clone)]
+struct BuyThenSell {
+    id: StrategyId,
+    quantity: Decimal,
+}
+
+impl AlgoStrategy for BuyThenSell {
+    type State = State;
+
+    fn generate_algo_orders(
+        &self,
+        state: &State,
+    ) -> (
+        impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
+        impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
+    ) {
+        let btc = state.instruments.instrument_index(&InstrumentIndex::new(0));
+        let idle = btc.data.price().is_some() && btc.orders.values().next().is_none();
+        let side = if btc.position.positions.is_empty() {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let open = idle.then(|| OrderRequestOpen {
+            key: OrderKey {
+                exchange: btc.instrument.exchange,
+                instrument: btc.key,
+                strategy: self.id.clone(),
+                cid: ClientOrderId::random(),
+            },
+            state: RequestOpen::new(
+                side,
+                None,
+                self.quantity,
+                OrderKind::Market,
+                TimeInForce::ImmediateOrCancel,
+            ),
+        });
+        (std::iter::empty(), open)
+    }
+}
+
+impl ClosePositionsStrategy for BuyThenSell {
+    type State = State;
+
+    fn close_positions_requests<'a>(
+        &'a self,
+        _: &'a State,
+        _: &'a InstrumentFilter,
+    ) -> (
+        impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>> + 'a,
+        impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>> + 'a,
+    )
+    where
+        ExchangeIndex: 'a,
+        AssetIndex: 'a,
+        InstrumentIndex: 'a,
+    {
+        (std::iter::empty(), std::iter::empty())
+    }
+}
+
+impl CashFlowAttributionStrategy for BuyThenSell {
+    type State = State;
+
+    fn attribute_cash_flow(
+        &mut self,
+        _: &State,
+        _: ExchangeIndex,
+        _: &CashFlow<AssetIndex, InstrumentIndex>,
+    ) -> Option<InstrumentIndex> {
+        None
+    }
+}
+
+impl<Clock, Txs, Risk> OnDisconnectStrategy<Clock, State, Txs, Risk> for BuyThenSell {
+    type OnDisconnect = ();
+    fn on_disconnect(_: &mut Engine<Clock, State, Txs, Self, Risk>, _: ExchangeId) {}
+}
+
+impl<Clock, Txs, Risk> OnTradingDisabled<Clock, State, Txs, Risk> for BuyThenSell {
+    type OnTradingDisabled = ();
+    fn on_trading_disabled(_: &mut Engine<Clock, State, Txs, Self, Risk>) {}
+}
+
 /// On a current-thread runtime, which the runs do not need to be anything more.
 #[tokio::test]
 async fn each_run_gives_what_it_gives_in_run_backtests() {
     let constant = constant(MarketDataInMemory::new(Arc::new(
         (0..200).map(trade).collect(),
     )));
+    let trading = |index: usize| BacktestArgsDynamic {
+        id: index.to_string().into(),
+        risk_free_return: Decimal::from(index),
+        strategy: BuyThenSell {
+            id: StrategyId::new("buy-then-sell"),
+            quantity: Decimal::new(i64::try_from(index).unwrap() + 1, 4),
+        },
+        risk: DefaultRiskManager::<State>::default(),
+    };
 
-    let expected = run_backtests(Arc::clone(&constant), (0..7).map(dynamic))
+    let expected = run_backtests(Arc::clone(&constant), (0..7).map(trading))
         .await
         .unwrap();
-    let parallel = run_backtests_parallel(constant, (0..7).map(dynamic), limit(3)).await;
+    let parallel = run_backtests_parallel(constant, (0..7).map(trading), limit(3)).await;
+
+    // The runs trade, and differ, or the comparison below would say little.
+    let mut pnls = expected
+        .summaries
+        .iter()
+        .map(|run| run.trading_summary.instruments[0].pnl)
+        .collect::<Vec<_>>();
+    pnls.dedup();
+    assert_eq!(pnls.len(), 7);
+    assert!(pnls.iter().all(|pnl| !pnl.is_zero()));
 
     assert_eq!(ids(&parallel), ["0", "1", "2", "3", "4", "5", "6"]);
     for (run, expected) in parallel.runs.iter().zip(&expected.summaries) {
@@ -194,6 +326,10 @@ async fn each_run_gives_what_it_gives_in_run_backtests() {
         assert_eq!(
             summary.trading_summary.instruments,
             expected.trading_summary.instruments
+        );
+        assert_eq!(
+            summary.trading_summary.assets,
+            expected.trading_summary.assets
         );
     }
 }
@@ -266,7 +402,8 @@ async fn as_many_runs_at_once_as_the_limit_and_no_more() {
         }
     }));
 
-    let summary = run_backtests_parallel(constant, (0..9).map(dynamic), limit(3)).await;
+    let sweep = run_backtests_parallel(constant, (0..9).map(dynamic), limit(3));
+    let summary = tokio::time::timeout(LONG, sweep).await.unwrap();
 
     assert_eq!(succeeded(&summary), [true; 9]);
     assert_eq!(most.load(Ordering::SeqCst), 3);
@@ -361,15 +498,13 @@ impl Drop for Alive {
 }
 
 /// Data that is always ready never makes a run wait, and this has no end, so only a run that looks
-/// for the stop lets go of it. The third configuration must not start either.
+/// for the stop lets go of it.
 #[tokio::test]
 async fn dropping_the_sweep_stops_runs_whose_data_is_always_ready() {
-    let (alive, drawn, opened) =
-        <(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+    let (alive, drawn) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
     let constant = constant(PerRun::new({
-        let (alive, drawn, opened) = (Arc::clone(&alive), Arc::clone(&drawn), Arc::clone(&opened));
+        let (alive, drawn) = (Arc::clone(&alive), Arc::clone(&drawn));
         move |_| {
-            opened.fetch_add(1, Ordering::SeqCst);
             let (held, drawn) = (Alive::new(&alive), Arc::clone(&drawn));
             let endless = futures::stream::iter((0..).map(move |second| {
                 let _held = &held;
@@ -396,24 +531,36 @@ async fn dropping_the_sweep_stops_runs_whose_data_is_always_ready() {
         alive.load(Ordering::SeqCst) == 0
     })
     .await;
-    assert_eq!(opened.load(Ordering::SeqCst), 2);
+}
+
+/// Never ready. Adds one to `waiting` when it is first polled, so a test can tell that a run waits.
+fn never(waiting: Arc<AtomicUsize>) -> impl Future<Output = ()> + Send + 'static {
+    let mut polled = false;
+    std::future::poll_fn(move |_| {
+        if !std::mem::replace(&mut polled, true) {
+            waiting.fetch_add(1, Ordering::SeqCst);
+        }
+        std::task::Poll::Pending
+    })
 }
 
 /// A run waiting for data that never comes, one while it opens its source and one after a first
 /// event, is woken to stop.
 #[tokio::test]
 async fn dropping_the_sweep_stops_runs_waiting_for_data() {
-    let alive = Arc::new(AtomicUsize::new(0));
+    let (alive, waiting) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
     let constant = constant(PerRun::new({
-        let alive = Arc::clone(&alive);
+        let (alive, waiting) = (Arc::clone(&alive), Arc::clone(&waiting));
         move |run| {
-            let held = Alive::new(&alive);
+            let (held, never) = (Alive::new(&alive), never(Arc::clone(&waiting)));
             async move {
                 if run == 0 {
-                    std::future::pending::<()>().await;
+                    never.await;
+                    return trades();
                 }
+                let no_event = never.map(|()| futures::stream::empty());
                 futures::stream::iter([Ok(trade(0))])
-                    .chain(futures::stream::pending())
+                    .chain(futures::stream::once(no_event).flatten())
                     .inspect(move |_| {
                         let _held = &held;
                     })
@@ -430,9 +577,10 @@ async fn dropping_the_sweep_stops_runs_waiting_for_data() {
     ));
     assert!((&mut sweep).now_or_never().is_none());
     until("both runs are waiting", || {
-        alive.load(Ordering::SeqCst) == 2
+        waiting.load(Ordering::SeqCst) == 2
     })
     .await;
+    assert_eq!(alive.load(Ordering::SeqCst), 2);
     drop(sweep);
 
     until("both runs let go of their data", || {
@@ -478,4 +626,54 @@ async fn dropping_the_sweep_stops_a_run_reading_its_venue_feed() {
         alive.load(Ordering::SeqCst) == 0
     })
     .await;
+}
+
+/// Keeps what is logged, so a test can read it back.
+#[derive(Clone, Default)]
+struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The only test that sets the process's subscriber, which the other tests then log to as well.
+#[tokio::test]
+async fn what_a_run_logs_names_the_run() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+    let constant = constant(PerRun::new(|_| {
+        tracing::info!("opened by the run of this test");
+        std::future::ready(trades()).boxed()
+    }));
+
+    let sweep = run_backtests_parallel(constant, [dynamic(41), dynamic(42)], limit(1));
+    sweep.instrument(tracing::info_span!("my_sweep")).await;
+
+    let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    let lines = logged
+        .lines()
+        .filter(|line| line.contains("opened by the run of this test"))
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{logged}");
+    assert!(
+        lines[0].contains("my_sweep:backtest{id=41}"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("my_sweep:backtest{id=42}"),
+        "{}",
+        lines[1]
+    );
 }

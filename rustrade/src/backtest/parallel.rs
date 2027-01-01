@@ -46,13 +46,14 @@ use std::{
     thread,
 };
 use tokio::runtime::Handle;
+use tracing::info_span;
 
 /// Run multiple backtests on several cores, each with different strategy parameters.
 ///
-/// Like [`run_backtests`](super::run_backtests), with two differences: each run has a thread of its
-/// own, and each run has its own result, so one that fails leaves the others running. Each gives
-/// the result it gives alone. The results come back in the order of `args_dynamic_iter`, whichever
-/// run ends first.
+/// Where [`run_backtests`](super::run_backtests) runs them all on the calling task and fails with
+/// the first that does, this gives each run a thread of its own, and a result of its own, so one
+/// that fails leaves the others running. Each gives the result it gives alone. The results come
+/// back in the order of `args_dynamic_iter`, whichever run ends first.
 ///
 /// # How many run at once
 /// At most `max_at_once`, or as many as [`thread::available_parallelism`] gives when `None`. The
@@ -66,8 +67,9 @@ use tokio::runtime::Handle;
 ///
 /// # A run that fails
 /// Its error is its [`ParallelRun::result`], and the others go on. A run that panics gives a
-/// [`RustradeError::JoinError`] with the panic's message. A failure every run shares, such as a
-/// source that cannot be read, is met by each in turn: to stop at the first instead, use
+/// [`RustradeError::JoinError`] with the panic's message, and so does one whose thread the system
+/// would not start, with the reason. A failure every run shares, such as a source that cannot be
+/// read, is met by each in turn: to stop at the first instead, use
 /// [`run_backtests`](super::run_backtests).
 ///
 /// # Stopping the sweep
@@ -75,10 +77,20 @@ use tokio::runtime::Handle;
 /// before the next event of its market data or venue feed, or at once while it waits for one. Its
 /// thread ends shortly after the drop, not before the drop returns.
 ///
+/// # The Tokio runtime
+/// The runs do not use the runtime's worker threads, so they use several cores on a current-thread
+/// runtime too. The runtime only drives the timers and sockets a data source may use. A
+/// current-thread one does that only while a thread is in
+/// [`Runtime::block_on`](tokio::runtime::Runtime::block_on), so await the sweep from there, as
+/// `#[tokio::main]` and `#[tokio::test]` do, or such a source waits for ever.
+///
+/// # Logging
+/// What a run logs is in a span named `backtest` with its `id`, within the span the sweep is
+/// awaited in. As with a spawned task, a subscriber set for the current thread alone does not see
+/// it.
+///
 /// # Panics
-/// Panics if called outside a Tokio runtime, which drives any timers and sockets a data source
-/// uses. Either kind of runtime will do: the runs do not use its worker threads, and with a
-/// current-thread runtime they still run on several cores.
+/// The future panics when first polled outside a Tokio runtime.
 pub async fn run_backtests_parallel<
     MarketData,
     SummaryInterval,
@@ -143,7 +155,7 @@ where
         + Send
         + Sync
         + 'static,
-    InstrumentData: InstrumentDataState + Default + Send + Sync + 'static,
+    InstrumentData: InstrumentDataState + Send + Sync + 'static,
     Aux: AuxEventSource<InstrumentData::MarketEventKind, ExchangeIndex, AssetIndex, InstrumentIndex>
         + Send
         + Sync
@@ -164,9 +176,11 @@ where
             let (stop, stopped) = AbortHandle::new_pair();
             let args_constant = Arc::clone(&args_constant);
             let runtime = runtime.clone();
+            let span = info_span!("backtest", %id);
             let result = on_own_thread({
                 let stop = stop.clone();
                 move || {
+                    let _in_span = span.entered();
                     // Built on the run's own thread: a data source's futures need not be `Send`.
                     runtime
                         .block_on(Abortable::new(

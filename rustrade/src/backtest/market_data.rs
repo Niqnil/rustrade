@@ -171,6 +171,8 @@ impl<Kind> MarketDataInMemory<Kind> {
 /// it again**. [`run_backtests`](super::run_backtests) shares one `BacktestArgsConstant` across all
 /// its runs, so N strategy configurations cost **1 + N** full source reads — where
 /// [`MarketDataInMemory`] would cost one `Arc` clone each.
+/// [`run_backtests_parallel`](super::run_backtests_parallel) costs the same, with up to its
+/// `max_at_once` reads going on at the same time.
 ///
 /// That is the deliberate price of streaming rather than holding the dataset, and it is the right
 /// trade for a local file. It is
