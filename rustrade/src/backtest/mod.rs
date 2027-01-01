@@ -10,6 +10,7 @@ use crate::{
             assert_aux_corporate_action_effective_times, assert_aux_events_sorted,
         },
         market_data::BacktestMarketData,
+        parallel::Stoppable,
         summary::{BacktestResult, BacktestSummary, MultiBacktestSummary},
         venue_feed::{BacktestVenueFeed, NoVenueFeed},
     },
@@ -41,7 +42,11 @@ use crate::{
     },
 };
 use fnv::{FnvHashMap, FnvHashSet};
-use futures::{Stream, StreamExt, future::try_join_all, stream::FusedStream};
+use futures::{
+    Stream, StreamExt,
+    future::{AbortHandle, try_join_all},
+    stream::FusedStream,
+};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
@@ -68,6 +73,9 @@ pub mod aux_events;
 /// Defines the interface and implementations for different types of market data sources
 /// that can be used in backtests.
 pub mod market_data;
+
+mod parallel;
+pub use parallel::run_backtests_parallel;
 
 /// Contains data structures for representing backtest results and metrics.
 pub mod summary;
@@ -289,9 +297,8 @@ pub struct BacktestArgsDynamic<Strategy, Risk> {
 /// for a file or a network. Over data in memory, which is always ready, the runs go one after
 /// another.
 ///
-/// To use several cores, give each run a task of its own: call [`backtest`] in a
-/// [`tokio::spawn`] on a multi-threaded runtime, with a clone of the [`Arc`] that holds the
-/// constants. The runs then do not cancel one another: that is the caller's to do.
+/// To use several cores, call [`run_backtests_parallel`], which also gives each run its own result
+/// rather than failing the batch with the first.
 ///
 /// # A failing run cancels its siblings
 /// The first run to fail short-circuits the batch: the others are cancelled rather than allowed to
@@ -540,6 +547,79 @@ where
         + Sync,
     VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
 {
+    backtest_stoppable(args_constant, args_dynamic, None).await
+}
+
+/// [`backtest`], which stops drawing on its data once `stop` is aborted: see [`Stoppable`].
+async fn backtest_stoppable<
+    MarketData,
+    SummaryInterval,
+    Strategy,
+    Risk,
+    GlobalData,
+    InstrumentData,
+    Aux,
+    VenueFeed,
+>(
+    args_constant: Arc<
+        BacktestArgsConstant<
+            MarketData,
+            SummaryInterval,
+            EngineState<GlobalData, InstrumentData>,
+            Aux,
+            VenueFeed,
+        >,
+    >,
+    args_dynamic: BacktestArgsDynamic<Strategy, Risk>,
+    stop: Option<AbortHandle>,
+) -> Result<BacktestResult<SummaryInterval, EngineState<GlobalData, InstrumentData>>, RustradeError>
+where
+    MarketData: BacktestMarketData<Kind = InstrumentData::MarketEventKind>,
+    // The simulated venues are fed each market event before the `Engine` sees it, which needs
+    // a way to read a market out of this kind. Satisfied by `DataKind`.
+    InstrumentData::MarketEventKind: VenueMarketUpdate,
+    SummaryInterval: TimeInterval,
+    Strategy: AlgoStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + ClosePositionsStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + CashFlowAttributionStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + OnTradingDisabled<
+            HistoricalClock,
+            EngineState<GlobalData, InstrumentData>,
+            MultiExchangeTxMap,
+            Risk,
+        > + OnDisconnectStrategy<
+            HistoricalClock,
+            EngineState<GlobalData, InstrumentData>,
+            MultiExchangeTxMap,
+            Risk,
+        > + Send
+        + 'static,
+    <Strategy as OnTradingDisabled<
+        HistoricalClock,
+        EngineState<GlobalData, InstrumentData>,
+        MultiExchangeTxMap,
+        Risk,
+    >>::OnTradingDisabled: Debug + Clone + Send,
+    <Strategy as OnDisconnectStrategy<
+        HistoricalClock,
+        EngineState<GlobalData, InstrumentData>,
+        MultiExchangeTxMap,
+        Risk,
+    >>::OnDisconnect: Debug + Clone + Send,
+    Risk: RiskManager<State = EngineState<GlobalData, InstrumentData>> + Send + 'static,
+    GlobalData: for<'a> Processor<&'a MarketEvent<InstrumentIndex, InstrumentData::MarketEventKind>>
+        + for<'a> Processor<&'a AccountEvent>
+        + Debug
+        + Clone
+        + Default
+        + Send
+        + 'static,
+    InstrumentData: InstrumentDataState + Send + 'static,
+    Aux: AuxEventSource<InstrumentData::MarketEventKind, ExchangeIndex, AssetIndex, InstrumentIndex>
+        + Send
+        + Sync,
+    VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
+{
     // Lazily merge the market stream with the auxiliary (non-market) events into a single
     // time-ordered stream BEFORE the engine channel, so an injected event (e.g. a corporate action)
     // is processed at the correct point in simulated time. The market side stays lazy — it is never
@@ -551,8 +631,15 @@ where
     // Boxed so the merged feed is `Unpin`, which is what lets the engine poll it inline via
     // `async_run` rather than through a forwarding task. A `BacktestMarketData` source is an
     // `impl Stream` with no `Unpin` guarantee, and this is the one place that can pin it.
-    let raw_market = Box::pin(args_constant.market_data.stream().await?);
-    let venue_feed = args_constant.venue_feed.venue_stream().await?;
+    let raw_market = Box::pin(Stoppable::new(
+        args_constant.market_data.stream().await?,
+        stop.clone(),
+    ));
+    let venue_feed = args_constant
+        .venue_feed
+        .venue_stream()
+        .await?
+        .map(|feed| Stoppable::new(feed, stop));
     // The aux side is tiny (corporate actions / expiries number in the handful), so collecting it is
     // cheap and lets the merge peek it synchronously.
     let aux = args_constant.aux_events.aux_events().collect::<Vec<_>>();
