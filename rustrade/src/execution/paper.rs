@@ -606,8 +606,8 @@ impl PaperVenue {
     /// before the split puts those on the wrong scale. Waiting for this call's answer does not rule
     /// that out, as the answer does not travel on the account stream.
     ///
-    /// Nor does the venue's answer to an order request: one in flight as the split is applied can
-    /// be answered before it and reach the `Engine` after it. See "After a split" on
+    /// Nor does the venue's answer to an order request: one made just before the split can reach
+    /// the `Engine` after it, and one made just after can reach it before. See "After a split" on
     /// [`TrackedOrder`](crate::engine::state::order::TrackedOrder).
     ///
     /// Call this when the action takes effect. The venue applies it when the request reaches it,
@@ -619,13 +619,14 @@ impl PaperVenue {
     ///
     /// **If the account stream loses it,** the `Engine` stays on the old scale, and nothing says
     /// so: a stream that lags is opened again with a snapshot, which does not say a split was
-    /// applied, and a venue reports no position in an equity for the `Engine` to compare. So after
-    /// the account stream reconnects
-    /// ([`AccountStreamEvent::Reconnecting`](crate::execution::AccountStreamEvent)), make this call
-    /// again for each action it may have lost, **with the same arguments**. The venue changes
-    /// nothing, answers `AlreadyApplied`, and announces the action again with a report of each open
-    /// order it concerns. An `Engine` that has it skips it. Do so before trading on, as an `Engine`
-    /// that lost it rescales the fills it was told of since the split with the rest.
+    /// applied, and a venue reports no position in an equity for the `Engine` to compare. So make
+    /// this call again for each action it may have lost, **with the same arguments**, once the
+    /// `Engine` has the first account snapshot after an
+    /// [`AccountStreamEvent::Reconnecting`](crate::execution::AccountStreamEvent). Before that
+    /// snapshot the new stream may not be open, and the announcement would be lost too. The venue
+    /// changes nothing, answers `AlreadyApplied`, and announces the action again with a report of
+    /// each open order it concerns. An `Engine` that has it skips it. Do so before trading on, as
+    /// an `Engine` that lost it rescales the fills it was told of since the split with the rest.
     ///
     /// Undo a split with a [`CorporateActionKind::UndoStockSplit`], in the same way.
     /// `effective_time` is not used then, as the split's own is on record. An `Engine` holding

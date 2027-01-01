@@ -228,9 +228,13 @@ pub struct Orders<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex>(
 /// - A fill from before a reverse split that arrives after it counts its cumulative on the old,
 ///   larger scale, so it advances the rescaled order, and may retire it.
 ///
-/// A paper venue's answer to an open, a cancel or an amend does not travel on that stream, so one
-/// made just before the split can arrive after it. An amend's then puts the order back on its old
-/// scale until the next report.
+/// A paper venue's answer to an open, a cancel or an amend does not travel on that stream, so an
+/// answer and a split made at nearly the same time can arrive in either order:
+/// - An amend's answer from before the split that arrives after it puts the order back on its old
+///   scale until the next report. If what had filled by then, on the new scale, is no less than the
+///   old quantity, the order is no longer tracked, though it still rests at the venue.
+/// - An open's answer from after the split that arrives before it has the order rescaled with the
+///   rest, though the venue took it on the terms sent, until the next report.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TrackedOrder<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex> {
     /// The order as tracked.

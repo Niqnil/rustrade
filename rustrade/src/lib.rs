@@ -277,7 +277,10 @@ pub enum EngineEvent<
     /// - **Not for a simulated venue's instrument in paper trading.** That venue announces an
     ///   action it applies on its account stream, as an
     ///   [`AccountEventKind::CorporateAction`](rustrade_execution::AccountEventKind::CorporateAction),
-    ///   and the engine handles that as it does this event: see
+    ///   and the engine handles that as it does this event, except for an open or amend the venue
+    ///   has not answered: see
+    ///   [`Engine::process_venue_corporate_action`](engine::Engine::process_venue_corporate_action)
+    ///   and
     ///   [`PaperVenue::apply_corporate_action`](execution::paper::PaperVenue::apply_corporate_action).
     ///   In a backtest the event goes in the source all the same, and the runner passes it to the
     ///   venue.

@@ -4007,6 +4007,19 @@ fn corporate_action_replica_parity_floor_split(by_venue: bool) {
     // A resting order, half filled, which the split rescales in both.
     engine.process(account_event_order_response(0, 4, Side::Buy, 1.0, 0.5));
 
+    // An unanswered order routed to each position. The route to the one floored to zero goes, and
+    // the other stays.
+    for leg in ["survivor", "dust"] {
+        send_open_order_with_position_id(
+            &mut engine,
+            ClientOrderId::new(format!("to-{leg}")),
+            PositionId::new(leg),
+            Side::Buy,
+            dec!(100),
+            ReduceOnly::No,
+        );
+    }
+
     // Seed the replica from the exact pre-split state.
     let pre_split_state = engine.state.clone();
 
@@ -4093,6 +4106,17 @@ fn corporate_action_replica_parity_floor_split(by_venue: bool) {
         order.state.open_meta().map(|open| open.filled_quantity),
         Some(dec!(0.25))
     );
+
+    // The unanswered orders are rescaled at a split injected, and left as sent at one the venue
+    // announced.
+    let unanswered = live_instrument
+        .orders
+        .get(&ClientOrderId::new("to-survivor"))
+        .expect("still tracked");
+    let expected = if by_venue { dec!(1) } else { dec!(0.5) };
+    assert_eq!(unanswered.quantity, expected);
+    let routed = live_instrument.position_ids.values().collect::<Vec<_>>();
+    assert_eq!(routed, [&survivor_id]);
 
     // Idempotency key recorded in both.
     assert!(

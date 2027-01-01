@@ -1034,11 +1034,13 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// [`process_corporate_action`](Self::process_corporate_action) applies one injected, and
     /// returns the same outputs.
     ///
-    /// It differs in what the venue has not answered yet. The venue reports what it took before the
-    /// action ahead of the announcement, so a request still unanswered reached it after, and is on
-    /// the terms it was sent with there. So an order whose open is unanswered is not rescaled, nor
-    /// listed in the [`EngineOutput::OpenOrdersAtSplit`], and the new values of an unanswered amend
-    /// are kept as sent.
+    /// It differs in what the venue has not answered yet: an order whose open is unanswered is not
+    /// rescaled, nor listed in the [`EngineOutput::OpenOrdersAtSplit`], and the new values of an
+    /// unanswered amend are kept as sent. A simulated run delivers the answers to what the venue
+    /// took before the action ahead of the announcement, so a request still unanswered reached the
+    /// venue after it, and is on the terms it was sent with there. In paper trading the answers
+    /// travel apart from the announcement: see "After a split" on
+    /// [`TrackedOrder`](crate::engine::state::order::TrackedOrder) for when they cross.
     pub fn process_venue_corporate_action<OnTradingDisabled, OnDisconnect>(
         &mut self,
         action: &VenueCorporateAction,
@@ -2043,7 +2045,9 @@ pub enum EngineOutput<
 
     /// The orders an instrument tracked when a split was applied, with the terms the engine
     /// rescaled each to. Also those it put back when the split was undone: there, `pre_split` holds
-    /// the terms before the undoing and `post_split` those after it.
+    /// the terms before the undoing and `post_split` those after it. At a split a venue announced,
+    /// it leaves out an order whose open is unanswered, which is not rescaled: see
+    /// [`Engine::process_venue_corporate_action`].
     ///
     /// The engine rescales its **view** of each order exactly (quantity and filled quantity × the
     /// ratio, prices ÷ the ratio, no rounding) and takes the venue's next report of it whatever it
