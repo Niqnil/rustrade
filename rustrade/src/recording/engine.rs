@@ -1,6 +1,6 @@
 //! The hook a run loop records through: an engine that records what it processes.
 
-use super::{Recorder, Recording, RecordingOptions};
+use super::{RecordSink, Recorder, Recording, RecordingOptions};
 use crate::{
     EngineEvent,
     engine::{
@@ -29,10 +29,13 @@ use crate::{
 /// [`SimStepper`](crate::execution::sim::SimStepper), and a loop that calls
 /// [`Engine::update_from_account_stream`] or another of the engine's methods itself, drive a plain
 /// `Engine`: hand their audits to a [`Recorder`] instead.
+///
+/// What is recorded goes to its `Sink`: a [`Recording`] in memory, or with
+/// [`with_sink`](Self::with_sink) one of your own.
 #[derive(Debug)]
-pub struct RecordingEngine<Clock, State, ExecutionTxs, Strategy, Risk> {
+pub struct RecordingEngine<Clock, State, ExecutionTxs, Strategy, Risk, Sink = Recording> {
     engine: Engine<Clock, State, ExecutionTxs, Strategy, Risk>,
-    recorder: Recorder,
+    recorder: Recorder<Sink>,
 }
 
 impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
@@ -41,7 +44,7 @@ where
     Clock: EngineClock,
     InstrumentData: InstrumentDataState,
 {
-    /// Record what `engine` does from here on, starting at its clock's instant.
+    /// Record what `engine` does from here on, starting at its clock's instant, in memory.
     pub fn new(
         engine: Engine<
             Clock,
@@ -55,6 +58,43 @@ where
         let recorder = Recorder::new(options, &engine);
         Self { engine, recorder }
     }
+}
+
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Sink>
+    RecordingEngine<
+        Clock,
+        EngineState<GlobalData, InstrumentData>,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+        Sink,
+    >
+where
+    Clock: EngineClock,
+    InstrumentData: InstrumentDataState,
+    Sink: RecordSink,
+{
+    /// As [`new`](RecordingEngine::new), but hand each [`Record`](super::Record) to `sink` as it is
+    /// made. See [`Recorder::with_sink`].
+    pub fn with_sink(
+        engine: Engine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
+        options: RecordingOptions,
+        sink: Sink,
+    ) -> Self {
+        let recorder = Recorder::with_sink(options, &engine, sink);
+        Self { engine, recorder }
+    }
+
+    /// The recorder, for what its sink has [refused](Recorder::refused).
+    pub fn recorder(&self) -> &Recorder<Sink> {
+        &self.recorder
+    }
 
     /// The engine being recorded.
     pub fn engine(
@@ -63,12 +103,13 @@ where
         &self.engine
     }
 
-    /// Stop recording, and give back the engine with what it did.
+    /// Stop recording, and give back the engine with the sink: what it did, as a [`Recording`],
+    /// unless one was given [`with_sink`](Self::with_sink). See [`Recorder::finish`].
     pub fn finish(
         mut self,
     ) -> (
         Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>,
-        Recording,
+        Sink,
     ) {
         self.recorder.read(&self.engine.state);
         (self.engine, self.recorder.finish())
@@ -82,6 +123,7 @@ impl<
     ExecutionTxs,
     Strategy,
     Risk,
+    Sink,
     OnTradingDisabled,
     OnDisconnect,
 > Processor<EngineEvent<InstrumentData::MarketEventKind>>
@@ -91,10 +133,12 @@ impl<
         ExecutionTxs,
         Strategy,
         Risk,
+        Sink,
     >
 where
     Clock: EngineClock,
     InstrumentData: InstrumentDataState,
+    Sink: RecordSink,
     Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>: Processor<
             EngineEvent<InstrumentData::MarketEventKind>,
             Audit = EngineAudit<
@@ -119,13 +163,14 @@ where
     }
 }
 
-impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Audit> Auditor<Audit>
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Sink, Audit> Auditor<Audit>
     for RecordingEngine<
         Clock,
         EngineState<GlobalData, InstrumentData>,
         ExecutionTxs,
         Strategy,
         Risk,
+        Sink,
     >
 where
     Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>:
@@ -146,13 +191,14 @@ where
     }
 }
 
-impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk> SyncShutdown
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Sink> SyncShutdown
     for RecordingEngine<
         Clock,
         EngineState<GlobalData, InstrumentData>,
         ExecutionTxs,
         Strategy,
         Risk,
+        Sink,
     >
 where
     Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>:

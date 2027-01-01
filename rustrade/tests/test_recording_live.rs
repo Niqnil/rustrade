@@ -31,7 +31,8 @@ use rustrade::{
         sim::SimExecutionBuilder,
     },
     recording::{
-        PnlRange, RecordedMarkKind, Recorder, Recording, RecordingEngine, RecordingOptions,
+        PnlRange, RebuildError, Record, RecordKind, RecordRefused, RecordSink, RecordedMarkKind,
+        Recorder, Recording, RecordingEngine, RecordingOptions, RunId,
     },
     risk::DefaultRiskManager,
     strategy::DefaultStrategy,
@@ -45,6 +46,7 @@ use rustrade_data::{
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
     balance::{AssetBalance, Balance},
+    cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, VenueLatency},
     error::{
         AccountReinitFailure, AccountStreamInitError, ClientError, ConnectivityError, OrderError,
@@ -655,4 +657,357 @@ fn fills_are_sampled_within_an_interval_when_asked() {
     assert_eq!(times(&filled), [(20, dec!(1)), (40, dec!(1))]);
     assert_eq!(filled.max_drawdown(usdt()), thinned.max_drawdown(usdt()));
     assert_eq!(filled.pnl.len(), 2);
+}
+
+/// Every kind of thing there is to record, from a position held with no price, with the clock at
+/// each event's second.
+fn eventful() -> Vec<(i64, Event)> {
+    let flow = CashFlow::new(
+        CashFlowKind::Funding {
+            rate: None,
+            position_quantity: None,
+        },
+        usdt(),
+        dec!(-2),
+        Some(BTC),
+        at(4),
+        None,
+    );
+    let opened_with = AccountSnapshot {
+        exchange: ExchangeIndex(0),
+        balances: vec![AssetBalance {
+            asset: usdt(),
+            balance: Balance::new(dec!(500), dec!(500)),
+            time_exchange: at(0),
+        }],
+        instruments: vec![],
+    };
+    vec![
+        (1, account(AccountEventKind::Snapshot(opened_with)).into()),
+        (2, price(2, dec!(110))),
+        (3, fill("more", Side::Buy, dec!(1), dec!(105)).into()),
+        (4, account(AccountEventKind::CashFlow(flow)).into()),
+        (5, usdt_balance(dec!(393)).into()),
+        (6, AccountStreamEvent::Reconnecting(EXCHANGE).into()),
+        (7, price(7, dec!(90))),
+        (8, flat_at_venue().into()),
+        (9, fill("out", Side::Sell, dec!(2), dec!(95)).into()),
+        (30, price(30, dec!(96))),
+    ]
+}
+
+/// Records `events` one way and the other: in memory, and as records.
+fn both_ways(options: &RecordingOptions, events: &[(i64, Event)]) -> (Recording, Vec<Record>) {
+    let whole = recorded(dec!(1), options.clone(), events.iter().cloned());
+
+    let mut records = Vec::new();
+    let sink = |record| {
+        records.push(record);
+        Ok(())
+    };
+    let (engine, clock) = engine(dec!(1));
+    let mut engine = RecordingEngine::with_sink(engine, options.clone(), sink);
+    for (secs, event) in events {
+        clock.set(*secs);
+        engine.process(event.clone());
+    }
+    assert_eq!(engine.recorder().refused(), 0);
+    drop(engine.finish());
+    (whole, records)
+}
+
+fn live() -> RecordingOptions {
+    RecordingOptions::default().with_run_id(RunId::new("live-1"))
+}
+
+/// The name a record's kind is stored under.
+fn stored_kind(record: &Record) -> String {
+    match &serde_json::to_value(record).unwrap()["kind"] {
+        serde_json::Value::String(name) => name.clone(),
+        kind => kind.as_object().unwrap().keys().next().unwrap().clone(),
+    }
+}
+
+/// Stored as JSON, out of order and some of them twice, the records give the recording the run has
+/// in memory.
+#[test]
+fn records_make_the_recording_the_run_has_in_memory() {
+    let interval = live().with_interval(Duration::from_secs(4));
+    for options in [live(), interval.clone(), interval.with_fill_samples()] {
+        let (whole, records) = both_ways(&options, &eventful());
+
+        let mut kinds = records.iter().map(stored_kind).collect::<Vec<_>>();
+        assert_eq!(kinds.first().unwrap(), "Started");
+        assert_eq!(kinds.last().unwrap(), "Finished");
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(
+            kinds,
+            [
+                "Balance",
+                "CashFlow",
+                "Exit",
+                "Fill",
+                "Finished",
+                "Mark",
+                "OpeningBalance",
+                "OpeningPnl",
+                "Pnl",
+                "Position",
+                "Started"
+            ]
+        );
+        assert!(
+            records
+                .iter()
+                .map(|record| record.sequence)
+                .eq(0..records.len() as u64)
+        );
+        assert!(records.is_sorted_by_key(|record| record.time));
+        assert!(records.iter().all(|record| record.run_id == options.run_id));
+
+        let stored = records.iter().rev().chain(&records[..5]);
+        let stored = stored.map(|record| serde_json::to_string(record).unwrap());
+        let read = stored.map(|json| serde_json::from_str::<Record>(&json).unwrap());
+        let rebuilt = Recording::from_records(read).unwrap();
+        assert_eq!(rebuilt.recording, whole);
+        assert_eq!(
+            (rebuilt.finished, rebuilt.missing, rebuilt.unknown),
+            (true, 0, 0)
+        );
+    }
+}
+
+/// The names a stored record has: one that changes no longer reads what was stored.
+#[test]
+fn a_record_is_stored_under_these_names() {
+    let (_, records) = both_ways(&live(), &[]);
+    let finished = serde_json::to_value(records.last().unwrap()).unwrap();
+    let time = at(0).to_string();
+    let sequence = records.len() - 1;
+    assert_eq!(
+        finished,
+        serde_json::json!({
+            "run_id": "live-1", "sequence": sequence, "time": time, "kind": "Finished"
+        })
+    );
+}
+
+/// Without its last records, as a crash leaves them, and two more.
+#[test]
+fn a_recording_made_from_some_of_the_records_says_what_is_missing() {
+    let (whole, mut records) = both_ways(&live(), &eventful());
+    assert!(matches!(records.pop().unwrap().kind, RecordKind::Finished));
+    let fill = |record: &Record| matches!(record.kind, RecordKind::Fill(_));
+    records.remove(records.iter().position(fill).unwrap());
+    let mark = |record: &Record| matches!(record.kind, RecordKind::Mark(_));
+    records.remove(records.iter().position(mark).unwrap());
+
+    let rebuilt = Recording::from_records(records).unwrap();
+    assert_eq!(
+        (rebuilt.finished, rebuilt.missing, rebuilt.unknown),
+        (false, 2, 0)
+    );
+    assert_eq!(rebuilt.recording.fills, whole.fills[1..]);
+    assert_eq!(rebuilt.recording.marks, whole.marks[1..]);
+    assert_eq!(rebuilt.recording.pnl, whole.pnl);
+    // The price of 30 left nothing to record: only the lost record of the finish was of then.
+    assert_eq!(
+        (rebuilt.recording.time_end, whole.time_end),
+        (at(9), at(30))
+    );
+}
+
+/// A kind a later version adds, and a known one holding what this version cannot read.
+#[test]
+fn a_record_this_version_cannot_read_is_counted_and_left_out() {
+    let (whole, records) = both_ways(&live(), &eventful());
+    let is_fill = |record: &Record| matches!(record.kind, RecordKind::Fill(_));
+    let damaged = records.iter().position(is_fill).unwrap();
+    let last = records.len() - 1;
+    let stored = records.iter().enumerate().map(|(index, record)| {
+        let mut record = serde_json::to_value(record).unwrap();
+        if index == damaged {
+            record["kind"]["Fill"]["quantity_after"] = "many".into();
+        } else if index == last {
+            record["kind"] = serde_json::json!({ "Rebalanced": { "to": 3 } });
+        }
+        serde_json::from_value::<Record>(record).unwrap()
+    });
+    let rebuilt = Recording::from_records(stored).unwrap();
+    assert_eq!(
+        (rebuilt.finished, rebuilt.missing, rebuilt.unknown),
+        (false, 0, 2)
+    );
+    assert_eq!(rebuilt.recording.fills, whole.fills[1..]);
+    assert_eq!(rebuilt.recording.exits, whole.exits);
+    assert_eq!(rebuilt.recording.time_end, whole.time_end);
+}
+
+#[test]
+fn records_that_are_not_one_whole_run_are_refused() {
+    let run = |id| both_ways(&live().with_run_id(RunId::new(id)), &eventful()).1;
+    let records = run("a");
+    let refused = |records: Vec<Record>| Recording::from_records(records).unwrap_err();
+
+    assert_eq!(refused(vec![]), RebuildError::NoStart);
+    assert_eq!(refused(records[1..].to_vec()), RebuildError::NoStart);
+    let id = |id| Some(RunId::new(id));
+    assert_eq!(
+        refused([records.clone(), run("b")].concat()),
+        RebuildError::SeveralRuns(id("a"), id("b"))
+    );
+
+    // Another run given the same id, which did something else from its first event on.
+    let options = live().with_run_id(RunId::new("a"));
+    let (_, other) = both_ways(&options, &[(1, price(1, dec!(7)))]);
+    let differ = records.iter().zip(&other).position(|(one, two)| one != two);
+    assert_eq!(
+        refused([records.clone(), other].concat()),
+        RebuildError::Conflict(differ.unwrap() as u64)
+    );
+
+    // One that starts a run again.
+    let mut again = records.clone();
+    again.push(records[0].clone());
+    let last = again.len() - 1;
+    again[last].sequence = last as u64;
+    assert_eq!(refused(again), RebuildError::Conflict(last as u64));
+
+    let mut newer = records;
+    let RecordKind::Started(start) = &mut newer[0].kind else {
+        panic!("a run begins with its start")
+    };
+    start.format += 1;
+    let refused = refused(newer);
+    assert_eq!(refused, RebuildError::NewerFormat(2));
+    assert!(refused.to_string().contains("format 2 is newer than 1"));
+}
+
+/// Takes what it is told to, and keeps it.
+#[derive(Debug)]
+struct Picky {
+    taken: Vec<Record>,
+    takes: fn(&Record) -> bool,
+}
+
+impl RecordSink for Picky {
+    fn take_record(&mut self, record: Record) -> Result<(), RecordRefused> {
+        if !(self.takes)(&record) {
+            return Err(RecordRefused);
+        }
+        self.taken.push(record);
+        Ok(())
+    }
+}
+
+/// Refusing neither stops the run nor changes what else is recorded, and it shows.
+#[test]
+fn a_record_the_sink_refuses_is_counted_and_leaves_a_gap() {
+    let (whole, records) = both_ways(&live(), &eventful());
+    let sink = Picky {
+        taken: vec![],
+        takes: |record| !matches!(record.kind, RecordKind::Fill(_) | RecordKind::Finished),
+    };
+    let (engine, clock) = engine(dec!(1));
+    let mut engine = RecordingEngine::with_sink(engine, live(), sink);
+    for (secs, event) in eventful() {
+        clock.set(secs);
+        engine.process(event);
+    }
+    assert_eq!(engine.recorder().refused(), 2);
+    let taken = engine.finish().1.taken;
+    let expected = records
+        .into_iter()
+        .filter(|record| !matches!(record.kind, RecordKind::Fill(_) | RecordKind::Finished));
+    assert_eq!(taken, expected.collect::<Vec<_>>());
+
+    let rebuilt = Recording::from_records(taken).unwrap();
+    assert_eq!((rebuilt.finished, rebuilt.missing), (false, 2));
+    assert!(rebuilt.recording.fills.is_empty());
+    assert_eq!(rebuilt.recording.pnl, whole.pnl);
+}
+
+/// The sample of 0 to 10 is handed over at the first event after 10, though that changes nothing,
+/// not at the next change.
+#[test]
+fn an_intervals_sample_is_handed_over_once_the_interval_is_past() {
+    let (tx, rx) = std::sync::mpsc::channel::<Record>();
+    let sink = move |record| tx.send(record).map_err(|_| RecordRefused);
+    let (engine, clock) = engine(dec!(1));
+    let interval = live().with_interval(Duration::from_secs(10));
+    let mut engine = RecordingEngine::with_sink(engine, interval, sink);
+    let mut samples_after = |secs, event| {
+        clock.set(secs);
+        engine.process(event);
+        let samples = rx.try_iter().filter_map(|record| match record.kind {
+            RecordKind::Pnl(sample) => Some((record.time, sample.time, sample.net.close)),
+            _ => None,
+        });
+        samples.collect::<Vec<_>>()
+    };
+    // A bound belongs to the interval it ends, so what it opened with is of the one before.
+    assert_eq!(
+        samples_after(3, price(3, dec!(110))),
+        [(at(3), at(0), dec!(0))]
+    );
+    assert_eq!(samples_after(5, price(5, dec!(120))), []);
+    assert_eq!(samples_after(10, price(10, dec!(120))), []);
+    assert_eq!(
+        samples_after(11, price(11, dec!(120))),
+        [(at(11), at(5), dec!(20))]
+    );
+    assert_eq!(samples_after(25, price(25, dec!(120))), []);
+}
+
+/// What a `System` records is out of it before it ends.
+#[tokio::test(start_paused = true)]
+async fn a_system_hands_its_records_over_as_it_runs() {
+    let instruments = instruments();
+    let clock = TokioClock::starting_at(at(0));
+    let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+    let (tap, feed) = PaperMarketFeed::tap(market_rx);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Record>(1_000);
+    let system = SystemBuilder::new(SystemArgs::new(
+        &instruments,
+        vec![],
+        clock,
+        Strategy::default(),
+        Risk::default(),
+        tap,
+        DefaultGlobalData,
+        |_| DefaultInstrumentMarketData::default(),
+    ))
+    .engine_feed_mode(EngineFeedMode::Stream)
+    .paper_venue(config(), PaperOptions::default(), &feed)
+    .build::<Event, _>()
+    .unwrap()
+    .with_recording_sink(live(), move |record| {
+        tx.try_send(record).map_err(|_| RecordRefused)
+    })
+    .init()
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let reconnecting = MarketStreamEvent::Reconnecting(EXCHANGE);
+    market_tx.unbounded_send(reconnecting).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut records = Vec::new();
+    while let Ok(record) = rx.try_recv() {
+        records.push(record);
+    }
+    let running = Recording::from_records(records.clone()).unwrap();
+    assert!(!running.finished);
+    let marked = running.recording.marks.iter().map(|mark| &mark.kind);
+    assert!(marked.eq([&down(MarketData)]));
+    assert_eq!(running.recording.capital(usdt()), Some(dec!(1_000)));
+
+    let (engine, _) = system.shutdown().await.unwrap();
+    drop(engine.finish());
+    while let Some(record) = rx.recv().await {
+        records.push(record);
+    }
+    let whole = Recording::from_records(records).unwrap();
+    assert_eq!((whole.finished, whole.missing), (true, 0));
 }

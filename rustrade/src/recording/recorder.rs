@@ -1,4 +1,4 @@
-//! Turns what an engine processed, and the state it left, into a [`Recording`].
+//! Turns what an engine processed, and the state it left, into the [`Record`]s of a run.
 //!
 //! Three steps, which the hooks call in this order for each instant:
 //! 1. [`Recorder::observe`] keeps what an event's audit reports, and notes which instruments and
@@ -9,8 +9,8 @@
 
 use super::{
     BalanceSample, OpeningPnl, OpeningPosition, PnlRange, PnlSample, PositionSample,
-    RECORDING_FORMAT, RecordedCashFlow, RecordedMark, RecordedMarkKind, Recording,
-    RecordingOptions, signed_quantity,
+    RECORDING_FORMAT, Record, RecordKind, RecordSink, RecordedCashFlow, RecordedMark,
+    RecordedMarkKind, Recording, RecordingOptions, RecordingStart, RunId, signed_quantity,
 };
 use crate::{
     EngineEvent,
@@ -34,7 +34,7 @@ use rustrade_execution::{AccountEvent, AccountEventKind, balance::Balance};
 use rustrade_instrument::{
     asset::AssetIndex,
     exchange::{ExchangeId, ExchangeIndex},
-    instrument::{Instrument, InstrumentIndex},
+    instrument::InstrumentIndex,
 };
 use std::time::Duration;
 use tracing::warn;
@@ -82,9 +82,18 @@ use tracing::warn;
 /// [`Engine::process_venue_corporate_action`] to the audit before recording it.
 ///
 /// For a run loop, use a [`RecordingEngine`](super::RecordingEngine).
+///
+/// What it records goes to its `Sink`: a [`Recording`] in memory, or with
+/// [`with_sink`](Self::with_sink) one of your own.
 #[derive(Debug)]
-pub struct Recorder {
-    recording: Recording,
+pub struct Recorder<Sink = Recording> {
+    output: Output<Sink>,
+    options: RecordingOptions,
+    /// The engine's exchanges, each at its index.
+    exchanges: Vec<ExchangeId>,
+    time_start: Timestamp,
+    /// Whether what the account opened with is known, for each asset by its index.
+    opening_known: Vec<bool>,
     /// The instant being recorded. Everything before it is written, or held in `instruments` and
     /// `quotes` for the interval it is in.
     instant: Timestamp,
@@ -103,12 +112,49 @@ pub struct Recorder {
     quotes: Vec<QuoteTrack>,
     /// The instruments with a held sample.
     holding: Vec<usize>,
+    /// Empty but while the held samples of the quote assets are written. Kept for its memory.
+    writing: Vec<PnlSample>,
     /// The interval the held samples are in.
     interval: Option<i128>,
     /// Whether a fill was booked at `instant`.
     filled: bool,
     /// The streams that went down and have sent nothing since.
     down: Vec<(ExchangeIndex, ConnectivityDimension)>,
+}
+
+/// Numbers the records, and hands them to the sink.
+#[derive(Debug)]
+struct Output<Sink> {
+    sink: Sink,
+    run_id: Option<RunId>,
+    /// The next record's.
+    sequence: u64,
+    refused: u64,
+}
+
+impl<Sink> Output<Sink>
+where
+    Sink: RecordSink,
+{
+    fn write(&mut self, time: Timestamp, kind: RecordKind) {
+        let record = Record {
+            run_id: self.run_id.clone(),
+            sequence: self.sequence,
+            time,
+            kind,
+        };
+        self.sequence += 1;
+        if self.sink.take_record(record).is_err() {
+            if self.refused == 0 {
+                let sequence = self.sequence - 1;
+                warn!(
+                    sequence,
+                    "the sink refused a record - going on without it, and counting any more"
+                );
+            }
+            self.refused += 1;
+        }
+    }
 }
 
 /// One instrument's PnL over time.
@@ -144,6 +190,16 @@ struct QuoteTrack {
     unreadable: bool,
     range: RangeTrack,
     held: Option<PnlSample>,
+}
+
+impl QuoteTrack {
+    /// The PnL there already was when the recording began, as far as it is known.
+    fn opening(&self) -> OpeningPnl {
+        OpeningPnl {
+            asset: self.asset,
+            net: self.range.opening,
+        }
+    }
 }
 
 /// An instrument's position and PnL at one instant.
@@ -325,7 +381,7 @@ impl DirtySet {
 }
 
 impl Recorder {
-    /// Record what `engine` does from here on, starting at its clock's instant.
+    /// Record what `engine` does from here on, starting at its clock's instant, in memory.
     ///
     /// Before a [`SimStepper`](crate::execution::sim::SimStepper)'s first call: the account's
     /// opening balances reach the engine in that one.
@@ -343,20 +399,55 @@ impl Recorder {
         Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
+        // Replaced by the recording's first record.
+        let empty = Recording::from(RecordingStart {
+            format: RECORDING_FORMAT,
+            time_start: engine.clock.time(),
+            options: RecordingOptions::default(),
+            exchanges: Vec::new(),
+            assets: Vec::new(),
+            instruments: Vec::new(),
+            opening_balances: Vec::new(),
+            opening_positions: Vec::new(),
+            opening_pnl: Vec::new(),
+        });
+        Self::with_sink(options, engine, empty)
+    }
+}
+
+impl<Sink> Recorder<Sink>
+where
+    Sink: RecordSink,
+{
+    /// As [`new`](Recorder::new), but hand each [`Record`] to `sink` as it is made, the run's
+    /// [`Started`](RecordKind::Started) in this call: if the sink refuses that one, no recording
+    /// can be made of the others. See [Records as they happen](super#records-as-they-happen).
+    pub fn with_sink<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>(
+        options: RecordingOptions,
+        engine: &Engine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
+        sink: Sink,
+    ) -> Self
+    where
+        Clock: EngineClock,
+        InstrumentData: InstrumentDataState,
+    {
         let time = engine.clock.time();
         let state = &engine.state;
-        let instruments: Vec<Instrument<_, _>> = state
+
+        // What a drawdown is first measured from.
+        let mut quotes = Vec::<QuoteTrack>::new();
+        let tracks = state
             .instruments
             .0
             .values()
-            .map(|state| state.instrument.clone())
-            .collect();
-
-        let mut quotes = Vec::<QuoteTrack>::new();
-        let tracks = instruments
-            .iter()
-            .map(|instrument| {
-                let asset = instrument.underlying.quote;
+            .map(|state| {
+                let asset = state.instrument.underlying.quote;
                 let quote = quotes
                     .iter()
                     .position(|quote| quote.asset == asset)
@@ -371,15 +462,19 @@ impl Recorder {
                         });
                         quotes.len() - 1
                     });
+                let held = PositionValue::read(state).and_then(|value| Some((value, value.net()?)));
+                // One that cannot be represented is warned of when it is read below.
+                let (value, net) = held.unwrap_or((PositionValue::FLAT, Decimal::ZERO));
+                quotes[quote].range.gained_before(net);
                 InstrumentTrack {
                     quote,
-                    value: PositionValue::FLAT,
-                    written: Some(PositionValue::FLAT),
+                    value,
+                    written: (value == PositionValue::FLAT).then_some(value),
                     written_net: Decimal::ZERO,
-                    unvalued_opening: false,
+                    unvalued_opening: value.unrealised.is_none(),
                     listed: false,
                     unreadable: false,
-                    range: RangeTrack::new(Decimal::ZERO),
+                    range: RangeTrack::new(net),
                     held: None,
                 }
             })
@@ -412,60 +507,76 @@ impl Recorder {
         opening_positions
             .sort_by(|a, b| (a.instrument, &a.position_id).cmp(&(b.instrument, &b.position_id)));
 
+        let start = RecordingStart {
+            format: RECORDING_FORMAT,
+            time_start: time,
+            options: options.clone(),
+            exchanges: state.connectivity.exchange_ids().copied().collect(),
+            assets,
+            instruments: state
+                .instruments
+                .0
+                .values()
+                .map(|state| state.instrument.clone())
+                .collect(),
+            opening_balances,
+            opening_positions,
+            opening_pnl: quotes.iter().map(QuoteTrack::opening).collect(),
+        };
         let mut recorder = Self {
+            output: Output {
+                sink,
+                run_id: options.run_id.clone(),
+                sequence: 0,
+                refused: 0,
+            },
+            options,
+            exchanges: start.exchanges.clone(),
+            time_start: time,
+            opening_known: state
+                .assets
+                .assets()
+                .map(|asset| asset.balance.is_some())
+                .collect(),
             instant: time,
             clock: time,
-            dirty_instruments: DirtySet::all(instruments.len()),
-            dirty_assets: DirtySet::all(assets.len()),
-            balances: vec![None; assets.len()],
+            dirty_instruments: DirtySet::all(tracks.len()),
+            dirty_assets: DirtySet::all(start.assets.len()),
+            balances: vec![None; start.assets.len()],
             changed_balances: Vec::new(),
-            fresh: DirtySet::none(instruments.len()),
+            fresh: DirtySet::none(tracks.len()),
             instruments: tracks,
             quotes,
             holding: Vec::new(),
+            writing: Vec::new(),
             interval: None,
             filled: false,
             down: Vec::new(),
-            recording: Recording {
-                format: RECORDING_FORMAT,
-                time_start: time,
-                time_end: time,
-                options,
-                exchanges: state.connectivity.exchange_ids().copied().collect(),
-                assets,
-                instruments,
-                opening_balances,
-                opening_positions,
-                opening_pnl: Vec::new(),
-                fills: Vec::new(),
-                exits: Vec::new(),
-                cash_flows: Vec::new(),
-                marks: Vec::new(),
-                balances: Vec::new(),
-                positions: Vec::new(),
-                pnl: Vec::new(),
-            },
         };
-        // What a drawdown is first measured from.
+        recorder.write(RecordKind::Started(Box::new(start)));
         recorder.read(state);
-        for track in &mut recorder.instruments {
-            // Checked when it was read.
-            let net = track.value.net().unwrap_or_default();
-            track.range = RangeTrack::new(net);
-            recorder.quotes[track.quote].range.gained_before(net);
-            if track.value != PositionValue::FLAT {
-                track.written = None;
-            }
-            track.unvalued_opening = track.value.unrealised.is_none();
-        }
         recorder
+    }
+
+    /// Hand the sink a record of the instant.
+    fn write(&mut self, kind: RecordKind) {
+        self.output.write(self.instant, kind);
+    }
+
+    /// How many records the sink has refused so far. The first is logged as a warning, and
+    /// [`finish`](Self::finish) logs the total.
+    ///
+    /// Any [`finish`](Self::finish) itself writes are not in it: the sink, which that gives back,
+    /// knows of those.
+    pub fn refused(&self) -> u64 {
+        self.output.refused
     }
 
     /// Record what one call did, given the audits of what it returned and the `engine` as it left
     /// it.
     ///
-    /// It reads the engine and its clock, and does no I/O, so it can be called under a lock that
-    /// guards the engine.
+    /// It reads the engine and its clock, and does no I/O but what its sink does, so it can be
+    /// called under a lock that guards the engine.
     ///
     /// Pass every call's audits, once each, before making the next call: the PnL is read from the
     /// engine as it stands now, and written at the engine clock's instant. Several calls at one
@@ -520,19 +631,23 @@ impl Recorder {
         self.read(&engine.state);
     }
 
-    /// The recording, up to the last instant recorded.
-    pub fn finish(mut self) -> Recording {
+    /// Stop recording at the last instant recorded: write what is left, the samples of that instant
+    /// or interval and then a [`Finished`](RecordKind::Finished), and give back the sink. That is
+    /// the [`Recording`], unless the recorder was made [`with_sink`](Self::with_sink).
+    ///
+    /// A recorder dropped without this leaves those records out.
+    pub fn finish(mut self) -> Sink {
         self.write_instant();
         self.write_held();
-        self.recording.time_end = self.instant;
-        let quotes = self.quotes.iter();
-        self.recording.opening_pnl = quotes
-            .map(|quote| OpeningPnl {
-                asset: quote.asset,
-                net: quote.range.opening,
-            })
-            .collect();
-        self.recording
+        self.write(RecordKind::Finished);
+        let (refused, records) = (self.output.refused, self.output.sequence);
+        if refused > 0 {
+            warn!(
+                refused,
+                records, "the sink refused some of the run's records"
+            );
+        }
+        self.output.sink
     }
 
     /// Keep what `audit` reports, and note what its event may have changed.
@@ -547,7 +662,7 @@ impl Recorder {
             EngineEvent::Market(MarketStreamEvent::Item(event)) => {
                 // Almost always none is down: the exchange is not looked up for every event.
                 if !self.down.is_empty()
-                    && let Some(exchange) = self.recording.exchange_index(event.exchange)
+                    && let Some(exchange) = self.exchange_index(event.exchange)
                 {
                     self.mark_up(ConnectivityDimension::MarketData, exchange);
                 }
@@ -580,11 +695,11 @@ impl Recorder {
                 EngineOutput::FillBooked(fill) => {
                     self.filled = true;
                     self.dirty_instruments.add(fill.trade.instrument.index());
-                    self.recording.fills.push((**fill).clone());
+                    self.write(RecordKind::Fill(fill.clone()));
                 }
                 EngineOutput::PositionExit(exited) => {
                     self.dirty_instruments.add(exited.instrument.index());
-                    self.recording.exits.push((**exited).clone());
+                    self.write(RecordKind::Exit(exited.clone()));
                 }
                 EngineOutput::CashFlowRouted(routed) => {
                     if let CashFlowRouted::Instrument { instrument, .. } = routed {
@@ -595,12 +710,12 @@ impl Recorder {
                         kind: AccountEventKind::CashFlow(flow),
                     })) = &audit.event
                     {
-                        self.recording.cash_flows.push(RecordedCashFlow {
+                        self.write(RecordKind::CashFlow(Box::new(RecordedCashFlow {
                             time: self.instant,
                             exchange: *exchange,
                             flow: flow.clone(),
                             routed: *routed,
-                        });
+                        })));
                     }
                 }
                 EngineOutput::PositionDrift(drift) => {
@@ -613,13 +728,19 @@ impl Recorder {
 
     fn mark(&mut self, kind: RecordedMarkKind) {
         let time = self.instant;
-        self.recording.marks.push(RecordedMark { time, kind });
+        self.write(RecordKind::Mark(Box::new(RecordedMark { time, kind })));
+    }
+
+    /// The index of `exchange`, `None` when it is not one of the engine's.
+    fn exchange_index(&self, exchange: ExchangeId) -> Option<ExchangeIndex> {
+        let index = self.exchanges.iter().position(|id| *id == exchange);
+        index.map(ExchangeIndex)
     }
 
     /// Mark the `stream` of `exchange` as down, unless it already is or the engine does not track
     /// that exchange.
     fn mark_down(&mut self, stream: ConnectivityDimension, exchange: ExchangeId) {
-        let Some(exchange) = self.recording.exchange_index(exchange) else {
+        let Some(exchange) = self.exchange_index(exchange) else {
             return;
         };
         if !self.down.contains(&(exchange, stream)) {
@@ -649,14 +770,13 @@ impl Recorder {
                 // has, is what the account opened with.
                 for stated in &snapshot.balances {
                     let asset = stated.asset;
-                    let known = |opening: &BalanceSample| opening.asset == asset;
                     let unseen = self.balances.get(asset.index()) == Some(&None);
-                    if unseen && !self.recording.opening_balances.iter().any(known) {
-                        self.recording.opening_balances.push(BalanceSample {
-                            time: self.recording.time_start,
+                    if unseen && !std::mem::replace(&mut self.opening_known[asset.index()], true) {
+                        self.write(RecordKind::OpeningBalance(BalanceSample {
+                            time: self.time_start,
                             asset,
                             balance: stated.balance,
-                        });
+                        }));
                     }
                 }
             }
@@ -698,7 +818,10 @@ impl Recorder {
                         track.unvalued_opening = false;
                         let gained = net.saturating_sub(track.value.net().unwrap_or_default());
                         track.range.gained_before(gained);
-                        self.quotes[track.quote].range.gained_before(gained);
+                        let quote = &mut self.quotes[track.quote];
+                        quote.range.gained_before(gained);
+                        let opening = RecordKind::OpeningPnl(quote.opening());
+                        self.output.write(self.instant, opening);
                     }
                     track.value = value;
                     track.unreadable = false;
@@ -743,6 +866,10 @@ impl Recorder {
         if time > self.instant {
             self.write_instant();
             self.instant = time;
+            // Not left until the next change, which can be hours away.
+            if !self.holding.is_empty() {
+                self.enter_interval();
+            }
         } else {
             self.hold_instant();
         }
@@ -755,13 +882,13 @@ impl Recorder {
             .sort_unstable_by_key(|sample| sample.asset);
         for sample in self.changed_balances.drain(..) {
             self.balances[sample.asset.index()] = Some(sample.balance);
-            self.recording.balances.push(sample);
+            let balance = RecordKind::Balance(sample);
+            self.output.write(self.instant, balance);
         }
 
         self.hold_instant();
-        let options = &self.recording.options;
         let filled = std::mem::take(&mut self.filled);
-        if options.interval.is_none() || (filled && options.fill_samples) {
+        if self.options.interval.is_none() || (filled && self.options.fill_samples) {
             self.write_held();
         }
     }
@@ -851,7 +978,6 @@ impl Recorder {
     /// Write the samples held for an interval that ended before the instant.
     fn enter_interval(&mut self) {
         let interval = self
-            .recording
             .options
             .interval
             .map(|length| interval_of(self.instant, length));
@@ -866,21 +992,23 @@ impl Recorder {
         if self.holding.is_empty() {
             return;
         }
-        let recording = &mut self.recording;
         let tracks = &mut self.instruments;
         self.holding
             .sort_unstable_by_key(|index| (tracks[*index].held.map(|held| held.time), *index));
-        let held = self.holding.drain(..);
-        recording
-            .positions
-            .extend(held.filter_map(|index| tracks[index].held.take()));
+        for index in self.holding.drain(..) {
+            if let Some(held) = tracks[index].held.take() {
+                let position = RecordKind::Position(held);
+                self.output.write(self.instant, position);
+            }
+        }
 
-        let from = recording.pnl.len();
         let held = self.quotes.iter_mut();
-        recording
-            .pnl
+        self.writing
             .extend(held.filter_map(|quote| quote.held.take()));
-        recording.pnl[from..].sort_by_key(|sample| sample.time);
+        self.writing.sort_by_key(|sample| sample.time);
+        for held in self.writing.drain(..) {
+            self.output.write(self.instant, RecordKind::Pnl(held));
+        }
     }
 }
 

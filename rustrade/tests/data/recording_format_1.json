@@ -17,7 +17,8 @@
         "50"
       ]
     ],
-    "fill_samples": true
+    "fill_samples": true,
+    "run_id": "run-1"
   },
   "exchanges": [
     "binance_spot"
