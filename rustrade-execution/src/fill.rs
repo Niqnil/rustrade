@@ -283,7 +283,7 @@ pub enum MarketOrderTiming {
     /// decides the rest as on arrival: immediate-or-cancel keeps what the bar's size allows and
     /// ends the remainder, fill-or-kill trades all of it or nothing, and a market order's leftover
     /// is dropped, each ended as [`ImmediateRemainder`] says (cancelled by default). The fill is
-    /// stamped at the bar's instant.
+    /// stamped by the venue's clock, when it is given the bar.
     ///
     /// # When the data ends first
     /// An order still held when its driver runs out of data is retired as expired, filled
@@ -296,11 +296,12 @@ pub enum MarketOrderTiming {
     /// release nothing, combine this with [`StaleMarketPolicy::Wait`].
     ///
     /// # Two bars at one instant
-    /// Only the first bar of an instrument that the venue is given at an instant is a next bar, as
-    /// where bars of two timeframes close together. The other opened before an order sent on the first, so it
-    /// releases nothing, and the order waits for the bar after. An instant is the `time_exchange`
-    /// a bar is observed at: two bars that closed together but are stamped apart are both next
-    /// bars.
+    /// Only the first bar of an instrument that the venue is given as of an instant is a next bar,
+    /// as where bars of two timeframes close together. The other opened before an order sent on the
+    /// first, so it releases nothing, and the order waits for the bar after. The instant is the
+    /// bar's own, [`MarketObservation::as_of`](crate::market::MarketObservation::as_of), or the one
+    /// the venue is given it at where that is `None`: two bars that closed together but are stamped
+    /// apart are both next bars.
     NextBar(NextBarPrice),
 }
 
@@ -320,6 +321,11 @@ pub enum NextBarPrice {
     /// close of the bar before arrives late by its latency alone, and the open is still the best
     /// estimate of what it traded at, so an order within [`MockExecutionConfig::next_bar_grace`] of
     /// the bar's beginning is given the open too.
+    ///
+    /// **On a live feed a bar is also delivered late,** and the next began when it ended, not when
+    /// it came. The default grace allows for latency alone, so an order sent on a bar trades at the
+    /// next one's close if the delivery took longer than the grace leaves: set a grace that covers
+    /// both.
     ///
     /// # When a bar began
     /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the end
@@ -478,8 +484,9 @@ pub enum StaleMarketPolicy {
     /// price, so a fresh market changes nothing for one. A limit order arriving on a stale market
     /// waits for the next bar too, and is decided against that bar's price as a market order is
     /// priced from it. What it does not trade there rests at its limit, joining its queue at that
-    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and its low and high
-    /// count for it from the next bar on, which began once it was queued. On a fresh market a
+    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and lows and highs
+    /// count for it from the first bar that began once it was queued: the next one, or the one
+    /// after that where the bar was delivered late. On a fresh market a
     /// limit order is decided on arrival, as without this policy. A bar reported with zero volume
     /// releases nothing: the orders held for it wait for the next bar something traded in, except
     /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]

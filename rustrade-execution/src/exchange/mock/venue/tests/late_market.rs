@@ -125,6 +125,57 @@ fn a_bar_stamped_ahead_of_the_clock_is_dated_by_the_clock() {
     assert_eq!(venue.time_exchange(), time(60));
 }
 
+/// The same, with a bar before it: the next one began where that ended by the venue's clock, at 60,
+/// and not at the 70 the feed stamped it with.
+#[test]
+fn a_bar_after_one_stamped_ahead_of_the_clock_began_where_that_ended_by_the_clock() {
+    let without_period = |low: &str| {
+        MarketObservation::new(traded("100")).with_bar(Some(ohlc("100", "100", low, "100")))
+    };
+    for bar in [dipped_to as fn(&str) -> MarketObservation, without_period] {
+        for (sent, fills) in [(60, one_at("96")), (65, vec![])] {
+            let mut venue = venue();
+            assert_eq!(give(&mut venue, 70, bar("99"), 60), []);
+            buy_at_96(&mut venue, "1", sent);
+            assert_eq!(
+                give(&mut venue, 130, bar("95"), 120),
+                fills,
+                "sent at {sent}"
+            );
+        }
+    }
+}
+
+/// The bar from 0 to 60 is given after the one from 60 to 120, and did not begin where that ended.
+#[test]
+fn a_bar_given_after_a_later_one_does_not_fill_an_order_sent_after_it_began() {
+    let mut dated = venue();
+    buy_at_96(&mut dated, "1", 30);
+    assert_eq!(give(&mut dated, 120, bar("100", "100", "100"), 121), []);
+    assert_eq!(give(&mut dated, 60, dipped_to("95"), 125), []);
+
+    // By the instants it is given at, the second is taken to end at the clock's 120.
+    let mut undated = venue();
+    buy_at_96(&mut undated, "1", 90);
+    for (low, now) in [("100", 120), ("95", 60)] {
+        let events = undated.apply_market(&instrument_name(), dipped_to(low), time(now));
+        assert_eq!(sizes(&events), []);
+    }
+}
+
+/// The venue's clock had moved to 65 when it was given a bar stamped 60, which it takes as of 65.
+/// The next bar still began at 60, before the order.
+#[test]
+fn a_bar_after_one_given_behind_the_clock_began_at_its_own_label() {
+    let mut venue = venue();
+    advance(&mut venue, time(65));
+    let first = venue.apply_market(&instrument_name(), dipped_to("99"), time(60));
+    assert_eq!(sizes(&first), []);
+    buy_at_96(&mut venue, "1", 65);
+    let next = venue.apply_market(&instrument_name(), dipped_to("95"), time(120));
+    assert_eq!(sizes(&next), []);
+}
+
 /// The venue's clock is at 65 when a bar that ended at 60 is given as of then, by a driver that
 /// stamps with the event's own instant.
 #[test]
@@ -176,6 +227,27 @@ fn a_print_given_out_of_order_takes_back_nothing_matched() {
     buy_at_96(&mut venue, "9", 1);
     assert_eq!(give(&mut venue, 70, print("95", "1"), 71), one_at("96"));
     assert_eq!(give(&mut venue, 50, print("95", "1"), 72), one_at("96"));
+    assert_eq!(give(&mut venue, 120, bar("95", "95", "95"), 121), []);
+}
+
+/// The last print of a bar is given after the bar. It is no print of the next bar, which so counts
+/// in full.
+#[test]
+fn a_print_of_a_bar_given_after_it_does_not_leave_the_next_bar_out() {
+    let mut venue = venue();
+    buy_at_96(&mut venue, "1", 1);
+    assert_eq!(give(&mut venue, 60, dipped_to("99"), 61), []);
+    assert_eq!(give(&mut venue, 59, print("100", "1"), 62), []);
+    assert_eq!(give(&mut venue, 120, dipped_to("95"), 121), one_at("96"));
+}
+
+/// A bar holds its opening instant and not its closing one, so a print there is one of the next.
+#[test]
+fn a_print_at_the_instant_a_bar_ended_is_one_the_next_bar_repeats() {
+    let mut venue = capped();
+    buy_at_96(&mut venue, "5", 1);
+    assert_eq!(give(&mut venue, 60, dipped_to("99"), 61), []);
+    assert_eq!(give(&mut venue, 60, print("95", "1"), 62), one_at("96"));
     assert_eq!(give(&mut venue, 120, bar("95", "95", "95"), 121), []);
 }
 
@@ -262,15 +334,39 @@ fn a_print_of_before_the_open_given_out_of_order_leaves_the_session_seen() {
     assert_eq!(sizes(&outcome.events), one_at("100"));
 }
 
+/// Dated by its delivery, all of the bar would be from after the close.
 #[test]
 fn a_bar_of_the_session_given_after_the_close_still_counts() {
     let mut venue = before_the_open(MarketOrderTiming::OnArrival);
     let _ = give(&mut venue, OPEN + 2, print("100", "1"), OPEN + 2);
     buy_at_96(&mut venue, "1", OPEN + 3);
     assert_eq!(
-        give(&mut venue, CLOSE, dipped_to("95"), CLOSE + 1),
+        give(&mut venue, CLOSE, dipped_to("95"), CLOSE + 61),
         one_at("96")
     );
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+/// An order sent after the close is for the next session. A print of this one, given later still,
+/// fills only an order that was there for it, though the other has the better price.
+#[test]
+fn a_print_of_the_session_given_after_the_close_fills_no_order_queued_for_the_next() {
+    let market = || gtc_buy("market", "1");
+    let limit = || limit_request("limit", Side::Buy, "1", "97", gtc());
+    for (order, price) in [(market(), "95"), (limit(), "97")] {
+        let mut venue = before_the_open(MarketOrderTiming::OnArrival);
+        let _ = give(&mut venue, OPEN + 2, print("100", "1"), OPEN + 2);
+        buy_at_96(&mut venue, "1", OPEN + 3);
+        advance(&mut venue, time(CLOSE + 1));
+        let outcome = venue.open_order(order);
+        assert_eq!(rested_open(&outcome).filled_quantity, Decimal::ZERO);
+
+        let late = print("95", "1");
+        assert_eq!(give(&mut venue, CLOSE - 1, late, CLOSE + 2), one_at("96"));
+        let first = OPEN + DAY;
+        assert_eq!(give(&mut venue, first, late, first), one_at(price));
+    }
 }
 
 // --- Held orders -------------------------------------------------------------------------------
@@ -336,4 +432,42 @@ fn a_bar_given_late_that_repeats_a_print_releases_no_order_sent_after_the_print(
 
     assert_eq!(release(&mut venue, 60, dipped_to("99"), 65), []);
     assert!(holds(&venue));
+}
+
+/// The last bar of the session is given after the close, and releases the order sent in the
+/// session. The one sent after the close is for the next, and waits for that.
+#[test]
+fn a_bar_of_the_session_given_after_the_close_releases_no_order_queued_for_the_next() {
+    let mut venue = before_the_open(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let _ = give(&mut venue, CLOSE - 60, dipped_to("99"), CLOSE - 59);
+    let _ = venue.open_order(gtc_buy("in the session", "1"));
+    advance(&mut venue, time(CLOSE + 1));
+    let _ = venue.open_order(gtc_buy("after the close", "2"));
+
+    let last = bar("91", "90", "92");
+    assert_eq!(release(&mut venue, CLOSE, last, CLOSE + 2), one_at("92"));
+    // A second bar of the session finds only the order that is not for it.
+    assert_eq!(release(&mut venue, CLOSE - 1, last, CLOSE + 3), []);
+    assert!(holds(&venue));
+    let first = OPEN + DAY + 60;
+    assert_eq!(
+        release(&mut venue, first, last, first + 1),
+        vec![(d("91"), d("2"))]
+    );
+}
+
+/// An order sent on a bar given 1 s after it ended comes 1 s into the next, so it trades at that
+/// one's close unless the grace covers the delivery.
+#[test]
+fn an_order_sent_on_a_late_bar_trades_at_the_open_only_within_the_grace() {
+    for (grace, price) in [(999, "95"), (1000, "90")] {
+        let config = spot_config("10", "10000", FeeModelConfig::default())
+            .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+            .with_next_bar_grace(Duration::from_millis(grace));
+        let mut venue = venue_from(&config, 0);
+        let _ = give(&mut venue, 60, dipped_to("99"), 61);
+        let _ = venue.open_order(gtc_buy("held", "1"));
+        let next = bar("90", "90", "95");
+        assert_eq!(release(&mut venue, 120, next, 121), one_at(price));
+    }
 }

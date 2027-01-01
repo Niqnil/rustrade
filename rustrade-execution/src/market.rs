@@ -492,9 +492,10 @@ impl MarketObservation {
         Self { as_of, ..self }
     }
 
-    /// The instant that identifies this observation, given to a venue at `time_exchange`: its own,
-    /// if it states one.
-    pub(crate) fn observed_at(&self, time_exchange: Timestamp) -> Timestamp {
+    /// The instant that tells this observation, given to a venue at `time_exchange`, from another:
+    /// its own, if it states one, even one ahead of the venue's clock. See
+    /// [`market_time`](Self::market_time) for when the market was there.
+    pub(crate) fn stamp(&self, time_exchange: Timestamp) -> Timestamp {
         self.as_of.unwrap_or(time_exchange)
     }
 

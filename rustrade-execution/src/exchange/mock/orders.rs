@@ -159,9 +159,10 @@ pub struct RestingOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_place_since: Option<Timestamp>,
     /// When the session opens that the order arrived outside of, if it arrived while its
-    /// instrument's session was closed and the venue queued it for the open: until then the venue
-    /// refuses to amend it, as a live broker refuses to replace an order it has queued. See
-    /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy).
+    /// instrument's session was closed and the venue queued it for the open. Until then the venue
+    /// refuses to amend it, as a live broker refuses to replace an order it has queued, and no
+    /// observation of the market as it was before then trades with it, however late that is given.
+    /// See [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy).
     ///
     /// The refusal ends at the open itself, not at the order's first match: from the open, the
     /// order can be amended as any other, against no market until one is observed in the session.
@@ -290,6 +291,22 @@ impl RestingOrder {
             TimeInForce::GoodTillDate { expiry } => Some(expiry),
             _ => None,
         })
+    }
+
+    /// Whether an observation of the market at `as_of` can trade with the order: not if the order
+    /// is [`queued`](Self::queued_until) for an open after it, which an observation of the session
+    /// before, given late, is from.
+    pub(crate) fn meets_market_of(&self, as_of: Timestamp) -> bool {
+        self.queued_until.is_none_or(|opens| opens <= as_of)
+    }
+
+    /// Whether an observation of the market at `as_of` that releases held orders releases this
+    /// one: if it [`meets`](Self::meets_market_of) that market, and arrived before
+    /// `arrived_before`, where that is given. A held order cannot be amended, so its
+    /// [`Open::time_exchange`] is when it arrived.
+    pub(crate) fn released_by(&self, arrived_before: Option<Timestamp>, as_of: Timestamp) -> bool {
+        self.meets_market_of(as_of)
+            && arrived_before.is_none_or(|before| self.order.state.time_exchange < before)
     }
 }
 
@@ -735,39 +752,20 @@ impl OpenOrders {
     /// Whether any order held on `instrument` is still working after `at`: one that does not retire
     /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
     pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
-        self.any_held_past(instrument, at, |_| true)
+        self.first_held_past(instrument, at).is_some()
     }
 
-    /// [`holds_past`](Self::holds_past), asked only of the orders that arrived before `arrival`.
-    pub(crate) fn holds_past_from_before(
+    /// The earliest to arrive of the orders held on `instrument` that are still working after `at`:
+    /// see [`holds_past`](Self::holds_past).
+    pub(crate) fn first_held_past(
         &self,
         instrument: &InstrumentNameExchange,
         at: Timestamp,
-        arrival: Timestamp,
-    ) -> bool {
-        self.any_held_past(instrument, at, |cid| self.arrived_before(cid, arrival))
-    }
-
-    /// Whether any order held on `instrument` that is `counted` is still working after `at`.
-    fn any_held_past(
-        &self,
-        instrument: &InstrumentNameExchange,
-        at: Timestamp,
-        counted: impl Fn(&ClientOrderId) -> bool,
-    ) -> bool {
+    ) -> Option<&RestingOrder> {
         self.held_on(instrument)
             .iter()
-            .filter(|cid| counted(cid))
             .filter_map(|cid| self.by_id.get(cid))
-            .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
-    }
-
-    /// Whether the order held under `cid` arrived before `instant`. A held order cannot be amended,
-    /// so its [`Open::time_exchange`] is when it arrived.
-    pub(crate) fn arrived_before(&self, cid: &ClientOrderId, instant: Timestamp) -> bool {
-        self.by_id
-            .get(cid)
-            .is_some_and(|resting| resting.order.state.time_exchange < instant)
+            .find(|held| held.expires_at().is_none_or(|expiry| expiry > at))
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.
