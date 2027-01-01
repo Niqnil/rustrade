@@ -138,7 +138,9 @@ pub struct MockExecutionConfig {
     /// So does one sent in answer to a fill at that close, and an open that waits for the answer to
     /// a cancel sent at either moment, such as the `rustrade` crate's cancel-then-open group.
     ///
-    /// Set it longer for a sender that takes time of its own to decide. A grace of zero gives the
+    /// Set it longer for a sender that takes time of its own to decide, and on a live feed, which
+    /// delivers a bar some time after it ended: see
+    /// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open). A grace of zero gives the
     /// open only to an order there by the time the bar began. Without effect under any other
     /// [`market_order_timing`](Self::market_order_timing).
     ///
@@ -1029,7 +1031,8 @@ impl SessionCalendarConfig {
 ///   is judged at its own instant, except one carrying a [`MarketBar`](crate::market::MarketBar):
 ///   a bar with a period is in the session if any length of its period is (so a minute bar ending
 ///   at the open is not), and one without is taken as in the session whatever its instant. An
-///   arriving order is judged at the venue's clock.
+///   arriving order is judged at the venue's clock, and one held for the next open trades on no
+///   observation from before it, such as a print of this session that is given after the close.
 /// - **An order arriving is refused or held**, as below. A held market order waits for the first
 ///   observation in a session that releases held orders: the first fresh one, or the next bar
 ///   under [`MarketOrderTiming::NextBar`], and fills at its price. A held limit order rests on the

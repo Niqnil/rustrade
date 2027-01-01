@@ -197,6 +197,15 @@ impl PaperMarketFeed {
     ///
     /// The fold runs inline in the task that polls the returned stream, ahead of the `Engine`.
     ///
+    /// # An event that arrives late
+    /// A live event reaches the venue some time after its own
+    /// [`time_exchange`](rustrade_data::event::MarketEvent::time_exchange). The venue dates the
+    /// market by that instant, so a bar's low and high fill no order sent after the bar began,
+    /// however late the bar comes. What the venue then does is stamped by its own clock: see
+    /// [`MarketObservation::as_of`]. A strategy that rests an order in reaction to a bar therefore
+    /// sends it into the next one, which tests it on its close alone, as in a backtest with
+    /// latency.
+    ///
     /// # A feed that goes down
     /// A [`Reconnecting`](reconnect::Event::Reconnecting) event is passed on, and tells each venue
     /// that the exchange it names has stopped delivering. The venue marks every instrument it
@@ -759,7 +768,8 @@ mod tests {
                 best_ask: None,
                 last_price: Some(price),
             })
-            .with_trade(Some(MarketTrade::new(price).with_size(Some(dec!(1))))),
+            .with_trade(Some(MarketTrade::new(price).with_size(Some(dec!(1)))))
+            .with_as_of(Some(Timestamp::from_second(1_700_000_000).unwrap())),
             restated: Vec::new(),
         };
         let mut sent = Vec::new();

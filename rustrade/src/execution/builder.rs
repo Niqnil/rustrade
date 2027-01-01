@@ -1629,7 +1629,8 @@ mod tests {
                         best_ask: None,
                         last_price: Some(dec!(4)),
                     })
-                    .with_trade(Some(MarketTrade::new(dec!(4)).with_size(Some(dec!(1))))),
+                    .with_trade(Some(MarketTrade::new(dec!(4)).with_size(Some(dec!(1)))))
+                    .with_as_of(Some(at("2025-03-24T22:00:04Z"))),
                 },
                 MarketFeedEvent::Stale {
                     instruments: vec![InstrumentNameExchange::from("spx500_usd")],

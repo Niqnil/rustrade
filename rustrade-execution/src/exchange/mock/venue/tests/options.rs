@@ -3429,6 +3429,26 @@ fn a_resting_call_sale_filled_after_a_buy_in_one_bar_reports_the_shares_it_gives
     assert_eq!(snapshots_of(&events, &spy()), 1, "the shares, free again");
 }
 
+/// The bar began before the order came, and is given 10 s after it ended. Dated by when it is
+/// given, it would seem to begin after.
+#[test]
+fn an_option_bar_given_late_is_dated_by_its_own_instant() {
+    let bar = MarketBar::new(d("2"), d("4"), d("0.5"), d("2")).with_period(Duration::from_secs(10));
+    let bar = MarketObservation::new(traded("2")).with_bar(Some(bar));
+    for (as_of, fills) in [(Some(time(3)), 0), (None, 1)] {
+        let mut venue = driven_venue(
+            OptionKind::Call,
+            OptionSettlement::Physical,
+            funds("1000", "100"),
+        );
+        feed(&mut venue, "100", "2", time(2));
+        rest(&mut venue, Side::Buy, "1", "resting");
+
+        let events = venue.apply_market(&option_name(), bar.with_as_of(as_of), time(13));
+        assert_eq!(trades(&events).len(), fills, "{as_of:?}");
+    }
+}
+
 /// A venue holding market orders for the next bar, long `contracts` of the option bought at 1.
 fn long_awaiting_bars(
     kind: OptionKind,

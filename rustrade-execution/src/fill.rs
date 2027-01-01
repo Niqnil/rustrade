@@ -283,7 +283,7 @@ pub enum MarketOrderTiming {
     /// decides the rest as on arrival: immediate-or-cancel keeps what the bar's size allows and
     /// ends the remainder, fill-or-kill trades all of it or nothing, and a market order's leftover
     /// is dropped, each ended as [`ImmediateRemainder`] says (cancelled by default). The fill is
-    /// stamped at the bar's instant.
+    /// stamped by the venue's clock, when it is given the bar.
     ///
     /// # When the data ends first
     /// An order still held when its driver runs out of data is retired as expired, filled
@@ -296,11 +296,12 @@ pub enum MarketOrderTiming {
     /// release nothing, combine this with [`StaleMarketPolicy::Wait`].
     ///
     /// # Two bars at one instant
-    /// Only the first bar of an instrument that the venue is given at an instant is a next bar, as
-    /// where bars of two timeframes close together. The other opened before an order sent on the first, so it
-    /// releases nothing, and the order waits for the bar after. An instant is the `time_exchange`
-    /// a bar is observed at: two bars that closed together but are stamped apart are both next
-    /// bars.
+    /// Only the first bar of an instrument that the venue is given as of an instant is a next bar,
+    /// as where bars of two timeframes close together. The other opened before an order sent on the
+    /// first, so it releases nothing, and the order waits for the bar after. The instant is the
+    /// bar's own, [`MarketObservation::as_of`](crate::market::MarketObservation::as_of), or the one
+    /// the venue is given it at where that is `None`: two bars that closed together but are stamped
+    /// apart are both next bars.
     NextBar(NextBarPrice),
 }
 
@@ -321,13 +322,19 @@ pub enum NextBarPrice {
     /// estimate of what it traded at, so an order within [`MockExecutionConfig::next_bar_grace`] of
     /// the bar's beginning is given the open too.
     ///
+    /// **On a live feed a bar is also delivered late,** and the next began when it ended, not when
+    /// it came. The default grace allows for latency alone, so an order sent on a bar trades at the
+    /// next one's close if the delivery took longer than the grace leaves: set a grace that covers
+    /// both.
+    ///
     /// # When a bar began
-    /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the end
-    /// of the bar before it, if that is of the same timeframe: a bar cut short by its session is
-    /// still labelled a whole period long. **Give bars their period.** One that states none is
+    /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the
+    /// end of the bar before it, if that is of the same timeframe: a bar cut short by its session
+    /// is still labelled a whole period long. **Give bars their period.** One that states none is
     /// taken to begin where the instrument's last bar ended, so after a gap in the feed it covers
-    /// the gap, and an order sent in the gap trades at the close. The first bar a venue sees, or
-    /// sees after a restore, gives every order the open if it states no period.
+    /// the gap, and an order sent in the gap trades at the close. Nothing says when such a bar
+    /// began if it is the first a venue sees, or sees after a restore, or is given straight after a
+    /// later one: it gives the open to every order that arrived by the grace period after it ended.
     ///
     /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
     /// begins no earlier than the first session it holds anything from. So an order sent overnight
@@ -455,10 +462,10 @@ pub enum StaleMarketPolicy {
     ///   cancelled, whatever the venue's [`PostOnlyCrossing`]: it was acknowledged when it was
     ///   held, so it cannot be refused as it would have been on arrival.
     ///
-    /// A fill is stamped at the observation's instant and follows the fills of orders already
-    /// resting, which the observation crossed first; a limit order joining the book then is not
-    /// crossed by the observation that released it. An order the account can no longer afford, or
-    /// a market order that the market cannot price, is cancelled and reported.
+    /// A fill is stamped when the venue is given the observation, and follows the fills of orders
+    /// already resting, which the observation crossed first; a limit order joining the book then is
+    /// not crossed by the observation that released it. An order the account can no longer afford,
+    /// or a market order that the market cannot price, is cancelled and reported.
     ///
     /// Only an observation of that instrument releases a held order: a clock moving, or a fresh
     /// observation of another instrument, never does. A deadline the order carries still retires
@@ -477,10 +484,11 @@ pub enum StaleMarketPolicy {
     /// Every market order already waits for its instrument's next bar and fills at that bar's
     /// price, so a fresh market changes nothing for one. A limit order arriving on a stale market
     /// waits for the next bar too, and is decided against that bar's price as a market order is
-    /// priced from it. What it does not trade there rests at its limit, joining its queue at that
-    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and its low and high
-    /// count for it from the next bar on, which began once it was queued. On a fresh market a
-    /// limit order is decided on arrival, as without this policy. A bar reported with zero volume
+    /// priced from it. What it does not trade there rests at its limit, joining its queue when the
+    /// venue is given that bar. The bar's close can fill it, as [`RestingFill`] says, and lows and
+    /// highs count for it from the first bar that began once it was queued: the next one, or the
+    /// one after that where the bar was delivered late. On a fresh market a limit order is decided
+    /// on arrival, as without this policy. A bar reported with zero volume
     /// releases nothing: the orders held for it wait for the next bar something traded in, except
     /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
     /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
@@ -869,7 +877,8 @@ pub enum PostOnlyCrossing {
 /// differences. Under [`NextBarPrice::Open`], a held order still trades at the open if it arrived
 /// up to [`next_bar_grace`](crate::client::mock::MockExecutionConfig::next_bar_grace) after it. And
 /// where nothing says when a bar began, as for an instrument's first one if it states no period, a
-/// held order is taken as on time, while the bar's low and high count for no resting order.
+/// held order is taken as on time if it arrived up to that grace after the bar ended, while the
+/// bar's low and high count for no resting order.
 ///
 /// # A feed of more than one timeframe
 /// A bar repeats the trades, or the finer bars, that it was built from. So a bar that says its
@@ -889,11 +898,11 @@ pub enum PostOnlyCrossing {
 ///   the fill to a volume. The sides a bar's spread quotes are a book, as from any other bar.
 /// - **A bar covers its opening instant and not its closing one,** so a print stamped at its open is
 ///   one it repeats.
-/// - **Bars of one timeframe are never taken as repeats of one another,** but for the last
-///   one delivered again, with the same `time_exchange`. Their labels can overlap,
-///   where a session cuts a bar short, or a daily bar is labelled from its first trade. A bar whose
-///   label begins inside the bar before it is taken to begin where that one ended. Periods of 28
-///   days or more that differ by up to three are one timeframe, since months vary in length.
+/// - **Bars of one timeframe are never taken as repeats of one another,** but for the latest one
+///   delivered again, as of the same instant. Their labels can overlap, where a session cuts a bar
+///   short, or a daily bar is labelled from its first trade. A bar whose label begins inside the
+///   bar before it is taken to begin where that one ended. Periods of 28 days or more that differ
+///   by up to three are one timeframe, since months vary in length.
 /// - **A bar with no period is matched as if it were the only one,** so beside finer data it can
 ///   fill an order twice over under [`RestingLiquidity::Capped`], or from a price that traded
 ///   before the order arrived.

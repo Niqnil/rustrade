@@ -1,3 +1,4 @@
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Serialize};
@@ -162,9 +163,11 @@ impl MarketSnapshot {
 /// A bar's [`volume`](Self::volume) is optional, and a venue prices a fill without it. Only a
 /// venue configured to cap what a resting order may fill reads it: see
 /// [`RestingLiquidity`](crate::fill::RestingLiquidity). A bar's instant is the observation's
-/// own, given beside it, and is when the bar **ended**: a completed bar is known only once its
-/// period is over, so an observation stamped earlier would show prices from its own future. The
-/// four prices are taken as given: nothing checks that `low` and `high` bound the other two.
+/// own, and is when the bar **ended**: a completed bar is known only once its period is over, so an
+/// observation stamped earlier would show prices from its own future. It is
+/// [`MarketObservation::as_of`], and the instant the venue is given the observation at where that
+/// is `None`. The four prices are taken as given: nothing checks that `low` and `high` bound the
+/// other two.
 ///
 /// # The period
 /// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
@@ -397,6 +400,28 @@ pub struct MarketObservation {
     /// [`ReferenceSource`](crate::rules::ReferenceSource). Read only for an instrument whose
     /// [`OrderRules::reference_band`](crate::rules::OrderRules::reference_band) bounds something.
     pub reference: Option<VenueReferencePrice>,
+
+    /// The instant the market itself was at, by the feed's own stamp: when a trade printed, when
+    /// a quote was made, when a bar ended. `None` takes the instant the venue is given the
+    /// observation at.
+    ///
+    /// The two differ on a live feed, by how long the observation took to arrive. A venue dates
+    /// what it learns about the market from this one: when a bar began, and so which orders its
+    /// low and high count for; whether an observation is in the instrument's session; and whether
+    /// a bar repeats trading already matched, or is the last one delivered again. **Everything the
+    /// venue does is still at its own clock:** the fills it makes, the orders it expires, the
+    /// charges it books, and the age of a market under
+    /// [`StaleMarketPolicy::Wait`](crate::fill::StaleMarketPolicy::Wait).
+    ///
+    /// A price is not held back for being old: seen late, a trade or a bar's close still fills an
+    /// order whose limit it reaches, at that limit, though it traded before the order came. It is
+    /// the venue's best evidence of where the market stands, and the order would have met that
+    /// market when it arrived.
+    ///
+    /// An instant ahead of the venue's clock, as when a feed's clock runs ahead of the host's,
+    /// counts as the clock's. One behind only because the clocks disagree cannot be told from a
+    /// late delivery, so keep the host's clock synchronised.
+    pub as_of: Option<Timestamp>,
 }
 
 impl MarketObservation {
@@ -411,6 +436,7 @@ impl MarketObservation {
             band: None,
             trade: None,
             reference: None,
+            as_of: None,
         }
     }
 
@@ -457,6 +483,26 @@ impl MarketObservation {
     #[must_use]
     pub fn with_reference(self, reference: Option<VenueReferencePrice>) -> Self {
         Self { reference, ..self }
+    }
+
+    /// This observation, of the market as it was at `as_of`, or at the instant the venue is given
+    /// it for `None`. See [`as_of`](Self::as_of).
+    #[must_use]
+    pub fn with_as_of(self, as_of: Option<Timestamp>) -> Self {
+        Self { as_of, ..self }
+    }
+
+    /// The instant that tells this observation, given to a venue at `time_exchange`, from another:
+    /// its own, if it states one, even one ahead of the venue's clock. See
+    /// [`market_time`](Self::market_time) for when the market was there.
+    pub(crate) fn stamp(&self, time_exchange: Timestamp) -> Timestamp {
+        self.as_of.unwrap_or(time_exchange)
+    }
+
+    /// The instant the market this shows was at, to a venue whose clock reads `now`: its own, if
+    /// it states one that is not ahead of the clock.
+    pub(crate) fn market_time(&self, now: Timestamp) -> Timestamp {
+        self.as_of.map_or(now, |as_of| as_of.min(now))
     }
 }
 

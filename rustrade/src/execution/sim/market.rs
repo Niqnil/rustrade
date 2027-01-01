@@ -251,7 +251,8 @@ pub trait VenueMarketUpdate: Sized {
 /// [`reference`](VenueMarketUpdate::reference) answer before it.
 ///
 /// One function for every driver, so that `SimRunner` and the paper venues observe the same
-/// event the same way.
+/// event the same way. It carries the event's own instant, since a paper venue is given it later
+/// than that, by its own clock.
 pub(crate) fn observe<Kind>(
     state: &mut Kind::State,
     event: &MarketEvent<InstrumentIndex, Kind>,
@@ -276,6 +277,7 @@ where
         .with_band(band)
         .with_trade(trade)
         .with_reference(reference)
+        .with_as_of(Some(event.time_exchange))
 }
 
 /// A stock split, or the undoing of one, as the folds of a market feed take it: which it restates,
@@ -1249,6 +1251,16 @@ mod tests {
         );
         assert_eq!(observation.reference, None);
         assert_eq!(observation.snapshot.last_price, Some(dec!(100)));
+    }
+
+    #[test]
+    fn the_observation_is_of_the_market_at_the_event_s_own_instant() {
+        let mut state = DefaultInstrumentMarketData::default();
+        let event = event(1, trade(dec!(100)));
+
+        let observation = observe(&mut state, &event);
+
+        assert_eq!(observation.as_of, Some(event.time_exchange));
     }
 
     /// A trade's amount is the size of its print. A zero amount is what a feed that publishes no

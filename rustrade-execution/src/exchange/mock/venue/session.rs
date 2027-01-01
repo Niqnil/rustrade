@@ -241,13 +241,13 @@ pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
 /// Where `bar`, ending at `at`, began by its period: see [`bar_start`]. `None` if it states none,
 /// or one that reaches back further than the clock does.
 ///
-/// `at` is the instant the venue takes the bar at, later than the one its caller gave where the
-/// venue had moved past that.
+/// `at` is when the venue takes the bar to have ended: see
+/// [`MarketObservation::market_time`](crate::market::MarketObservation::market_time).
 pub(super) fn labelled_start(bar: &MarketBar, at: Timestamp) -> Option<Timestamp> {
     bar.period.and_then(|period| bar_start(at, period))
 }
 
-/// Whether the market a venue last observed, stamped `at` and carrying `bar` if any, holds
+/// Whether the market a venue last observed, as of `at` and carrying `bar` if any, holds
 /// anything from the session that opened at `open`: stamped after the open, or at it unless it is
 /// a bar of known length, which ends at the open and so holds only what came before it.
 ///
@@ -321,7 +321,11 @@ impl SimulatedVenue {
             // answers as an unpriced market.
             SessionWindow::Open { open, .. } => market
                 .get(instrument)
-                .filter(|market| !observed_since(open, market.time_exchange, market.bar.as_ref()))
+                .filter(|market| {
+                    !market
+                        .as_of
+                        .is_some_and(|as_of| observed_since(open, as_of, market.bar.as_ref()))
+                })
                 .map(|_| SessionHalt::Unobserved { opened: open }),
         }
     }
