@@ -272,11 +272,15 @@ impl Recording {
     /// is there twice counts once.
     ///
     /// From all of them, it is the recording the run would have had in memory. From some of them it
-    /// is what those say, and [`RebuiltRecording`] says how many are missing. A sample holds
-    /// totals, so the PnL is right again from the next one on, but
-    /// [`max_drawdown`](Self::max_drawdown) does not see a fall in a sample that is missing. A run
-    /// cut short ends at its last record, though the engine may have gone on with nothing to
-    /// record.
+    /// is what those say, and [`RebuiltRecording`] says how many are missing:
+    /// - A sample holds totals, so the PnL is right again from the next one on, but
+    ///   [`max_drawdown`](Self::max_drawdown) does not see a fall in a sample that is missing.
+    /// - What the account opened with can be a record of its own for each asset. Without one,
+    ///   [`capital`](Self::capital) can take another asset's for the whole account, and the
+    ///   drawdown as a fraction is then wrong, unless
+    ///   [given](RecordingOptions::with_capital).
+    /// - A run cut short ends at its last record, though the engine may have gone on with nothing
+    ///   to record.
     ///
     /// # Errors
     ///

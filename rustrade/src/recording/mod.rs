@@ -67,8 +67,9 @@
 //!   [counted](Recorder::refused), and shows as a gap in the [`sequence`](Record::sequence).
 //! - **Fills, exits, cash flows and marks** are handed over in the call that records their event.
 //!   **Samples and balances** are of an instant's end, so they are once the clock has moved past
-//!   it: with an [interval](RecordingOptions::with_interval), past the interval's end. Both take an
-//!   event, or a [`finish`](Recorder::finish). A run cut short lacks the last of them.
+//!   it. With an [interval](RecordingOptions::with_interval), samples wait for its end too, and
+//!   balances do not. It takes an event to move on, or a [`finish`](Recorder::finish): a run cut
+//!   short lacks the last of them.
 //! - **Each run wants a [`RunId`]** of its own where several are stored together.
 //!
 //! [`SystemBuild::with_recording_sink`]: crate::system::builder::SystemBuild::with_recording_sink
@@ -133,9 +134,11 @@ pub use recorder::Recorder;
 /// The [`Recording::format`] this version writes. It goes up when what a field means changes, not
 /// when a field is added.
 //
-// So that an older recording still loads, a field added to any type a `Recording` holds, once one
-// has been released, needs `#[serde(default)]`: those in other modules and crates too, such as
-// `Trade` and `Instrument`. `tests/data/recording_format_1.json` has one of each struct.
+// So that an older recording still loads, a field added to any type a `Recording` or a `Record`
+// holds, once one has been released, needs `#[serde(default)]`: to `Record` and `RecordingStart`,
+// and to those in other modules and crates too, such as `Trade` and `Instrument`.
+// `tests/data/recording_format_1.json` has one of each struct, and `records_format_1.jsonl` one of
+// each kind of record.
 pub const RECORDING_FORMAT: u32 = 1;
 
 /// How a run is recorded. [`Default`] samples the PnL at every instant it changes.

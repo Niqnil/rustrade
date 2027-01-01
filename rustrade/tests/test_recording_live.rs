@@ -71,6 +71,7 @@ use rustrade_instrument::{
 };
 use rustrade_integration::collection::{one_or_many::OneOrMany, snapshot::Snapshot};
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -720,6 +721,21 @@ fn live() -> RecordingOptions {
     RecordingOptions::default().with_run_id(RunId::new("live-1"))
 }
 
+/// The names the kinds of record are stored under, `Unknown` aside.
+const KINDS: [&str; 11] = [
+    "Balance",
+    "CashFlow",
+    "Exit",
+    "Fill",
+    "Finished",
+    "Mark",
+    "OpeningBalance",
+    "OpeningPnl",
+    "Pnl",
+    "Position",
+    "Started",
+];
+
 /// The name a record's kind is stored under.
 fn stored_kind(record: &Record) -> String {
     match &serde_json::to_value(record).unwrap()["kind"] {
@@ -736,27 +752,11 @@ fn records_make_the_recording_the_run_has_in_memory() {
     for options in [live(), interval.clone(), interval.with_fill_samples()] {
         let (whole, records) = both_ways(&options, &eventful());
 
-        let mut kinds = records.iter().map(stored_kind).collect::<Vec<_>>();
+        let kinds = records.iter().map(stored_kind).collect::<Vec<_>>();
         assert_eq!(kinds.first().unwrap(), "Started");
         assert_eq!(kinds.last().unwrap(), "Finished");
-        kinds.sort_unstable();
-        kinds.dedup();
-        assert_eq!(
-            kinds,
-            [
-                "Balance",
-                "CashFlow",
-                "Exit",
-                "Fill",
-                "Finished",
-                "Mark",
-                "OpeningBalance",
-                "OpeningPnl",
-                "Pnl",
-                "Position",
-                "Started"
-            ]
-        );
+        let kinds = kinds.into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(kinds, BTreeSet::from(KINDS.map(String::from)));
         assert!(
             records
                 .iter()
@@ -778,18 +778,29 @@ fn records_make_the_recording_the_run_has_in_memory() {
     }
 }
 
-/// The names a stored record has: one that changes no longer reads what was stored.
+/// Stored records outlive the version that wrote them. These of format 1 have one of every kind:
+/// they must go on loading, and a change to a field's name or form fails here. One that no longer
+/// loads is no error but reads as unknown, and a run whose start does is lost.
 #[test]
-fn a_record_is_stored_under_these_names() {
-    let (_, records) = both_ways(&live(), &[]);
-    let finished = serde_json::to_value(records.last().unwrap()).unwrap();
-    let time = at(0).to_string();
-    let sequence = records.len() - 1;
+fn stored_records_of_format_1_load() {
+    let stored = include_str!("data/records_format_1.jsonl");
+    let mut records = Vec::new();
+    for line in stored.lines() {
+        let record = serde_json::from_str::<Record>(line).unwrap();
+        assert!(!matches!(record.kind, RecordKind::Unknown), "{line}");
+        let stored = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        assert_eq!(serde_json::to_value(&record).unwrap(), stored);
+        records.push(record);
+    }
+    let kinds = records.iter().map(stored_kind);
     assert_eq!(
-        finished,
-        serde_json::json!({
-            "run_id": "live-1", "sequence": sequence, "time": time, "kind": "Finished"
-        })
+        kinds.collect::<BTreeSet<_>>(),
+        BTreeSet::from(KINDS.map(String::from))
+    );
+    let rebuilt = Recording::from_records(records).unwrap();
+    assert_eq!(
+        (rebuilt.finished, rebuilt.missing, rebuilt.unknown),
+        (true, 0, 0)
     );
 }
 
