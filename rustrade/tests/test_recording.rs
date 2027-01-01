@@ -87,7 +87,10 @@ use rustrade_instrument::{
             option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
         },
     },
-    test_utils::instrument,
+    test_utils::{
+        instrument,
+        logs::{Logged, capture},
+    },
 };
 use rustrade_integration::collection::{one_or_many::OneOrMany, snapshot::Snapshot};
 use std::{
@@ -1168,12 +1171,7 @@ fn a_repeated_price_adds_no_sample() {
 /// then again if it comes back.
 #[test]
 fn a_figure_that_does_not_fit_keeps_the_last_and_warns_once() {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let writer = Arc::clone(&log);
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || LogWriter(Arc::clone(&writer)))
-        .finish();
-    let recording = tracing::subscriber::with_default(subscriber, || {
+    let (recording, logged) = capture(|| {
         let seeds = vec![
             seed(BTC, dec!(10)),
             seed(ETH, dec!(1)),
@@ -1208,22 +1206,12 @@ fn a_figure_that_does_not_fit_keeps_the_last_and_warns_once() {
     let totals = recording.pnl.iter().map(|s| s.time);
     assert_eq!(totals.collect::<Vec<_>>(), [at(0), at(1), at(4), at(8)]);
 
-    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-    let warned = |text| log.lines().filter(|line| line.contains(text)).count();
+    let warned = |text| {
+        let of_it = |event: &&Logged| event.message().contains(text);
+        logged.iter().filter(of_it).count()
+    };
     assert_eq!(warned("Recorder cannot represent an instrument's PnL"), 2);
     assert_eq!(warned("Recorder cannot represent the total PnL"), 2);
-}
-
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Daily data can reach back before the Unix epoch, where times are negative.

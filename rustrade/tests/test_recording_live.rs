@@ -67,7 +67,10 @@ use rustrade_instrument::{
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
-    test_utils::instrument,
+    test_utils::{
+        instrument,
+        logs::{Logged, capture},
+    },
 };
 use rustrade_integration::collection::{one_or_many::OneOrMany, snapshot::Snapshot};
 use std::{
@@ -916,33 +919,10 @@ impl RecordSink for Picky {
     }
 }
 
-/// Where a log is kept to be read.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Record the eventful run with a sink that takes what it is told to: what it took, how many it had
 /// refused before the finish, and the warnings of it.
-fn recorded_by(takes: fn(&Record) -> bool) -> (Vec<Record>, u64, Vec<String>) {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // With a single dispatcher alive, tracing settles whether a log line is wanted by the thread
-    // that reaches it first. That can be another test's, which wants none. With two it asks both.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let (taken, refused) = tracing::subscriber::with_default(subscriber, || {
+fn recorded_by(takes: fn(&Record) -> bool) -> (Vec<Record>, u64, Vec<Logged>) {
+    let ((taken, refused), mut logged) = capture(|| {
         let (engine, clock) = engine(dec!(1));
         let taken = vec![];
         let mut engine = RecordingEngine::with_sink(engine, live(), Picky { taken, takes });
@@ -953,15 +933,12 @@ fn recorded_by(takes: fn(&Record) -> bool) -> (Vec<Record>, u64, Vec<String>) {
         let refused = engine.recorder().refused();
         (engine.finish().1.taken, refused)
     });
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let warnings = log.lines().filter(|line| line.contains("the sink refused"));
-    (taken, refused, warnings.map(String::from).collect())
+    logged.retain(|event| event.message().contains("the sink refused"));
+    (taken, refused, logged)
 }
 
 /// Refusing neither stops the run nor changes what else is recorded, and it shows: in the count, in
 /// the gap, and in a warning at the first and one at the end.
-///
-/// The only test whose sink refuses, so that no other reaches those warnings beside it.
 #[test]
 fn a_record_the_sink_refuses_is_counted_and_leaves_a_gap() {
     let (whole, records) = both_ways(&live(), &eventful());
@@ -977,10 +954,15 @@ fn a_record_the_sink_refuses_is_counted_and_leaves_a_gap() {
         panic!("one at the first, one at the end: {warnings:#?}")
     };
     let sequence = records.iter().position(|record| !takes(record)).unwrap();
-    assert!(first.ends_with(&format!(" sequence={sequence}")), "{first}");
+    assert_eq!(first.level, tracing::Level::WARN);
+    assert_eq!(first.fields[1..], [("sequence", sequence.to_string())]);
     // The finish was refused too.
-    let of_all = format!(" refused=3 records={}", records.len());
-    assert!(total.ends_with(&of_all), "{total}");
+    let of_all = [
+        ("refused", "3".into()),
+        ("records", records.len().to_string()),
+    ];
+    assert_eq!(total.level, tracing::Level::WARN);
+    assert_eq!(total.fields[1..], of_all);
 
     let rebuilt = Recording::from_records(taken).unwrap();
     assert_eq!((rebuilt.finished, rebuilt.missing), (false, 2));
