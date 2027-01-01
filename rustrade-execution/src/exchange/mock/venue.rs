@@ -403,8 +403,8 @@ impl VenueInstrumentMarket {
     /// whatever ticks came between them. `None` for the first bar, if it states none.
     ///
     /// `stamp` is its [`stamp`](MarketObservation::stamp). A second bar of the last one's stamp,
-    /// such as a correction, follows the bar before that one. A bar given after a later one does
-    /// not follow it, and so has no known beginning if it states no period.
+    /// such as a correction, follows the bar before that one. A bar given straight after a later
+    /// one does not follow it, and so has no known beginning if it states no period.
     ///
     /// Without the instrument's sessions: see [`RestingBar::began`].
     fn began(
@@ -4149,7 +4149,7 @@ impl SimulatedVenue {
             // One delivered out of order says nothing of what was matched after it. Nor does it
             // say what that was: a bar ends where the next begins, and a print there would be one
             // of the next bar.
-            // Told by the stamps, which are all of the feed's clock.
+            // Told by the stamps, all of the feed's clock where the driver dates each observation.
             let latest = entry.matched.is_none_or(|last| last.stamp <= stamp);
             if let Some(source) = source.filter(|_| latest) {
                 entry.matched = Some(Matched {
@@ -4578,8 +4578,8 @@ impl SimulatedVenue {
     /// [`began`](RestingBar::began) then and ended at `ended`: [`next_bar_grace`] after it began.
     ///
     /// Nothing says when a bar with no period began if it is the first this venue has seen of the
-    /// instrument, as after a restore that brought back a held order, or is given after a later
-    /// one. Only an order that came after it ended is known to be late.
+    /// instrument, as after a restore that brought back a held order, or is given straight after a
+    /// later one. Only an order that came after it ended is known to be late.
     ///
     /// [`next_bar_grace`]: Self::next_bar_grace
     fn on_time_until(&self, began: Option<Timestamp>, ended: Timestamp) -> Timestamp {

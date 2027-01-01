@@ -328,14 +328,13 @@ pub enum NextBarPrice {
     /// both.
     ///
     /// # When a bar began
-    /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the end
-    /// of the bar before it, if that is of the same timeframe: a bar cut short by its session is
-    /// still labelled a whole period long. **Give bars their period.** One that states none is
+    /// Its [`period`](crate::market::MarketBar::period) before it ended, but no earlier than the
+    /// end of the bar before it, if that is of the same timeframe: a bar cut short by its session
+    /// is still labelled a whole period long. **Give bars their period.** One that states none is
     /// taken to begin where the instrument's last bar ended, so after a gap in the feed it covers
-    /// the gap, and an order sent in the gap trades at the close. Nothing says when the first bar a
-    /// venue sees, or sees after a restore, began if it states no period, nor one it is given after
-    /// a later bar: that gives the open to every order that arrived by the grace period after it
-    /// ended.
+    /// the gap, and an order sent in the gap trades at the close. Nothing says when such a bar
+    /// began if it is the first a venue sees, or sees after a restore, or is given straight after a
+    /// later one: it gives the open to every order that arrived by the grace period after it ended.
     ///
     /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
     /// begins no earlier than the first session it holds anything from. So an order sent overnight
@@ -463,10 +462,10 @@ pub enum StaleMarketPolicy {
     ///   cancelled, whatever the venue's [`PostOnlyCrossing`]: it was acknowledged when it was
     ///   held, so it cannot be refused as it would have been on arrival.
     ///
-    /// A fill is stamped at the observation's instant and follows the fills of orders already
-    /// resting, which the observation crossed first; a limit order joining the book then is not
-    /// crossed by the observation that released it. An order the account can no longer afford, or
-    /// a market order that the market cannot price, is cancelled and reported.
+    /// A fill is stamped when the venue is given the observation, and follows the fills of orders
+    /// already resting, which the observation crossed first; a limit order joining the book then is
+    /// not crossed by the observation that released it. An order the account can no longer afford,
+    /// or a market order that the market cannot price, is cancelled and reported.
     ///
     /// Only an observation of that instrument releases a held order: a clock moving, or a fresh
     /// observation of another instrument, never does. A deadline the order carries still retires
