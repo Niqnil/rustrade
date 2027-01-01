@@ -868,6 +868,10 @@ fn records_that_are_not_one_whole_run_are_refused() {
         refused([records.clone(), run("b")].concat()),
         RebuildError::SeveralRuns(id("a"), id("b"))
     );
+    assert_eq!(
+        RebuildError::SeveralRuns(id("a"), None).to_string(),
+        "the records are of more than one run: a and one with no id"
+    );
 
     // Another run given the same id, which did something else from its first event on.
     let options = live().with_run_id(RunId::new("a"));
@@ -912,26 +916,71 @@ impl RecordSink for Picky {
     }
 }
 
-/// Refusing neither stops the run nor changes what else is recorded, and it shows.
+/// Where a log is kept to be read.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Record the eventful run with a sink that takes what it is told to: what it took, how many it had
+/// refused before the finish, and the warnings of it.
+fn recorded_by(takes: fn(&Record) -> bool) -> (Vec<Record>, u64, Vec<String>) {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // With a single dispatcher alive, tracing settles whether a log line is wanted by the thread
+    // that reaches it first. That can be another test's, which wants none. With two it asks both.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let (taken, refused) = tracing::subscriber::with_default(subscriber, || {
+        let (engine, clock) = engine(dec!(1));
+        let taken = vec![];
+        let mut engine = RecordingEngine::with_sink(engine, live(), Picky { taken, takes });
+        for (secs, event) in eventful() {
+            clock.set(secs);
+            engine.process(event);
+        }
+        let refused = engine.recorder().refused();
+        (engine.finish().1.taken, refused)
+    });
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let warnings = log.lines().filter(|line| line.contains("the sink refused"));
+    (taken, refused, warnings.map(String::from).collect())
+}
+
+/// Refusing neither stops the run nor changes what else is recorded, and it shows: in the count, in
+/// the gap, and in a warning at the first and one at the end.
+///
+/// The only test whose sink refuses, so that no other reaches those warnings beside it.
 #[test]
 fn a_record_the_sink_refuses_is_counted_and_leaves_a_gap() {
     let (whole, records) = both_ways(&live(), &eventful());
-    let sink = Picky {
-        taken: vec![],
-        takes: |record| !matches!(record.kind, RecordKind::Fill(_) | RecordKind::Finished),
-    };
-    let (engine, clock) = engine(dec!(1));
-    let mut engine = RecordingEngine::with_sink(engine, live(), sink);
-    for (secs, event) in eventful() {
-        clock.set(secs);
-        engine.process(event);
-    }
-    assert_eq!(engine.recorder().refused(), 2);
-    let taken = engine.finish().1.taken;
-    let expected = records
-        .into_iter()
-        .filter(|record| !matches!(record.kind, RecordKind::Fill(_) | RecordKind::Finished));
+    assert_eq!(recorded_by(|_| true), (records.clone(), 0, vec![]));
+
+    let takes =
+        |record: &Record| !matches!(record.kind, RecordKind::Fill(_) | RecordKind::Finished);
+    let (taken, refused, warnings) = recorded_by(takes);
+    assert_eq!(refused, 2);
+    let expected = records.iter().filter(|record| takes(record)).cloned();
     assert_eq!(taken, expected.collect::<Vec<_>>());
+    let [first, total] = &warnings[..] else {
+        panic!("one at the first, one at the end: {warnings:#?}")
+    };
+    let sequence = records.iter().position(|record| !takes(record)).unwrap();
+    assert!(first.ends_with(&format!(" sequence={sequence}")), "{first}");
+    // The finish was refused too.
+    let of_all = format!(" refused=3 records={}", records.len());
+    assert!(total.ends_with(&of_all), "{total}");
 
     let rebuilt = Recording::from_records(taken).unwrap();
     assert_eq!((rebuilt.finished, rebuilt.missing), (false, 2));
