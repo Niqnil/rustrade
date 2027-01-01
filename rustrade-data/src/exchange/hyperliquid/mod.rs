@@ -8,8 +8,8 @@
 //! - `HyperliquidSpot`: Spot trading market data
 //!
 //! # Supported Streams
-//! - [`PublicTrades`](crate::subscription::trade::PublicTrades): Real-time trade feed
-//! - [`OrderBooksL2`](crate::subscription::book::OrderBooksL2): L2 order book snapshots
+//! - [`PublicTrades`]: Real-time trade feed
+//! - [`OrderBooksL2`]: L2 order book snapshots
 //!
 //! # Coins
 //!
@@ -20,7 +20,7 @@
 //!
 //! A wrong coin gets no data, and the server then closes the connection, ending the other
 //! subscriptions on it as well. So read the coins with
-//! [`HyperliquidMeta`](crate::exchange::hyperliquid::HyperliquidMeta) and subscribe with a
+//! [`HyperliquidMeta`] and subscribe with a
 //! [`MarketInstrumentData`](crate::instrument::MarketInstrumentData) built from them:
 //!
 //! ```ignore
@@ -53,7 +53,7 @@
 //! [`MarketDataInstrument`](rustrade_instrument::instrument::market_data::MarketDataInstrument)
 //! instead derives the coin from asset names, which lose their case, and works only for some
 //! markets. See
-//! [`market`](crate::exchange::hyperliquid::market).
+//! [`market`].
 //!
 //! # Notes
 //! - Market data streams are unauthenticated (public data)

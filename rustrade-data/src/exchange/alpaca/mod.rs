@@ -17,9 +17,9 @@
 //!
 //! # Authentication
 //!
-//! Alpaca requires authentication via [`AlpacaCredentials`](crate::exchange::alpaca::AlpacaCredentials). Credentials can be:
-//! - Loaded from environment variables via [`AlpacaCredentials::from_env()`](crate::exchange::alpaca::AlpacaCredentials::from_env)
-//! - Provided explicitly via [`AlpacaCredentials::new()`](crate::exchange::alpaca::AlpacaCredentials::new)
+//! Alpaca requires authentication via [`AlpacaCredentials`]. Credentials can be:
+//! - Loaded from environment variables via [`AlpacaCredentials::from_env()`]
+//! - Provided explicitly via [`AlpacaCredentials::new()`]
 //!
 //! Auth message is sent immediately after WebSocket connection, before subscriptions.
 //!
@@ -27,11 +27,11 @@
 //!
 //! Alpaca allows an account one market data connection per feed and refuses a second with
 //! `connection limit exceeded`. Every stream an
-//! [`AlpacaSubscriber`](crate::exchange::alpaca::AlpacaSubscriber) and its clones open on a feed
+//! [`AlpacaSubscriber`] and its clones open on a feed
 //! shares one socket to it, so trades and quotes — any number of symbols, over any number of
 //! `subscribe` calls — can stream together. Pass clones of one subscriber to every stream on the
-//! account; see [`AlpacaSubscriber`](crate::exchange::alpaca::AlpacaSubscriber) and
-//! [`connection`](crate::exchange::alpaca::connection) for the details.
+//! account; see [`AlpacaSubscriber`] and
+//! [`connection`] for the details.
 //!
 //! # Example
 //!
@@ -51,26 +51,26 @@
 //!
 //! # Connectors
 //!
-//! - [`AlpacaIex`](crate::exchange::alpaca::AlpacaIex): Free IEX feed for US equities
-//! - [`AlpacaSip`](crate::exchange::alpaca::AlpacaSip): Paid consolidated SIP feed (untested — requires subscription)
-//! - [`AlpacaCrypto`](crate::exchange::alpaca::AlpacaCrypto): Crypto market data
+//! - [`AlpacaIex`]: Free IEX feed for US equities
+//! - [`AlpacaSip`]: Paid consolidated SIP feed (untested — requires subscription)
+//! - [`AlpacaCrypto`]: Crypto market data
 //!
 //! # Supported Streams
 //!
-//! - [`PublicTrades`](crate::subscription::trade::PublicTrades): Real-time trades
-//! - [`Quotes`](crate::subscription::quote::Quotes): Real-time quotes — IEX's own top of book on
+//! - [`PublicTrades`]: Real-time trades
+//! - [`Quotes`]: Real-time quotes — IEX's own top of book on
 //!   the IEX feed, the NBBO on SIP, Alpaca's crypto venue on crypto
-//! - [`OrderBooksL1`](crate::subscription::book::OrderBooksL1): the same quotes as a top of book,
+//! - [`OrderBooksL1`]: the same quotes as a top of book,
 //!   read from the same `quotes` channel. This is the kind
 //!   [`DynamicStreams`](crate::streams::builder::dynamic::DynamicStreams) serves, since the engine's
 //!   market data carries a top of book rather than a quote. A side Alpaca publishes at a zero price
 //!   has no quote and is `None`.
-//! - [`TradingStatuses`](crate::subscription::trading_status::TradingStatuses): halts, pauses and
+//! - [`TradingStatuses`]: halts, pauses and
 //!   resumptions, from the `statuses` channel. Stock feeds only. See
-//!   [`status`](crate::exchange::alpaca::status) for how Alpaca's codes map, and which are not
+//!   [`status`] for how Alpaca's codes map, and which are not
 //!   reported.
-//! - [`PriceBands`](crate::subscription::price_band::PriceBands): Limit Up-Limit Down bands, from
-//!   the `lulds` channel. Stock feeds only. See [`luld`](crate::exchange::alpaca::luld).
+//! - [`PriceBands`]: Limit Up-Limit Down bands, from
+//!   the `lulds` channel. Stock feeds only. See [`luld`].
 //!
 //! The crypto feed publishes no trading status or price bands, so a crypto subscription to either
 //! does not compile. Alpaca does not say which stock feeds carry them: the IEX feed accepts the
@@ -83,7 +83,7 @@
 //! Initialisation does not return until **every** requested symbol has been named; if any is
 //! still outstanding when the subscription timeout expires, the subscribe fails and names what was
 //! missing. A partial subscription is therefore an error rather than a quietly reduced stream. The
-//! [`AlpacaSubscriber`](crate::exchange::alpaca::AlpacaSubscriber) confirms each subscribe on the
+//! [`AlpacaSubscriber`] confirms each subscribe on the
 //! connection it shares.
 //!
 //! **A confirmed symbol is not a promise of prompt data.** Alpaca's crypto feed publishes a quote

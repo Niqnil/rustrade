@@ -1,9 +1,9 @@
 //! Reading the fills an account stream missed while it was down.
 //!
 //! When the execution manager reopens an account stream that ended, fills made in between never
-//! reach the engine. [`backfill`] reads that span through
+//! reach the engine. This module reads that span through
 //! [`fetch_trades`](rustrade_execution::client::ExecutionClient::fetch_trades) so the manager can deliver those fills before the new
-//! snapshot, and report what it could not read as a [`FillRecoveryGap`](rustrade_execution::fill_recovery::FillRecoveryGap).
+//! snapshot, and report what it could not read as a [`FillRecoveryGap`].
 //!
 //! The span starts at a watermark: the last moment the manager knows it was in sync, less an
 //! overlap, so a fill made right at the edge is read twice rather than missed. Reading a fill
@@ -12,7 +12,7 @@
 //!
 //! The venue reads the span on its own clock, which can differ from this host's. So the span is
 //! placed on the venue's clock, as a
-//! [`VenueClock`](rustrade_execution::client::venue_clock::VenueClock) estimates it from the
+//! [`VenueClock`] estimates it from the
 //! times the venue stamped on the fills delivered, counted on from there on tokio's monotonic
 //! clock. A step of this
 //! host's wall clock, before the stream ended or while it was down, does not move the span.
