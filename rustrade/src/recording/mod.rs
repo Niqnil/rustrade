@@ -54,6 +54,26 @@
 //! clock is past it again. What happens meanwhile is in that instant's sample, its high, low and
 //! drawdown included.
 //!
+//! # Records as they happen
+//!
+//! A [`Recording`] in memory is lost if the process ends early, and a live run's grows for as long
+//! as it lasts. Give a [`RecordSink`] instead to have each thing recorded handed over as a
+//! [`Record`]: [`SystemBuild::with_recording_sink`], [`RecordingEngine::with_sink`] or
+//! [`Recorder::with_sink`]. [`Recording::from_records`] makes the recording of them again, the same
+//! one the run would have had in memory, and says how much of it is missing.
+//!
+//! - **Nothing is waited for.** The sink is called where the engine runs. It should pass the record
+//!   on, to a queue that another task empties, and refuse it when it can't. A refusal is
+//!   [counted](Recorder::refused), and shows as a gap in the [`sequence`](Record::sequence).
+//! - **Fills, exits, cash flows and marks** are handed over in the call that records their event.
+//!   **Samples and balances** are of an instant's end, so they are once the clock has moved past
+//!   it. With an [interval](RecordingOptions::with_interval), samples wait for its end too, or for
+//!   a fill if [asked](RecordingOptions::with_fill_samples), and balances do not. It takes an event
+//!   to move on, or a [`finish`](Recorder::finish): a run cut short lacks the last of them.
+//! - **Each run wants a [`RunId`]** of its own where several are stored together.
+//!
+//! [`SystemBuild::with_recording_sink`]: crate::system::builder::SystemBuild::with_recording_sink
+//!
 //! # Limits
 //!
 //! - While a stream is down nothing it would have sent is known. With market data down, an open
@@ -101,17 +121,24 @@ use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use std::time::Duration;
 
 mod engine;
+mod record;
 mod recorder;
 
 pub use engine::RecordingEngine;
+pub use record::{
+    RebuildError, RebuiltRecording, Record, RecordKind, RecordRefused, RecordSink, RecordingStart,
+    RunId,
+};
 pub use recorder::Recorder;
 
 /// The [`Recording::format`] this version writes. It goes up when what a field means changes, not
 /// when a field is added.
 //
-// So that an older recording still loads, a field added to any type a `Recording` holds, once one
-// has been released, needs `#[serde(default)]`: those in other modules and crates too, such as
-// `Trade` and `Instrument`. `tests/data/recording_format_1.json` has one of each struct.
+// So that an older recording still loads, a field added to any type a `Recording` or a `Record`
+// holds, once one has been released, needs `#[serde(default)]`: to `Record` and `RecordingStart`,
+// and to those in other modules and crates too, such as `Trade` and `Instrument`.
+// `tests/data/recording_format_1.json` has one of each struct, and `records_format_1.jsonl` one of
+// each kind of record.
 pub const RECORDING_FORMAT: u32 = 1;
 
 /// How a run is recorded. [`Default`] samples the PnL at every instant it changes.
@@ -127,9 +154,21 @@ pub struct RecordingOptions {
     pub fill_samples: bool,
     /// See [`with_capital`](Self::with_capital). The last entry of an asset stands.
     pub capital: Vec<(AssetIndex, Decimal)>,
+    /// See [`with_run_id`](Self::with_run_id).
+    pub run_id: Option<RunId>,
 }
 
 impl RecordingOptions {
+    /// Name the run, which each [`Record`] of it then states. Wanted when the records of several
+    /// runs go to one place.
+    #[must_use]
+    pub fn with_run_id(self, run_id: RunId) -> Self {
+        Self {
+            run_id: Some(run_id),
+            ..self
+        }
+    }
+
     /// Keep at most one PnL sample per `interval`, for a long run on fine data. An `interval` of
     /// zero samples every instant, as the default does.
     ///
@@ -480,12 +519,6 @@ pub struct RecordedDrawdown {
 }
 
 impl Recording {
-    /// The index of `exchange`, `None` when it is not one of the engine's.
-    fn exchange_index(&self, exchange: ExchangeId) -> Option<ExchangeIndex> {
-        let index = self.exchanges.iter().position(|id| *id == exchange);
-        index.map(ExchangeIndex)
-    }
-
     /// The capital the PnL in `asset` was made with, in that asset: what a drawdown in percent is
     /// measured against.
     ///

@@ -20,7 +20,7 @@ use crate::{
         builder::{ExecutionBuildFutures, ExecutionBuilder},
         paper::{PaperMarketFeed, PaperOptions, PaperVenue},
     },
-    recording::{RecordingEngine, RecordingOptions},
+    recording::{RecordSink, RecordingEngine, RecordingOptions},
     shutdown::SyncShutdown,
     system::{System, SystemAuxillaryHandles, config::ExecutionConfig},
 };
@@ -498,7 +498,8 @@ where
     /// The [`System`] then hands back a [`RecordingEngine`] when it is shut down or aborted, whose
     /// [`finish`](RecordingEngine::finish) gives the engine and the recording. Until then the
     /// recording is held in memory, so a panic of the `Engine`'s task loses it, and a long run
-    /// wants a [`RecordingOptions::with_interval`].
+    /// wants a [`RecordingOptions::with_interval`], or
+    /// [`with_recording_sink`](Self::with_recording_sink).
     #[must_use]
     pub fn with_recording(
         self,
@@ -514,8 +515,48 @@ where
         Event,
         MarketStream,
     > {
+        self.map_engine(|engine| RecordingEngine::new(engine, options))
+    }
+
+    /// As [`with_recording`](Self::with_recording), but hand each
+    /// [`Record`](crate::recording::Record) to `sink` as it is made, so that what was recorded
+    /// outlives the engine's task. See
+    /// [Records as they happen](crate::recording#records-as-they-happen).
+    ///
+    /// Call [`finish`](RecordingEngine::finish) here too, on what the [`System`] hands back: it
+    /// writes the last records, and gives back the sink.
+    #[must_use]
+    pub fn with_recording_sink<Sink>(
+        self,
+        options: RecordingOptions,
+        sink: Sink,
+    ) -> SystemBuild<
+        RecordingEngine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+            Sink,
+        >,
+        Event,
+        MarketStream,
+    >
+    where
+        Sink: RecordSink,
+    {
+        self.map_engine(|engine| RecordingEngine::with_sink(engine, options, sink))
+    }
+}
+
+impl<Engine, Event, MarketStream> SystemBuild<Engine, Event, MarketStream> {
+    /// The same system with another engine, made of its own.
+    fn map_engine<Mapped>(
+        self,
+        map: impl FnOnce(Engine) -> Mapped,
+    ) -> SystemBuild<Mapped, Event, MarketStream> {
         SystemBuild {
-            engine: RecordingEngine::new(self.engine, options),
+            engine: map(self.engine),
             engine_feed_mode: self.engine_feed_mode,
             audit_mode: self.audit_mode,
             market_stream: self.market_stream,

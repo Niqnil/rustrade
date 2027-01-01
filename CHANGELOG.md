@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Recording::marks` says when a market or account stream was down, when a client gave up
     recovering fills, and when the venue's position differed from the engine's. A wall clock set
     back loses no drawdown.
+  - **As it happens:** `SystemBuild::with_recording_sink`, `RecordingEngine::with_sink` and
+    `Recorder::with_sink` hand each `Record` to a `RecordSink` of yours, so that a run cut short
+    keeps what it recorded. `Recording::from_records` makes the recording of them again, in any
+    order, and says how many are missing. A record states its run's id and its place in it.
   - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
     it can no longer be built outside the crate, nor matched without `..`.
 - **`run_backtests_parallel`** (`rustrade`, #1391) runs a sweep's backtests on several cores,
