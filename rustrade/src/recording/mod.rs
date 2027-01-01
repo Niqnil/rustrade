@@ -67,9 +67,9 @@
 //!   [counted](Recorder::refused), and shows as a gap in the [`sequence`](Record::sequence).
 //! - **Fills, exits, cash flows and marks** are handed over in the call that records their event.
 //!   **Samples and balances** are of an instant's end, so they are once the clock has moved past
-//!   it. With an [interval](RecordingOptions::with_interval), samples wait for its end too, and
-//!   balances do not. It takes an event to move on, or a [`finish`](Recorder::finish): a run cut
-//!   short lacks the last of them.
+//!   it. With an [interval](RecordingOptions::with_interval), samples wait for its end too, or for
+//!   a fill if [asked](RecordingOptions::with_fill_samples), and balances do not. It takes an event
+//!   to move on, or a [`finish`](Recorder::finish): a run cut short lacks the last of them.
 //! - **Each run wants a [`RunId`]** of its own where several are stored together.
 //!
 //! [`SystemBuild::with_recording_sink`]: crate::system::builder::SystemBuild::with_recording_sink
