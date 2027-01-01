@@ -58,6 +58,15 @@ Splitting the debug info keeps the binaries smaller and that ceiling out of reac
 visible cost is a `target/` directory holding thousands of `.dwo` files; `cargo clean`
 clears them with everything else.
 
+Debug builds carry line tables only (`[profile.dev]` in `Cargo.toml`), which keep file and line
+numbers in backtraces. A debugger needs full debug info to show local variables:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=full cargo test -p rustrade-execution --all-features --lib
+```
+
+It rebuilds the dependencies too, as the setting applies to them.
+
 ## Branching Strategy
 
 | Branch | Purpose |

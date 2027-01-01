@@ -104,6 +104,13 @@ temp-env = { version = "0.3" }
 serial_test = { version = "4.0" }
 tempfile = { version = "3" }
 
+# Line tables keep file:line in backtraces, and full debug info is much of a build's cost here:
+# without it, a build of the workspace's tests from nothing took over a quarter less CPU time and
+# disk. A debugger shows no local variables: set `CARGO_PROFILE_DEV_DEBUG=full` for a build that
+# needs them. CI sets the same value.
+[profile.dev]
+debug = "line-tables-only"
+
 # For cargo-mutants (see `.cargo/mutants.toml`), which rebuilds the mutated crate and its dependents
 # once per mutant. Debug info is much of each rebuild's cost, and a mutant's outcome never needs it.
 [profile.mutants]
