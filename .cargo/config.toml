@@ -3,8 +3,8 @@
 # Install: sudo apt install mold
 rustflags = [
     "-C", "link-arg=-fuse-ld=mold",
-    # Keep debug info out of the linked image. Debug builds of this workspace are
-    # dominated by `.debug_str` (monomorphised type names). Before the market stream's
+    # Keep debug info out of the linked image. With full debug info, debug builds of this
+    # workspace are dominated by `.debug_str` (monomorphised type names). Before the market stream's
     # reconnect chain was type-erased (#387), the examples that instantiate it across every
     # exchange reached 70-96% of the 4 GiB ceiling on a 32-bit relocation, and one crossed it
     # and failed to link. They now carry about a twentieth of that. Emitting DWARF to `.dwo`
