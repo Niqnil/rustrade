@@ -49,8 +49,8 @@ SDKs at once, where the default linker is markedly slower. macOS and Windows are
 unaffected — the flag is scoped to the Linux GNU target.
 
 That same target also sets `-C split-debuginfo=unpacked`, which writes DWARF to `.dwo`
-sidecar files next to the object files instead of into the linked binary. Debug builds
-here are dominated by `.debug_str` — monomorphised type names. The examples that
+sidecar files next to the object files instead of into the linked binary. With full debug
+info, debug builds here are dominated by `.debug_str` — monomorphised type names. The examples that
 instantiate the stream machinery across every exchange once came within a few percent of
 the 4 GiB ceiling on a 32-bit relocation, and one crossed it and failed to link. Since the
 market stream's reconnect chain was type-erased they carry about a twentieth of that.
@@ -59,13 +59,14 @@ visible cost is a `target/` directory holding thousands of `.dwo` files; `cargo 
 clears them with everything else.
 
 Debug builds carry line tables only (`[profile.dev]` in `Cargo.toml`), which keep file and line
-numbers in backtraces. A debugger needs full debug info to show local variables:
+numbers in backtraces, though some frames name a function without its module path. A debugger
+needs full debug info to show variables, arguments and types. To build a test binary that has it:
 
 ```bash
-CARGO_PROFILE_DEV_DEBUG=full cargo test -p rustrade-execution --all-features --lib
+CARGO_PROFILE_DEV_DEBUG=full cargo test -p rustrade-execution --all-features --lib --no-run
 ```
 
-It rebuilds the dependencies too, as the setting applies to them.
+It rebuilds the dependencies too, as the setting applies to them, and prints the binary's path.
 
 ## Branching Strategy
 

@@ -106,8 +106,8 @@ tempfile = { version = "3" }
 
 # Line tables keep file:line in backtraces, and full debug info is much of a build's cost here:
 # without it, a build of the workspace's tests from nothing took over a quarter less CPU time and
-# disk. A debugger shows no local variables: set `CARGO_PROFILE_DEV_DEBUG=full` for a build that
-# needs them. CI sets the same value.
+# disk. A debugger shows no variables: set `CARGO_PROFILE_DEV_DEBUG=full` for a build that needs
+# them. CI's test and mutation jobs set the same value themselves.
 [profile.dev]
 debug = "line-tables-only"
 
