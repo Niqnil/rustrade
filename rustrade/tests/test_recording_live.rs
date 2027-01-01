@@ -529,8 +529,8 @@ fn a_stream_is_marked_once_as_it_goes_down_and_once_as_it_is_back() {
             EngineEvent::Account(AccountStreamEvent::Reconnecting(EXCHANGE)),
         ),
         // An attempt to open it again fails, and an order is answered: it is still down.
-        (6, EngineEvent::Account(reinit_failed())),
-        (6, EngineEvent::Account(cancel_refused())),
+        (5, EngineEvent::Account(reinit_failed())),
+        (5, EngineEvent::Account(cancel_refused())),
         (6, EngineEvent::Account(flat_at_venue())),
         (
             7,
