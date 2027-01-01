@@ -1909,6 +1909,26 @@ mod tests {
         assert_eq!(open.len(), 3, "still in the map until removed");
     }
 
+    /// A deadline is reached at its instant, so an order held until then is not held past it.
+    #[test]
+    fn an_order_is_held_past_an_instant_only_if_it_still_works_after_it() {
+        let mut open = OpenOrders::default();
+        assert!(!open.holds_past(&instrument(), at(0)), "none held");
+
+        let mut due = gtd("due", 5_000);
+        due.price = None;
+        open.hold(RestingOrder::new(due, None)).unwrap();
+        assert!(open.holds_past(&instrument(), at(4_999)));
+        assert!(!open.holds_past(&instrument(), at(5_000)));
+        let other = InstrumentNameExchange::new("eth_usdt");
+        assert!(!open.holds_past(&other, at(4_999)));
+
+        let without_deadline = order("no_deadline", Side::Buy, None, 1_000);
+        open.hold(RestingOrder::new(without_deadline, None))
+            .unwrap();
+        assert!(open.holds_past(&instrument(), at(5_000)));
+    }
+
     #[test]
     fn removing_a_held_order_stops_it_being_held() {
         let mut open = OpenOrders::default();
