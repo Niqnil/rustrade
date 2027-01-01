@@ -40,8 +40,8 @@ use rustrade::{
         sim::{SimEngine, SimExecutionBuild, SimExecutionBuilder, SimRunner, SimStepper},
     },
     recording::{
-        BalanceSample, PnlRange, PositionSample, RECORDING_FORMAT, Recorder, Recording,
-        RecordingEngine, RecordingOptions,
+        BalanceSample, OpeningPosition, PnlRange, PositionSample, RECORDING_FORMAT, Recorder,
+        Recording, RecordingEngine, RecordingOptions,
     },
     risk::DefaultRiskManager,
     statistic::time::Daily,
@@ -652,7 +652,7 @@ fn the_opening_balance_is_no_capital_beside_other_holdings_or_debt() {
     assert_eq!(owing.capital(usdt()), None);
 
     let mut holding = recording;
-    holding.opened_with_positions = true;
+    holding.opening_positions = opened_with(&[(BTC, dec!(1))]);
     assert_eq!(holding.capital(usdt()), None);
 }
 
@@ -902,10 +902,17 @@ fn seed(instrument: usize, quantity: Decimal) -> PositionSeed {
 fn seeded(
     instrument: usize,
     quantity: Decimal,
-) -> RecordingEngine<DefaultGlobalData, DefaultInstrumentMarketData, Plan, DefaultRiskManager<State>>
-{
+) -> RecordingEngine<HistoricalClock, State, MultiExchangeTxMap, Plan, DefaultRiskManager<State>> {
     let (engine, ..) = venue(0, 0, &vec![], vec![seed(instrument, quantity)]);
     RecordingEngine::new(engine, RecordingOptions::default())
+}
+
+/// What a recording begun with these held, each long from 100, says it opened with.
+fn opened_with(held: &[(usize, Decimal)]) -> Vec<OpeningPosition> {
+    let seeds = held.iter().map(|(index, quantity)| seed(*index, *quantity));
+    let (engine, ..) = venue(0, 0, &vec![], seeds.collect());
+    let recorder = Recorder::new(RecordingOptions::default(), &engine);
+    recorder.finish().opening_positions
 }
 
 fn account(
@@ -1244,7 +1251,7 @@ fn an_expiry_is_recorded_at_the_instruments_expiry() {
         "held with no price until the first bar"
     );
     assert_eq!(recording.time_end, at(EXPIRY));
-    assert!(recording.opened_with_positions);
+    assert_eq!(recording.opening_positions.len(), 1);
     assert_eq!(recording.capital(usdt()), None);
 }
 
