@@ -267,10 +267,11 @@ pub enum EngineEvent<
     ///   [`UnknownInstrument`](engine::UnsupportedCorporateActionReason::UnknownInstrument); a valid
     ///   key for the wrong instrument cannot be detected.
     /// - Supply the `policy` (matching the broker's rounding behaviour) and a resolved
-    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at the
-    ///   old scale: a backtest applies the action before a market event at the same instant, so a
-    ///   bar closing then or later would put its old price on the split position. Some providers'
-    ///   daily bars close well into the next day: see that function's "When to override".
+    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at
+    ///   the old scale: a backtest gives the venue the action before a market event at the same
+    ///   instant, and the engine a `from_venue` leg later, so a bar closing then or later at the
+    ///   old scale would put its old price on the split position. Some providers' daily bars close
+    ///   well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
     /// - **Not for a simulated venue's instrument in paper trading.** That venue announces an

@@ -30,6 +30,21 @@ use rustrade_execution::order::{
 use rustrade_instrument::corporate_action::SplitRatio;
 use serde::{Deserialize, Serialize};
 
+/// Where the engine hears of a split, or of its undoing, from. It decides what becomes of an open
+/// or an amend the venue has not answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitSource {
+    /// An [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction). Nothing says
+    /// whether the venue took an unanswered request before the split, so each is rescaled, as a
+    /// venue that had it then adjusts it with the rest.
+    Injected,
+    /// The venue's own account stream. The venue sends its reports of what it took before the
+    /// split ahead of the split, and those of what the split did to its orders after it. So it
+    /// took an unanswered request after the split, on the terms sent, which are kept; or it took
+    /// it before, its answer is late on another path, and it restates or ends the order next.
+    Venue,
+}
+
 /// Which way a split takes an order's sizes and prices.
 ///
 /// Undone by dividing by the ratio, not by multiplying by its inverse, which rounds.
@@ -39,6 +54,17 @@ enum Scale {
     Split(Decimal),
     /// Back across it, to the old one.
     Undo(Decimal),
+}
+
+impl SplitSource {
+    /// Whether an order in `state` is rescaled.
+    fn rescales(self, state: &ActiveOrderState) -> bool {
+        match self {
+            Self::Injected => true,
+            // `None` while the venue has not reported the order open, a cancel of it included.
+            Self::Venue => state.open_meta().is_some(),
+        }
+    }
 }
 
 impl Scale {
@@ -78,31 +104,35 @@ where
     ExchangeKey: Clone,
     InstrumentKey: Clone,
 {
-    /// Every tracked order rescaled for a split of `ratio`, mutating nothing.
+    /// The tracked orders a split of `ratio` rescales, rescaled, mutating nothing: every one, but
+    /// for an open request unanswered at a split heard of from the venue. See [`SplitSource`].
     ///
     /// # Errors
     /// [`SplitError::Overflow`] when a rescaled value does not fit a [`Decimal`].
     pub(crate) fn prepare_split(
         &self,
         ratio: SplitRatio,
+        source: SplitSource,
     ) -> Result<PreparedOrdersSplit<ExchangeKey, InstrumentKey>, SplitError> {
         self.0
             .values()
+            .filter(|tracked| source.rescales(&tracked.order.state))
             .map(|tracked| {
                 tracked
-                    .split(Scale::Split(ratio.get()))
+                    .split(Scale::Split(ratio.get()), source)
                     .ok_or(SplitError::Overflow)
             })
             .collect::<Result<_, _>>()
             .map(PreparedOrdersSplit)
     }
 
-    /// Every tracked order as it is now, by client order id: what
-    /// [`prepare_split_undo`](Self::prepare_split_undo) puts back.
-    pub(crate) fn before_split(&self) -> Vec<OrderBeforeSplit> {
+    /// Every tracked order a split heard of from `source` rescales, as it is now, by client order
+    /// id: what [`prepare_split_undo`](Self::prepare_split_undo) puts back.
+    pub(crate) fn before_split(&self, source: SplitSource) -> Vec<OrderBeforeSplit> {
         let mut orders = self
             .0
             .iter()
+            .filter(|(_, tracked)| source.rescales(&tracked.order.state))
             .map(|(cid, tracked)| OrderBeforeSplit {
                 cid: cid.clone(),
                 terms: OrderTerms::of(&tracked.order),
@@ -122,7 +152,8 @@ where
     /// nothing. `before` holds each order the split rescaled, as it was before.
     ///
     /// The values of an amend still unanswered are divided back, so they can differ in the last
-    /// decimal place from what was sent.
+    /// decimal place from what was sent. They are kept if the undo is heard of from the venue: see
+    /// [`SplitSource`].
     ///
     /// Only an order the venue has not reported since is put back. A report since states the
     /// venue's own word on the order, and an order sent since was never rescaled.
@@ -133,6 +164,7 @@ where
         &self,
         ratio: SplitRatio,
         before: &[OrderBeforeSplit],
+        source: SplitSource,
     ) -> Result<PreparedOrdersSplit<ExchangeKey, InstrumentKey>, SplitError> {
         before
             .iter()
@@ -142,7 +174,7 @@ where
             })
             .map(|(tracked, before)| {
                 let mut undone = tracked
-                    .split(Scale::Undo(ratio.get()))
+                    .split(Scale::Undo(ratio.get()), source)
                     .ok_or(SplitError::Overflow)?;
                 // As they were, rather than as dividing back gives them.
                 before.terms.apply_to(&mut undone.order);
@@ -194,10 +226,10 @@ where
 {
     /// This order rescaled as `scale` says, marked to take the venue's next report of it, with no
     /// term stated yet. `None` when a value overflows.
-    fn split(&self, scale: Scale) -> Option<Self> {
+    fn split(&self, scale: Scale, source: SplitSource) -> Option<Self> {
         let mut order = self.order.clone();
         split_terms(OrderTerms::of(&order), scale)?.apply_to(&mut order);
-        order.state = split_state(&order.state, scale)?;
+        order.state = split_state(&order.state, scale, source)?;
         Some(Self {
             order,
             // The venue stated the terms held before the split, on the old scale: none of them
@@ -301,7 +333,15 @@ fn split_kind(kind: OrderKind, scale: Scale) -> Option<OrderKind> {
 }
 
 /// `state` with every quantity it carries rescaled as `scale` says, `None` on overflow.
-fn split_state(state: &ActiveOrderState, scale: Scale) -> Option<ActiveOrderState> {
+fn split_state(
+    state: &ActiveOrderState,
+    scale: Scale,
+    source: SplitSource,
+) -> Option<ActiveOrderState> {
+    let split_patch = |patch| match source {
+        SplitSource::Injected => split_patch(patch, scale),
+        SplitSource::Venue => Some(patch),
+    };
     Some(match state {
         ActiveOrderState::OpenInFlight(in_flight) => ActiveOrderState::OpenInFlight(*in_flight),
         ActiveOrderState::Open(open) => ActiveOrderState::Open(split_open(open, scale)?),
@@ -315,7 +355,7 @@ fn split_state(state: &ActiveOrderState, scale: Scale) -> Option<ActiveOrderStat
                 open_sent: cancel.open_sent,
                 amend: match cancel.amend {
                     Some(amend) => Some(UnansweredAmend {
-                        patch: split_patch(amend.patch, scale)?,
+                        patch: split_patch(amend.patch)?,
                         time_sent: amend.time_sent,
                     }),
                     None => None,
@@ -324,7 +364,7 @@ fn split_state(state: &ActiveOrderState, scale: Scale) -> Option<ActiveOrderStat
         }
         ActiveOrderState::AmendInFlight(amend) => ActiveOrderState::AmendInFlight(AmendInFlight {
             order: split_open(&amend.order, scale)?,
-            patch: split_patch(amend.patch, scale)?,
+            patch: split_patch(amend.patch)?,
             time_sent: amend.time_sent,
         }),
     })
@@ -638,11 +678,68 @@ mod tests {
         ];
         for (state, expected) in cases {
             assert_eq!(
-                split_state(&state, Scale::Split(ratio)),
+                split_state(&state, Scale::Split(ratio), SplitSource::Injected),
                 Some(expected),
                 "{state:?}"
             );
         }
+    }
+
+    /// At a split heard of from the venue, what the venue has not answered yet is left as sent: an
+    /// order not yet open, a cancel of one included, and the values of an amend.
+    #[test]
+    fn a_split_the_venue_announces_keeps_what_is_unanswered_as_sent() {
+        let ratio = SplitRatio::new(dec!(2)).expect("positive");
+        let patch = AmendPatch::default().with_price(dec!(10));
+        let amending =
+            |filled| ActiveOrderState::AmendInFlight(AmendInFlight::new(open(filled), patch, TIME));
+        let in_state = |state| {
+            let mut orders = orders(Some(dec!(40)), dec!(3));
+            for tracked in orders.0.values_mut() {
+                tracked.order.state = ActiveOrderState::clone(&state);
+            }
+            orders
+        };
+        let open_sent = OpenInFlight::new(TIME);
+        let unopened = [
+            ActiveOrderState::OpenInFlight(open_sent),
+            ActiveOrderState::CancelInFlight(CancelInFlight {
+                order: None,
+                time_sent: TIME,
+                open_sent: Some(TIME),
+                amend: None,
+            }),
+        ];
+
+        for state in unopened {
+            let mut orders = in_state(state);
+            let before = orders.clone();
+            assert!(orders.before_split(SplitSource::Venue).is_empty());
+            assert_eq!(orders.before_split(SplitSource::Injected).len(), 1);
+            let prepared = orders
+                .prepare_split(ratio, SplitSource::Venue)
+                .expect("fits");
+            assert!(orders.commit_split(prepared).is_empty());
+            assert_eq!(orders, before);
+        }
+
+        let mut orders = in_state(amending(dec!(1)));
+        let recorded = orders.before_split(SplitSource::Venue);
+        let prepared = orders
+            .prepare_split(ratio, SplitSource::Venue)
+            .expect("fits");
+        orders.commit_split(prepared);
+        let held = |orders: &Orders<ExchangeId, u64>| {
+            let order = &orders.0.values().next().expect("one").order;
+            (order.price, order.quantity, order.state.clone())
+        };
+        assert_eq!(held(&orders), (Some(dec!(20)), dec!(6), amending(dec!(2))));
+
+        let undone = orders
+            .prepare_split_undo(ratio, &recorded, SplitSource::Venue)
+            .expect("fits");
+        orders.commit_split(undone);
+        assert_eq!(held(&orders), (Some(dec!(40)), dec!(3), amending(dec!(1))));
     }
 
     /// A rescale that overflows refuses the split and leaves the orders as they were.
@@ -658,7 +755,7 @@ mod tests {
         ] {
             let before = orders.clone();
             assert!(matches!(
-                orders.prepare_split(ratio),
+                orders.prepare_split(ratio, SplitSource::Injected),
                 Err(SplitError::Overflow)
             ));
             assert_eq!(orders, before);

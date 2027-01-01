@@ -7,16 +7,17 @@ use crate::{
         state::{
             EngineState,
             instrument::{ExpiryHandling, data::InstrumentDataState},
+            order::split::SplitSource,
         },
     },
     execution::AccountStreamEvent,
 };
-use jiff::Timestamp;
 use rustrade_integration::collection::none_one_or_many::NoneOneOrMany;
 // (used by `update_from_event` to inspect the live engine's outputs)
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
-    AccountEvent, AccountEventKind, order::request::ReduceOnly, trade::TradeId,
+    AccountEvent, AccountEventKind, corporate_action::VenueCorporateAction,
+    order::request::ReduceOnly, trade::TradeId,
 };
 use rustrade_instrument::{
     corporate_action::{CorporateActionKind, SplitRoundingPolicy},
@@ -24,7 +25,6 @@ use rustrade_instrument::{
 };
 use rustrade_integration::Terminal;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 use std::{cell::Cell, fmt::Debug};
 use tracing::{info, info_span};
 
@@ -293,14 +293,7 @@ where
                         .replay_account(&event, &reduce_only_fills);
                     // As the live engine does, once the event has updated the rest of the state.
                     if let AccountEventKind::CorporateAction(action) = event.kind {
-                        self.replay_corporate_action(
-                            action.id,
-                            action.instrument,
-                            action.kind,
-                            action.policy,
-                            action.effective_time,
-                            outputs,
-                        );
+                        self.replay_corporate_action(SplitSource::Venue, action, outputs);
                     }
                 }
             },
@@ -397,7 +390,9 @@ where
                 policy,
                 effective_time,
             } => {
-                self.replay_corporate_action(id, instrument, kind, policy, effective_time, outputs)
+                let action =
+                    VenueCorporateAction::new(id, instrument, kind, policy, effective_time);
+                self.replay_corporate_action(SplitSource::Injected, action, outputs)
             }
         }
     }
@@ -406,13 +401,18 @@ where
     /// [`update_from_event`](Self::update_from_event).
     fn replay_corporate_action<OnDisable, OnDisconnect>(
         &mut self,
-        id: SmolStr,
-        instrument: InstrumentIndex,
-        kind: CorporateActionKind,
-        policy: SplitRoundingPolicy,
-        effective_time: Timestamp,
+        source: SplitSource,
+        action: VenueCorporateAction,
         outputs: &NoneOneOrMany<EngineOutput<OnDisable, OnDisconnect>>,
     ) {
+        let VenueCorporateAction {
+            id,
+            instrument,
+            kind,
+            policy,
+            effective_time,
+            ..
+        } = action;
         // Hybrid replay (mirrors the live `process_corporate_action`):
         //  - the split rescale is deterministic ⇒ event-replay it for every position
         //    (commit the shared `prepare_corporate_action_split` plan via `commit_split`)
@@ -447,7 +447,7 @@ where
             // Put back by the same prepare and commit the live handler calls, so the two
             // cannot drift. The live engine reported and logged it.
             CorporateActionKind::UndoStockSplit { id: undone } => {
-                if let Ok(plan) = split_target.prepare_split_undo(undone) {
+                if let Ok(plan) = split_target.prepare_split_undo(undone, source) {
                     let _ = self
                         .replica_engine_state_mut()
                         .instruments
@@ -490,6 +490,7 @@ where
             policy,
             effective_time,
             adjust_options_in_place,
+            source,
         ) {
             Ok(plan) => plan,
             Err(_) => return,

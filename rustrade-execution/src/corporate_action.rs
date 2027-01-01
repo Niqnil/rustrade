@@ -16,7 +16,7 @@ use smol_str::SmolStr;
 ///
 /// No live client sends one.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct VenueCorporateAction<InstrumentKey = InstrumentIndex> {
     /// The id the action was given to the venue under. A consumer applies an id to an instrument
     /// once: a venue given an action again sends this again.

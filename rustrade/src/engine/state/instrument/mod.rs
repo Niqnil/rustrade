@@ -5,8 +5,11 @@ use crate::{
             fee::FeeConversion,
             instrument::{data::InstrumentDataState, filter::InstrumentFilter},
             order::{
-                Orders, applied::OrderReportsApplied, manager::OrderManager, reported_assigned_id,
-                split::PreparedOrdersSplit,
+                Orders,
+                applied::OrderReportsApplied,
+                manager::OrderManager,
+                reported_assigned_id,
+                split::{PreparedOrdersSplit, SplitSource},
             },
             position::{
                 CarrySlot, CarryUpdate, OmsMode, PnlUnrealisedUpdate, PositionExited,
@@ -298,6 +301,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         policy: SplitRoundingPolicy,
         effective_time: Timestamp,
         adjust_options_in_place: bool,
+        source: SplitSource,
     ) -> Result<SplitPlan<InstrumentData>, UnsupportedCorporateActionReason>
     where
         InstrumentData: Clone,
@@ -346,7 +350,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         // Equity orders: the engine's view of each is rescaled exactly, on every split.
         let equity_orders = equity_state
             .orders
-            .prepare_split(ratio)
+            .prepare_split(ratio, source)
             .map_err(|SplitError::Overflow| UnsupportedCorporateActionReason::ArithmeticOverflow)?;
 
         let equity_record = LastSplit::new(
@@ -355,6 +359,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
             effective_time,
             equity_state,
             &equity_positions,
+            source,
         );
 
         // Non-standard splits leave all option state untouched (the handler only emits a signal),
@@ -428,18 +433,21 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
             }
 
             // The option's orders rescale as its positions do: contracts × ratio, premium ÷ ratio.
-            let orders =
-                option_state
-                    .orders
-                    .prepare_split(ratio)
-                    .map_err(|SplitError::Overflow| {
-                        UnsupportedCorporateActionReason::ArithmeticOverflow
-                    })?;
+            let orders = option_state.orders.prepare_split(ratio, source).map_err(
+                |SplitError::Overflow| UnsupportedCorporateActionReason::ArithmeticOverflow,
+            )?;
 
             options.push(OptionSplitPlan {
                 key: option_state.key,
                 strike_post_split,
-                record: LastSplit::new(id.clone(), ratio, effective_time, option_state, &positions),
+                record: LastSplit::new(
+                    id.clone(),
+                    ratio,
+                    effective_time,
+                    option_state,
+                    &positions,
+                    source,
+                ),
                 positions,
                 orders,
             });

@@ -464,6 +464,10 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// before the split does, and an order the venue adjusted after it, as all are on one stream:
 /// - For that leg the `Engine` can be shown a price at the new scale while its position is still on
 ///   the old one, and its unrealised PnL is off by the split until the venue's event arrives.
+/// - An order or amend the `Engine` sends in that leg, or sent before the split and still on its
+///   way at it, reaches the venue after the split, on the terms it was sent with. The `Engine`
+///   keeps those when it applies the split: see
+///   [`Engine::process_venue_corporate_action`](crate::engine::Engine::process_venue_corporate_action).
 /// - An auxiliary event at the split's own instant, such as a command given with it, reaches the
 ///   `Engine` before the split, even at a `from_venue` of zero. Market data at that instant comes
 ///   after the split then.
@@ -1403,7 +1407,12 @@ where
 
         Ok(match routed {
             Routed::Now => Some(event),
-            Routed::FromVenue => None,
+            Routed::FromVenue => {
+                // The Engine's clock moves to each event it is shown. It is not shown this one, and
+                // a command at the same instant, next in the source, is sent at that instant.
+                self.clock.advance_to(time);
+                None
+            }
             Routed::AfterReleased => {
                 debug_assert!(
                     self.deferred.is_none(),
@@ -1697,7 +1706,7 @@ where
 
 /// Hands a corporate action to every venue whose own exchange lists `instrument`, with
 /// [`SimulatedVenue::apply_corporate_action`] under the event's `policy`, and schedules what each
-/// caused, one `from_venue` leg after `effective_time`, as a tick-caused fill is.
+/// caused, one `from_venue` leg after the venue's clock then, as a tick-caused fill is.
 ///
 /// A venue that has the action announces it first among those, and the `Engine` applies it from
 /// that event, so [`Routed::FromVenue`]: it then stands between the fills and reports from before
@@ -1775,8 +1784,10 @@ where
             continue;
         }
 
+        // From the venue's clock, not `effective_time`: a source may give the action later than it
+        // took effect, and a fill the venue made in between is ahead of it in the queue.
         let delivers = checked_offset(
-            effective_time,
+            slot.venue.time_exchange(),
             slot.from_venue,
             "what a corporate action caused arriving at the Engine",
         )?;
@@ -3215,9 +3226,9 @@ mod tests {
     }
 
     /// A split in the source reaches the venue, which cancels the order resting on the instrument.
-    /// The `Engine` is shown the split first, and the cancel one `from_venue` leg later.
+    /// The `Engine` is shown the venue's own split a `from_venue` leg later, and then the cancel.
     #[tokio::test]
-    async fn a_split_cancels_the_venue_s_orders_after_the_engine_is_shown_it() {
+    async fn a_split_reaches_the_engine_from_the_venue_ahead_of_its_cancels() {
         let mut harness = Harness::new(
             100,
             vec![market(0, dec!(100)), split(200), market(400, dec!(50))],
@@ -3262,6 +3273,32 @@ mod tests {
             None,
             "the market after the split ended the wait"
         );
+    }
+
+    /// A source that gives a split later than it took effect: the fill the venue made in between,
+    /// still on its way, reaches the `Engine` ahead of the split all the same.
+    #[tokio::test]
+    async fn a_split_given_late_reaches_the_engine_after_the_fills_before_it() {
+        let late = Timed::new(split(120).value, at(160));
+        let mut harness = Harness::new(
+            100,
+            vec![
+                market(0, dec!(100)),
+                market(150, dec!(80)),
+                late,
+                market(400, dec!(40)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        harness.clock.advance_to(at(0));
+        harness.send_limit(dec!(90));
+
+        let labels = harness.rest().await;
+
+        let place = |wanted| labels.iter().position(|label| *label == wanted);
+        let (fill, split) = (place("trade").unwrap(), place("split").unwrap());
+        assert!(fill < split, "{labels:?}");
     }
 
     /// The venue trades nothing on the instrument between the split and its next market event.

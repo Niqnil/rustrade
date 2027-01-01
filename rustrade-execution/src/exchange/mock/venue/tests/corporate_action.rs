@@ -179,6 +179,10 @@ fn a_split_leaves_the_orders_of_other_instruments_alone() {
     let open = venue.orders_open(&[]).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].key.instrument, eth);
+
+    let again = apply_split(&mut venue, "split-1", 6);
+    assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
+    assert!(again.events.is_empty(), "nor are they reported again");
 }
 
 #[test]
@@ -344,7 +348,17 @@ fn the_same_action_applied_twice_changes_nothing_the_second_time() {
     let again = apply_split(&mut venue, "split-1", 7);
 
     assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
-    assert!(again.events.is_empty());
+    // The order as it is, for a consumer that rescales it on hearing of the split only now.
+    let [event] = again.events.as_slice() else {
+        panic!("one order is open: {:#?}", again.events);
+    };
+    let AccountEventKind::OrderSnapshot(Snapshot(report)) = &event.kind else {
+        panic!("its report: {event:#?}");
+    };
+    assert_eq!(
+        (report.order.price, report.order.quantity, report.reported),
+        (Some(d("24000")), d("1"), ReportedTerms::ALL)
+    );
     assert_eq!(venue.orders_open(&[]).unwrap().len(), 1);
     assert_eq!(venue.market(&instrument_name()).unwrap().split_at, None);
 
@@ -1581,6 +1595,30 @@ mod options_on_the_equity {
         assert!(venue.orders_open(&[]).unwrap().is_empty());
         assert_eq!(totals(&venue, spy()), (d("200"), d("200")));
         assert_eq!(totals(&venue, usd()), (d("1000"), d("1000")));
+    }
+
+    /// Given the split again, the venue reports the orders on the option too, by client order id.
+    #[test]
+    fn a_repeated_split_reports_the_open_orders_on_the_options_as_well() {
+        let mut venue = driven_venue(
+            OptionKind::Call,
+            OptionSettlement::Physical,
+            funds("1000", "100"),
+        );
+        feed(&mut venue, "100", "1.5", time(2));
+        let _ = split_spy(&mut venue, "split-1", "2", 5);
+        feed(&mut venue, "50", "0.75", time(6));
+        rest_on_option(&mut venue, "b", Side::Buy, "0.5");
+        rest_on_option(&mut venue, "a", Side::Buy, "0.25");
+
+        let again = split_spy(&mut venue, "split-1", "2", 7);
+
+        assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
+        let reported = again.events.iter().map(|event| match &event.kind {
+            AccountEventKind::OrderSnapshot(Snapshot(report)) => report.order.key.cid.to_string(),
+            other => panic!("only its orders are reported: {other:?}"),
+        });
+        assert_eq!(reported.collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]

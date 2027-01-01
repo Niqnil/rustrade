@@ -1091,9 +1091,13 @@ async fn an_engine_applies_a_split_from_the_paper_venue_s_stream() {
     );
     until(5_000).await;
     let again = delivered(&mut execution);
-    assert_eq!(again.len(), 1, "{again:#?}");
-    untold.process(account(&again[0]));
-    assert_eq!(holds(&untold.state).0, dec!(4));
+    // It has the order as the venue adjusted it, rescales that too, and is told it once more.
+    assert_eq!(holds(&untold.state).1, after.1);
+    assert!(is_split(&again[0]), "{again:#?}");
+    for event in &again {
+        untold.process(account(event));
+    }
+    assert_eq!(holds(&untold.state), after);
 }
 
 /// A checkpoint of another exchange, or whose halves hold different positions, fails the build.

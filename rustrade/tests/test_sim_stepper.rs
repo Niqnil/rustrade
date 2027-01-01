@@ -1387,7 +1387,7 @@ fn a_split_undone_leaves_the_venue_and_the_engine_as_they_were() {
 #[test]
 fn a_fill_on_its_way_at_a_split_is_rescaled_with_the_position() {
     // Sent at 1, the buy is at the venue at 3 and seen at 5.
-    for (split_at, before_it_is_seen) in [(4, dec!(4)), (8, dec!(4))] {
+    for split_at in [4, 8] {
         let mut s = session(4000, holding_btc());
         s.stepper
             .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
@@ -1405,7 +1405,7 @@ fn a_fill_on_its_way_at_a_split_is_rescaled_with_the_position() {
             .step(&mut s.engine, at(next), [bar(BTC, next, dec!(50))])
             .unwrap();
         let held = position(&s.engine, BTC).unwrap();
-        assert_eq!(held.1, before_it_is_seen, "split at {split_at}");
+        assert_eq!(held.1, dec!(4), "split at {split_at}");
 
         let last = split_at + 10;
         s.stepper
@@ -1418,6 +1418,52 @@ fn a_fill_on_its_way_at_a_split_is_rescaled_with_the_position() {
             "split at {split_at}"
         );
         assert_eq!(balance(&s.engine, "btc"), dec!(8), "split at {split_at}");
+    }
+}
+
+/// An order the venue takes after the split is on the terms it was sent with there, so the engine
+/// does not rescale it: sent before the engine has the split, before the split and still on its way
+/// at it, or, with no latency, by a command at the split's own instant.
+#[test]
+fn an_order_the_venue_takes_after_a_split_is_not_rescaled() {
+    let buy = || limit_order(BTC, Side::Buy, dec!(1), dec!(40), "buy");
+    for (sent, latency_ms) in [("after", 4000), ("before", 4000), ("with", 0)] {
+        let mut s = session(latency_ms, holding_btc());
+        s.stepper
+            .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+            .unwrap();
+        if sent == "before" {
+            s.engine.action(&buy());
+        }
+        let mut at_split = vec![action(BTC, 4, "split", split_by(dec!(2)))];
+        if sent == "with" {
+            at_split.push(EngineEvent::Command(buy()));
+        }
+        s.stepper.step(&mut s.engine, at(4), at_split).unwrap();
+        s.stepper
+            .step(&mut s.engine, at(5), [bar(BTC, 5, dec!(50))])
+            .unwrap();
+        if sent == "after" {
+            s.engine.action(&buy());
+        }
+
+        s.stepper
+            .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(50))])
+            .unwrap();
+
+        assert_eq!(position(&s.engine, BTC).unwrap().1, dec!(4), "{sent}");
+        let state = s
+            .engine
+            .state
+            .instruments
+            .instrument_index(&InstrumentIndex(BTC));
+        let tracked = &state.orders.0[&ClientOrderId::new("buy")];
+        assert!(tracked.order.state.open_meta().is_some(), "{sent}");
+        assert_eq!(
+            (tracked.order.price, tracked.order.quantity),
+            (Some(dec!(40)), dec!(1)),
+            "{sent}"
+        );
     }
 }
 

@@ -146,7 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     booked on the old scale: with 2 shares held and 18 bought just before a 2-for-1 split, the
     engine held 22 and the venue 40.
   - To migrate in paper trading, call `PaperVenue::apply_corporate_action` alone, and stop giving
-    the engine an `EngineEvent::CorporateAction` too. One given after the venue's answer is skipped.
+    the engine an `EngineEvent::CorporateAction` too. After a reconnect of the account stream that
+    may have lost a split, make the same call again.
   - A backtest still takes the split in its source. Its engine is now shown the venue's event in
     place of the source's, one `from_venue` leg later, so audits hold that one. An auxiliary event
     at the split's own instant reaches the engine before the split. A split with fills still on
@@ -154,8 +155,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `SimulatedVenue::apply_corporate_action`, `request_corporate_action` and
     `MockExchangeRequest::corporate_action` take the action as the new `VenueCorporateAction`. A
     caller driving a venue itself passes its events on to the engine, in place of its own split.
-  - Code that hands account events to `Engine::update_from_account_stream` itself calls
-    `Engine::process_corporate_action` for this one.
+  - An order or amend the venue takes after the split is on the terms it was sent with there, so
+    the engine no longer rescales one still unanswered when it applies a venue's split.
+  - Code that hands account events to `Engine::update_from_account_stream` itself gets this one back
+    as `UpdateFromAccountOutput::CorporateAction`, and passes it to the new
+    `Engine::process_venue_corporate_action`.
 - **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
   reason. It also gains `Ord`, `Hash` and the serde impls.
 - **Breaking: `InstrumentState` has a new field, `last_split`** (`rustrade`, #1419), what the last

@@ -207,14 +207,17 @@ pub struct Orders<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex>(
 /// that takes. A report that carries the order's state counts: a snapshot, an amend's answer, or
 /// a cancel in flight carrying the order. A fill does not, as it states no terms. A report
 /// stating no terms, such as a listing that gives only the state, settles the filled quantity but
-/// leaves the rescaled terms in place. That includes an order whose open request was in flight at
-/// the split: its terms are rescaled with the rest, as a venue that accepted it before the split
-/// adjusts it as any other resting order.
+/// leaves the rescaled terms in place.
 ///
-/// **Known limitations,** where the split is injected
-/// ([`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction)), as for a live venue. A
-/// simulated venue announces it on its account stream, in order with its reports and fills, so
-/// none of them applies there:
+/// An order whose open request was in flight at the split is rescaled with the rest where the split
+/// is injected ([`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction)), as a venue
+/// that accepted it before the split adjusts it as any other resting order. It is left as sent
+/// where the venue announced the split: one that had accepted it would have said so first, or
+/// reports or ends the order next.
+///
+/// **Known limitations,** where the split is injected, as for a live venue. A simulated venue
+/// announces it on its account stream, in order with the reports and fills on that stream, so none
+/// of them applies to those:
 /// - A report of an order the venue has already adjusted, received before the split is injected, is
 ///   rescaled with the rest. The order then has the wrong price and quantity until the next report.
 /// - A report the venue sent before the split and the engine receives after it is taken as the
@@ -224,6 +227,10 @@ pub struct Orders<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex>(
 ///   Splits take effect while the market is closed, so such a report would be unusually late.
 /// - A fill from before a reverse split that arrives after it counts its cumulative on the old,
 ///   larger scale, so it advances the rescaled order, and may retire it.
+///
+/// A paper venue's answer to an open, a cancel or an amend does not travel on that stream, so one
+/// made just before the split can arrive after it. An amend's then puts the order back on its old
+/// scale until the next report.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TrackedOrder<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex> {
     /// The order as tracked.
@@ -6931,7 +6938,7 @@ mod tests {
     #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
     mod split {
         use super::*;
-        use crate::engine::OpenOrderAtSplit;
+        use crate::engine::{OpenOrderAtSplit, state::order::split::SplitSource};
         use rustrade_execution::order::{
             amend::{AmendPatch, Amended},
             report::ReportedTerms,
@@ -6965,7 +6972,9 @@ mod tests {
 
         fn split(orders: &mut Orders<ExchangeId, u64>, ratio: Decimal) -> Vec<OpenOrderAtSplit> {
             let ratio = SplitRatio::new(ratio).expect("positive");
-            let prepared = orders.prepare_split(ratio).expect("no overflow");
+            let prepared = orders
+                .prepare_split(ratio, SplitSource::Injected)
+                .expect("no overflow");
             orders.commit_split(prepared)
         }
 
