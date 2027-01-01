@@ -312,6 +312,8 @@ pub struct VenueInstrumentMarket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Matched {
     through: Timestamp,
+    /// The [`stamp`](MarketObservation::stamp) of the observation that reported it.
+    stamp: Timestamp,
     source: MatchedSource,
 }
 
@@ -320,14 +322,14 @@ struct Matched {
 enum MatchedSource {
     /// A trade print.
     Print,
-    /// A bar, and its [`stamp`](MarketObservation::stamp).
-    Bar { bar: MarketBar, stamp: Timestamp },
+    /// A bar.
+    Bar(MarketBar),
 }
 
 impl MatchedSource {
     /// Whether this is a bar of the timeframe a bar of `period` is of.
     fn is_of_timeframe(self, period: Duration) -> bool {
-        matches!(self, Self::Bar { bar, .. }
+        matches!(self, Self::Bar(bar)
             if bar.period.is_some_and(|matched| same_timeframe(matched, period)))
     }
 }
@@ -357,8 +359,10 @@ impl Matched {
         };
         match self.source {
             MatchedSource::Print => began <= self.through,
-            source if source.is_of_timeframe(period) => source == MatchedSource::Bar { bar, stamp },
-            MatchedSource::Bar { .. } => began < self.through,
+            source if source.is_of_timeframe(period) => {
+                source == MatchedSource::Bar(bar) && self.stamp == stamp
+            }
+            MatchedSource::Bar(_) => began < self.through,
         }
     }
 }
@@ -378,8 +382,8 @@ fn same_timeframe(a: Duration, b: Duration) -> bool {
 /// Where a bar ended, and how long it said it was.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct BarEnd {
-    /// Its [`stamp`](MarketObservation::stamp), which tells it from another bar. Not a time to
-    /// reckon with: a feed's clock can run ahead of the venue's.
+    /// Its [`stamp`](MarketObservation::stamp), which tells it from another bar, and which of the
+    /// two came first. Not a time to reckon with: a feed's clock can run ahead of the venue's.
     stamp: Timestamp,
     /// When it ended: its stamp, or the venue's clock when it was given, if that was earlier.
     ended: Timestamp,
@@ -398,9 +402,9 @@ impl VenueInstrumentMarket {
     /// that was of its timeframe. For a bar that states no period, where the last bar ended,
     /// whatever ticks came between them. `None` for the first bar, if it states none.
     ///
-    /// `stamp` is its [`stamp`](MarketObservation::stamp), and `ended` when it ended, by the
-    /// venue's clock. A second bar of the last one's stamp, such as a correction, follows the bar
-    /// before that one. A bar given after one that ended later follows neither.
+    /// `stamp` is its [`stamp`](MarketObservation::stamp). A second bar of the last one's stamp,
+    /// such as a correction, follows the bar before that one. A bar given after a later one does
+    /// not follow it, and so has no known beginning if it states no period.
     ///
     /// Without the instrument's sessions: see [`RestingBar::began`].
     fn began(
@@ -408,13 +412,12 @@ impl VenueInstrumentMarket {
         bar: &MarketBar,
         labelled: Option<Timestamp>,
         stamp: Timestamp,
-        ended: Timestamp,
     ) -> Option<Timestamp> {
         let before = self
             .last_bar
             .filter(|last| last.stamp != stamp)
             .or(self.bar_before)
-            .filter(|before| before.ended <= ended);
+            .filter(|before| before.stamp <= stamp);
         let Some(period) = bar.period else {
             return before.map(|before| before.ended);
         };
@@ -4139,20 +4142,19 @@ impl SimulatedVenue {
         let resting_bar = resting_bar.filter(|bar| bar.repeats.is_none());
         if crosses_resting {
             let source = match (&resting_bar, trade) {
-                (Some(resting), _) => Some(MatchedSource::Bar {
-                    bar: resting.bar,
-                    stamp,
-                }),
+                (Some(resting), _) => Some(MatchedSource::Bar(resting.bar)),
                 (None, Some(_)) if takes_print => Some(MatchedSource::Print),
                 (None, _) => None,
             };
             // One delivered out of order says nothing of what was matched after it. Nor does it
             // say what that was: a bar ends where the next begins, and a print there would be one
             // of the next bar.
-            let latest = entry.matched.is_none_or(|last| last.through <= as_of);
+            // Told by the stamps, which are all of the feed's clock.
+            let latest = entry.matched.is_none_or(|last| last.stamp <= stamp);
             if let Some(source) = source.filter(|_| latest) {
                 entry.matched = Some(Matched {
                     through: as_of,
+                    stamp,
                     source,
                 });
             }
@@ -4197,7 +4199,7 @@ impl SimulatedVenue {
                     let releases = self.bar_releases(&observation, repeats, matches);
                     if releases != BarReleases::Nothing && self.account.orders().holds(instrument) {
                         let on_time_until = match price {
-                            NextBarPrice::Open => self.on_time_until(began),
+                            NextBarPrice::Open => self.on_time_until(began, as_of),
                             // The same whenever the order arrived.
                             NextBarPrice::AdverseExtreme => Timestamp::MAX,
                         };
@@ -4275,9 +4277,7 @@ impl SimulatedVenue {
         // A bar of no length begins at `at`, and so holds no session but the one open there.
         let labelled = session::labelled_start(&bar, at);
         let repeats = repeated_by(last, bar, labelled, stamp);
-        let began = last.map_or(labelled, |last| {
-            last.began(&bar, labelled, stamp, stamp.min(at))
-        });
+        let began = last.map_or(labelled, |last| last.began(&bar, labelled, stamp));
         let first_open =
             began.and_then(|began| self.first_session_open(instrument, at, Some(began)));
         // Not looked up for a bar that is left out, which nothing asks it of.
@@ -4371,7 +4371,9 @@ impl SimulatedVenue {
     /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
     /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing. `false`
-    /// for a bar at the instant of the last one, which is not a next bar. `false` for an option's bar with a price that is not positive, which `apply_market` drops. `false`
+    /// for a bar at the instant of the last one, which is not a next bar, and for one from before
+    /// the open that the first order held is queued for ([`RestingOrder::queued_until`]). `false`
+    /// for an option's bar with a price that is not positive, which `apply_market` drops. `false`
     /// when the instant retires every order held on `instrument`, as `apply_market` does before it
     /// releases anything: an order whose deadline it reaches, and every order on an option expired
     /// at it.
@@ -4573,13 +4575,15 @@ impl SimulatedVenue {
     }
 
     /// The last instant an order may have arrived and still trade at the open of a bar that
-    /// [`began`](RestingBar::began) then: [`next_bar_grace`](Self::next_bar_grace) after it.
-    fn on_time_until(&self, began: Option<Timestamp>) -> Timestamp {
-        let Some(began) = began else {
-            // The first bar this venue has seen of the instrument, with no period, as after a
-            // restore that brought back a held order. Nothing says the order was late.
-            return Timestamp::MAX;
-        };
+    /// [`began`](RestingBar::began) then and ended at `ended`: [`next_bar_grace`] after it began.
+    ///
+    /// Nothing says when a bar with no period began if it is the first this venue has seen of the
+    /// instrument, as after a restore that brought back a held order, or is given after a later
+    /// one. Only an order that came after it ended is known to be late.
+    ///
+    /// [`next_bar_grace`]: Self::next_bar_grace
+    fn on_time_until(&self, began: Option<Timestamp>, ended: Timestamp) -> Timestamp {
+        let began = began.unwrap_or(ended);
         // A grace past the last instant there is makes no order late.
         SignedDuration::try_from(self.next_bar_grace)
             .ok()

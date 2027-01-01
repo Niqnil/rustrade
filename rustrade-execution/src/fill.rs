@@ -332,8 +332,10 @@ pub enum NextBarPrice {
     /// of the bar before it, if that is of the same timeframe: a bar cut short by its session is
     /// still labelled a whole period long. **Give bars their period.** One that states none is
     /// taken to begin where the instrument's last bar ended, so after a gap in the feed it covers
-    /// the gap, and an order sent in the gap trades at the close. The first bar a venue sees, or
-    /// sees after a restore, gives every order the open if it states no period.
+    /// the gap, and an order sent in the gap trades at the close. Nothing says when the first bar a
+    /// venue sees, or sees after a restore, began if it states no period, nor one it is given after
+    /// a later bar: that gives the open to every order that arrived by the grace period after it
+    /// ended.
     ///
     /// Where the instrument has a session calendar ([`MockExecutionConfig::sessions`]), a bar
     /// begins no earlier than the first session it holds anything from. So an order sent overnight
@@ -483,11 +485,11 @@ pub enum StaleMarketPolicy {
     /// Every market order already waits for its instrument's next bar and fills at that bar's
     /// price, so a fresh market changes nothing for one. A limit order arriving on a stale market
     /// waits for the next bar too, and is decided against that bar's price as a market order is
-    /// priced from it. What it does not trade there rests at its limit, joining its queue at that
-    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and lows and highs
-    /// count for it from the first bar that began once it was queued: the next one, or the one
-    /// after that where the bar was delivered late. On a fresh market a
-    /// limit order is decided on arrival, as without this policy. A bar reported with zero volume
+    /// priced from it. What it does not trade there rests at its limit, joining its queue when the
+    /// venue is given that bar. The bar's close can fill it, as [`RestingFill`] says, and lows and
+    /// highs count for it from the first bar that began once it was queued: the next one, or the
+    /// one after that where the bar was delivered late. On a fresh market a limit order is decided
+    /// on arrival, as without this policy. A bar reported with zero volume
     /// releases nothing: the orders held for it wait for the next bar something traded in, except
     /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
     /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
@@ -876,7 +878,8 @@ pub enum PostOnlyCrossing {
 /// differences. Under [`NextBarPrice::Open`], a held order still trades at the open if it arrived
 /// up to [`next_bar_grace`](crate::client::mock::MockExecutionConfig::next_bar_grace) after it. And
 /// where nothing says when a bar began, as for an instrument's first one if it states no period, a
-/// held order is taken as on time, while the bar's low and high count for no resting order.
+/// held order is taken as on time if it arrived up to that grace after the bar ended, while the
+/// bar's low and high count for no resting order.
 ///
 /// # A feed of more than one timeframe
 /// A bar repeats the trades, or the finer bars, that it was built from. So a bar that says its
@@ -896,7 +899,7 @@ pub enum PostOnlyCrossing {
 ///   the fill to a volume. The sides a bar's spread quotes are a book, as from any other bar.
 /// - **A bar covers its opening instant and not its closing one,** so a print stamped at its open is
 ///   one it repeats.
-/// - **Bars of one timeframe are never taken as repeats of one another,** but for the last one
+/// - **Bars of one timeframe are never taken as repeats of one another,** but for the latest one
 ///   delivered again, as of the same instant. Their labels can overlap, where a session cuts a bar
 ///   short, or a daily bar is labelled from its first trade. A bar whose label begins inside the
 ///   bar before it is taken to begin where that one ended. Periods of 28 days or more that differ

@@ -191,11 +191,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     before that open, however late it arrives. `RestingOrder::queued_until` is now set on a market
     order held so, as on a limit order.
   - Where resting fills are capped by volume, a bar no longer fills an order again from the volume
-    of the prints it holds, nor when a feed delivers it twice in a row.
+    of the prints it holds, nor when a feed delivers its latest bar again, if that states a period.
   - Under `NextBarPrice::Open`, a market order sent on a bar trades at the next one's close, where
     the bar was delivered later than `next_bar_grace` allows for. The default grace covers latency
-    alone: set one that covers the delivery too. Of two bars that close together and arrive apart,
-    only the first is a next bar.
+    alone: set one that covers the delivery too. Of two bars stamped at one instant and delivered
+    apart, only the first is a next bar.
 
   The new `MarketObservation::as_of` carries the instant, with `with_as_of` to set it. Code that
   feeds a `SimulatedVenue` or a market-driven `MockExchange` itself should set it, and is dated by

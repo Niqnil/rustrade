@@ -149,10 +149,15 @@ fn a_bar_after_one_stamped_ahead_of_the_clock_began_where_that_ended_by_the_cloc
 /// The bar from 0 to 60 is given after the one from 60 to 120, and did not begin where that ended.
 #[test]
 fn a_bar_given_after_a_later_one_does_not_fill_an_order_sent_after_it_began() {
-    let mut dated = venue();
-    buy_at_96(&mut dated, "1", 30);
-    assert_eq!(give(&mut dated, 120, bar("100", "100", "100"), 121), []);
-    assert_eq!(give(&mut dated, 60, dipped_to("95"), 125), []);
+    // Also by a feed so far ahead of the clock that it is the clock that dates them both.
+    for ahead in [0, 100] {
+        let mut dated = venue();
+        buy_at_96(&mut dated, "1", 90);
+        let later = give(&mut dated, 120 + ahead, dipped_to("100"), 121);
+        assert_eq!(later, []);
+        let earlier = give(&mut dated, 60 + ahead, dipped_to("95"), 125);
+        assert_eq!(earlier, [], "{ahead} s ahead");
+    }
 
     // By the instants it is given at, the second is taken to end at the clock's 120.
     let mut undated = venue();
@@ -234,11 +239,15 @@ fn a_print_given_out_of_order_takes_back_nothing_matched() {
 /// in full.
 #[test]
 fn a_print_of_a_bar_given_after_it_does_not_leave_the_next_bar_out() {
-    let mut venue = venue();
-    buy_at_96(&mut venue, "1", 1);
-    assert_eq!(give(&mut venue, 60, dipped_to("99"), 61), []);
-    assert_eq!(give(&mut venue, 59, print("100", "1"), 62), []);
-    assert_eq!(give(&mut venue, 120, dipped_to("95"), 121), one_at("96"));
+    // Also by a feed ahead of the clock, which dates the print after the bar.
+    for ahead in [0, 10] {
+        let mut venue = venue();
+        buy_at_96(&mut venue, "1", 1);
+        assert_eq!(give(&mut venue, 60 + ahead, dipped_to("99"), 61), []);
+        assert_eq!(give(&mut venue, 59 + ahead, print("100", "1"), 62), []);
+        let next = give(&mut venue, 120 + ahead, dipped_to("95"), 121);
+        assert_eq!(next, one_at("96"), "{ahead} s ahead");
+    }
 }
 
 /// A bar holds its opening instant and not its closing one, so a print there is one of the next.
@@ -469,5 +478,24 @@ fn an_order_sent_on_a_late_bar_trades_at_the_open_only_within_the_grace() {
         let _ = venue.open_order(gtc_buy("held", "1"));
         let next = bar("90", "90", "95");
         assert_eq!(release(&mut venue, 120, next, 121), one_at(price));
+    }
+}
+
+/// Nothing says when a bar with no period began if it is given after a later one. An order that
+/// came by its end may have been there for its open, and one that came after it was not.
+#[test]
+fn a_bar_with_no_period_given_after_a_later_one_has_an_open_only_for_an_order_sent_by_its_end() {
+    let without_period = |open: &str, close: &str| {
+        MarketObservation::new(traded(close)).with_bar(Some(ohlc(open, "100", open, close)))
+    };
+    for (ends, price) in [(122, "90"), (121, "95")] {
+        let config = spot_config("10", "10000", FeeModelConfig::default())
+            .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+        let mut venue = venue_from(&config, 0);
+        let _ = give(&mut venue, 180, without_period("100", "100"), 121);
+        advance(&mut venue, time(122));
+        let _ = venue.open_order(gtc_buy("held", "1"));
+        let earlier = without_period("90", "95");
+        assert_eq!(release(&mut venue, ends, earlier, 125), one_at(price));
     }
 }
