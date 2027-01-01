@@ -33,7 +33,7 @@
 //! # Architecture
 //!
 //! Unlike WebSocket-based exchanges, IB uses TCP sockets with a blocking API.
-//! This module implements [`Stream`](futures::Stream) directly rather than using the [`Connector`]
+//! This module implements [`Stream`] directly rather than using the [`Connector`]
 //! trait designed for WebSocket exchanges. [`IbkrMarketStream`] still reconnects as the other
 //! venues' market streams do: it yields the same [`reconnect::Event`]s, and takes the same
 //! [`MarketStreamOptions`].
@@ -47,7 +47,7 @@
 //! - **Depth** ([`OrderBookEvent`]): L2 order book via `market_depth()` subscription
 //! - **Trades** ([`PublicTrade`]): Tick-by-tick trades via `tick_by_tick_all_last()` subscription
 //! - **Candles** ([`Candle`]): completed live bars via IB's historical bars kept up to date; see
-//!   [`candles`](crate::exchange::ibkr::candles)
+//!   [`candles`]
 //! - **Historical** ([`Candle`]): OHLCV bars via `historical::IbkrHistoricalData`
 //!
 //! # Limitations

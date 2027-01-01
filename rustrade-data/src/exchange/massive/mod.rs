@@ -34,13 +34,13 @@
 //!
 //! # Architecture
 //!
-//! - [`MassiveRestClient`](crate::exchange::massive::MassiveRestClient): Historical and intraday
+//! - [`MassiveRestClient`]: Historical and intraday
 //!   data via REST API
-//! - [`MassiveSubscriber`](crate::exchange::massive::MassiveSubscriber) with the
-//!   [`MassiveStocks`](crate::exchange::massive::MassiveStocks),
-//!   [`MassiveCrypto`](crate::exchange::massive::MassiveCrypto),
-//!   [`MassiveForex`](crate::exchange::massive::MassiveForex) and
-//!   [`MassiveOptions`](crate::exchange::massive::MassiveOptions) connectors: real-time streaming
+//! - [`MassiveSubscriber`] with the
+//!   [`MassiveStocks`],
+//!   [`MassiveCrypto`],
+//!   [`MassiveForex`] and
+//!   [`MassiveOptions`] connectors: real-time streaming
 //!   through [`Streams`](crate::streams::Streams), like any other exchange, or through
 //!   [`DynamicStreams`](crate::streams::builder::dynamic::DynamicStreams) with
 //!   [`DynamicSubscribers::with_massive`](crate::streams::builder::dynamic::DynamicSubscribers::with_massive)
@@ -55,9 +55,9 @@
 //! Massive allows a key a fixed number of WebSocket connections **per cluster** — stocks,
 //! options, forex and crypto count separately — one on an individual plan. Past the limit it
 //! closes the *older* connection. Every stream a
-//! [`MassiveSubscriber`](crate::exchange::massive::MassiveSubscriber) and its clones open on a
+//! [`MassiveSubscriber`] and its clones open on a
 //! cluster therefore shares one socket to it. Pass clones of one subscriber to every stream on
-//! the key; see [`connection`](crate::exchange::massive::connection) for the details.
+//! the key; see [`connection`] for the details.
 //!
 //! # Symbol Conventions
 //!
@@ -74,7 +74,7 @@
 //! ## WebSocket Symbols
 //!
 //! The connectors spell these from each instrument; see
-//! [`MassiveSymbols`](crate::exchange::massive::market::MassiveSymbols).
+//! [`MassiveSymbols`].
 //!
 //! - `BTC-USD` — Crypto (hyphenated)
 //! - `EUR/USD` — Forex (slashed: the cluster accepts `EUR-USD` too, but delivers its data as
@@ -86,10 +86,10 @@
 //!
 //! | Kind | Stocks / Options | Crypto | Forex |
 //! |------|------------------|--------|-------|
-//! | [`PublicTrades`](crate::subscription::trade::PublicTrades) | `T` | `XT` | — (no trades) |
-//! | [`Quotes`](crate::subscription::quote::Quotes), [`OrderBooksL1`](crate::subscription::book::OrderBooksL1) | `Q` | `XQ` | `C` |
-//! | [`Candles`](crate::subscription::candle::Candles) at `Sec1` | `A` | `XAS` | `CAS` |
-//! | [`Candles`](crate::subscription::candle::Candles) at `Min1` | `AM` | `XA` | `CA` |
+//! | [`PublicTrades`] | `T` | `XT` | — (no trades) |
+//! | [`Quotes`], [`OrderBooksL1`] | `Q` | `XQ` | `C` |
+//! | [`Candles`] at `Sec1` | `A` | `XAS` | `CAS` |
+//! | [`Candles`] at `Min1` | `AM` | `XA` | `CA` |
 //!
 //! Massive aggregates at no other interval, so a `Candles` subscription at any other is refused
 //! before anything is sent. Forex quotes carry no sizes, so their amounts are zero, and forex
