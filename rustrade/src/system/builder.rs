@@ -7,8 +7,11 @@ use crate::{
         in_flight::{InFlightDeadlineError, InFlightDeadlines},
         run::{async_run, async_run_with_audit, sync_run, sync_run_with_audit},
         state::{
-            EngineState, builder::EngineStateBuilder, instrument::ExpiryHandling,
-            position::PositionSeed, trading::TradingState,
+            EngineState,
+            builder::EngineStateBuilder,
+            instrument::{ExpiryHandling, data::InstrumentDataState},
+            position::PositionSeed,
+            trading::TradingState,
         },
     },
     error::RustradeError,
@@ -17,6 +20,7 @@ use crate::{
         builder::{ExecutionBuildFutures, ExecutionBuilder},
         paper::{PaperMarketFeed, PaperOptions, PaperVenue},
     },
+    recording::{RecordingEngine, RecordingOptions},
     shutdown::SyncShutdown,
     system::{System, SystemAuxillaryHandles, config::ExecutionConfig},
 };
@@ -477,6 +481,50 @@ pub struct SystemBuild<Engine, Event, MarketStream> {
     pub paper_venues: FnvHashMap<ExchangeId, PaperVenue>,
 
     phantom_event: PhantomData<Event>,
+}
+
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Event, MarketStream>
+    SystemBuild<
+        Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>,
+        Event,
+        MarketStream,
+    >
+where
+    Clock: EngineClock,
+    InstrumentData: InstrumentDataState,
+{
+    /// Record the system's run: see [`recording`](crate::recording).
+    ///
+    /// The [`System`] then hands back a [`RecordingEngine`] when it is shut down or aborted, whose
+    /// [`finish`](RecordingEngine::finish) gives the engine and the recording. Until then the
+    /// recording is held in memory, so a panic of the `Engine`'s task loses it, and a long run
+    /// wants a [`RecordingOptions::with_interval`].
+    #[must_use]
+    pub fn with_recording(
+        self,
+        options: RecordingOptions,
+    ) -> SystemBuild<
+        RecordingEngine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
+        Event,
+        MarketStream,
+    > {
+        SystemBuild {
+            engine: RecordingEngine::new(self.engine, options),
+            engine_feed_mode: self.engine_feed_mode,
+            audit_mode: self.audit_mode,
+            market_stream: self.market_stream,
+            account_channel: self.account_channel,
+            execution_build_futures: self.execution_build_futures,
+            paper_venues: self.paper_venues,
+            phantom_event: PhantomData,
+        }
+    }
 }
 
 impl<Engine, Event, MarketStream> SystemBuild<Engine, Event, MarketStream>

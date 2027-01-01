@@ -4,18 +4,17 @@ use super::{Recorder, Recording, RecordingOptions};
 use crate::{
     EngineEvent,
     engine::{
-        EngineOutput, Processor,
+        Engine, EngineOutput, Processor,
         audit::{AuditTick, Auditor, EngineAudit, context::EngineContext},
         clock::EngineClock,
         state::{EngineState, instrument::data::InstrumentDataState},
     },
-    execution::sim::SimEngine,
     shutdown::SyncShutdown,
 };
 
-/// A simulated `Engine` that records each event it processes, to give a run loop such as
-/// [`async_run`](crate::engine::run::async_run) in the `Engine`'s place, over a
-/// [`SimRunner`](crate::execution::sim::SimRunner).
+/// An `Engine` that records each event it processes, to give a run loop such as
+/// [`async_run`](crate::engine::run::async_run) in the `Engine`'s place: over a
+/// [`SimRunner`](crate::execution::sim::SimRunner), or the feed of a live or paper run.
 ///
 /// The `Engine` inside sees the same events in the same order as it would alone, and its audits are
 /// passed on unchanged, so a run trades the same recorded or not. The recorder only reads the
@@ -23,22 +22,34 @@ use crate::{
 ///
 /// [`backtest`](crate::backtest::backtest) does this itself when asked to
 /// ([`BacktestArgsConstant::with_recording`](crate::backtest::BacktestArgsConstant::with_recording)).
-/// A [`SimStepper`](crate::execution::sim::SimStepper) drives a plain `Engine`: hand its audits to
-/// a [`Recorder`] instead.
+/// A [`System`](crate::system::System) does it for
+/// [`SystemBuild::with_recording`](crate::system::builder::SystemBuild::with_recording).
+///
+/// Only what goes through [`process`](Processor::process) is recorded. A
+/// [`SimStepper`](crate::execution::sim::SimStepper), and a loop that calls
+/// [`Engine::update_from_account_stream`] or another of the engine's methods itself, drive a plain
+/// `Engine`: hand their audits to a [`Recorder`] instead.
 #[derive(Debug)]
-pub struct RecordingEngine<GlobalData, InstrumentData, Strategy, Risk> {
-    engine: SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+pub struct RecordingEngine<Clock, State, ExecutionTxs, Strategy, Risk> {
+    engine: Engine<Clock, State, ExecutionTxs, Strategy, Risk>,
     recorder: Recorder,
 }
 
-impl<GlobalData, InstrumentData, Strategy, Risk>
-    RecordingEngine<GlobalData, InstrumentData, Strategy, Risk>
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
+    RecordingEngine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>
 where
+    Clock: EngineClock,
     InstrumentData: InstrumentDataState,
 {
     /// Record what `engine` does from here on, starting at its clock's instant.
     pub fn new(
-        engine: SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+        engine: Engine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
         options: RecordingOptions,
     ) -> Self {
         let recorder = Recorder::new(options, &engine);
@@ -46,7 +57,9 @@ where
     }
 
     /// The engine being recorded.
-    pub fn engine(&self) -> &SimEngine<GlobalData, InstrumentData, Strategy, Risk> {
+    pub fn engine(
+        &self,
+    ) -> &Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk> {
         &self.engine
     }
 
@@ -54,7 +67,7 @@ where
     pub fn finish(
         mut self,
     ) -> (
-        SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+        Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>,
         Recording,
     ) {
         self.recorder.read(&self.engine.state);
@@ -62,12 +75,27 @@ where
     }
 }
 
-impl<GlobalData, InstrumentData, Strategy, Risk, OnTradingDisabled, OnDisconnect>
-    Processor<EngineEvent<InstrumentData::MarketEventKind>>
-    for RecordingEngine<GlobalData, InstrumentData, Strategy, Risk>
+impl<
+    Clock,
+    GlobalData,
+    InstrumentData,
+    ExecutionTxs,
+    Strategy,
+    Risk,
+    OnTradingDisabled,
+    OnDisconnect,
+> Processor<EngineEvent<InstrumentData::MarketEventKind>>
+    for RecordingEngine<
+        Clock,
+        EngineState<GlobalData, InstrumentData>,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+    >
 where
+    Clock: EngineClock,
     InstrumentData: InstrumentDataState,
-    SimEngine<GlobalData, InstrumentData, Strategy, Risk>: Processor<
+    Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>: Processor<
             EngineEvent<InstrumentData::MarketEventKind>,
             Audit = EngineAudit<
                 EngineEvent<InstrumentData::MarketEventKind>,
@@ -91,10 +119,16 @@ where
     }
 }
 
-impl<GlobalData, InstrumentData, Strategy, Risk, Audit> Auditor<Audit>
-    for RecordingEngine<GlobalData, InstrumentData, Strategy, Risk>
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk, Audit> Auditor<Audit>
+    for RecordingEngine<
+        Clock,
+        EngineState<GlobalData, InstrumentData>,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+    >
 where
-    SimEngine<GlobalData, InstrumentData, Strategy, Risk>:
+    Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>:
         Auditor<Audit, Snapshot = EngineState<GlobalData, InstrumentData>, Context = EngineContext>,
 {
     type Snapshot = EngineState<GlobalData, InstrumentData>;
@@ -112,12 +146,25 @@ where
     }
 }
 
-impl<GlobalData, InstrumentData, Strategy, Risk> SyncShutdown
-    for RecordingEngine<GlobalData, InstrumentData, Strategy, Risk>
+impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk> SyncShutdown
+    for RecordingEngine<
+        Clock,
+        EngineState<GlobalData, InstrumentData>,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+    >
 where
-    SimEngine<GlobalData, InstrumentData, Strategy, Risk>: SyncShutdown,
+    Engine<Clock, EngineState<GlobalData, InstrumentData>, ExecutionTxs, Strategy, Risk>:
+        SyncShutdown,
 {
-    type Result = <SimEngine<GlobalData, InstrumentData, Strategy, Risk> as SyncShutdown>::Result;
+    type Result = <Engine<
+        Clock,
+        EngineState<GlobalData, InstrumentData>,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+    > as SyncShutdown>::Result;
 
     fn shutdown(&mut self) -> Self::Result {
         self.engine.shutdown()

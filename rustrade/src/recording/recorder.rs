@@ -8,37 +8,40 @@
 //! 3. [`Recorder::advance`] moves to a later instant, writing what the last one changed.
 
 use super::{
-    BalanceSample, OpeningPnl, PnlRange, PnlSample, PositionSample, RECORDING_FORMAT,
-    RecordedCashFlow, Recording, RecordingOptions,
+    BalanceSample, OpeningPnl, OpeningPosition, PnlRange, PnlSample, PositionSample,
+    RECORDING_FORMAT, RecordedCashFlow, RecordedMark, RecordedMarkKind, Recording,
+    RecordingOptions, signed_quantity,
 };
 use crate::{
     EngineEvent,
     engine::{
-        EngineOutput,
+        Engine, EngineOutput,
         audit::EngineAudit,
         clock::EngineClock,
         state::{
             EngineState,
+            connectivity::ConnectivityDimension,
             instrument::{CashFlowRouted, InstrumentState, data::InstrumentDataState},
             position::Position,
         },
     },
-    execution::{AccountStreamEvent, sim::SimEngine},
+    execution::AccountStreamEvent,
 };
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_execution::{AccountEvent, AccountEventKind, balance::Balance};
 use rustrade_instrument::{
-    Side,
     asset::AssetIndex,
+    exchange::{ExchangeId, ExchangeIndex},
     instrument::{Instrument, InstrumentIndex},
 };
 use std::time::Duration;
 use tracing::warn;
 
-/// Records a [`SimStepper`](crate::execution::sim::SimStepper)'s run, from what each of its calls
-/// returns.
+/// Records a run from what each call on the engine, or on what drives it, returns.
+///
+/// For a [`SimStepper`](crate::execution::sim::SimStepper):
 ///
 /// ```ignore
 /// let mut recorder = Recorder::new(RecordingOptions::default(), &engine);
@@ -54,6 +57,30 @@ use tracing::warn;
 /// let recording = recorder.finish();
 /// ```
 ///
+/// For a live or paper engine driven by a loop of your own, record each call as it returns. One to
+/// [`Engine::update_from_account_stream`] returns no audit, but
+/// [`ProcessAudit::with_account_update`](crate::engine::audit::ProcessAudit::with_account_update)
+/// makes the one wanted:
+///
+/// ```ignore
+/// let audit = engine.process(EngineEvent::Market(event));
+/// recorder.record(&engine, &[audit]);
+///
+/// // Before the update, or a cash flow the strategy would give a position stays on the account:
+/// if let AccountStreamEvent::Item(event) = &mut event {
+///     engine.attribute_cash_flow(event);
+/// }
+/// let output = engine.update_from_account_stream(&event);
+/// // ... act on the output, then hand it over:
+/// let audit = ProcessAudit::with_account_update(EngineEvent::Account(event), output);
+/// recorder.record(&engine, &[EngineAudit::Process(audit)]);
+/// ```
+///
+/// That call does not move a clock driven by events, such as a
+/// [`HistoricalClock`](crate::engine::clock::HistoricalClock): have the clock process the event
+/// first. And a corporate action a venue announces is not applied by it: add the outputs of
+/// [`Engine::process_venue_corporate_action`] to the audit before recording it.
+///
 /// For a run loop, use a [`RecordingEngine`](super::RecordingEngine).
 #[derive(Debug)]
 pub struct Recorder {
@@ -61,6 +88,8 @@ pub struct Recorder {
     /// The instant being recorded. Everything before it is written, or held in `instruments` and
     /// `quotes` for the interval it is in.
     instant: Timestamp,
+    /// The clock's last reading: `instant`, or earlier once the clock was set back.
+    clock: Timestamp,
     /// The instruments and assets the instant's events may have changed, to read.
     dirty_instruments: DirtySet,
     dirty_assets: DirtySet,
@@ -76,6 +105,10 @@ pub struct Recorder {
     holding: Vec<usize>,
     /// The interval the held samples are in.
     interval: Option<i128>,
+    /// Whether a fill was booked at `instant`.
+    filled: bool,
+    /// The streams that went down and have sent nothing since.
+    down: Vec<(ExchangeIndex, ConnectivityDimension)>,
 }
 
 /// One instrument's PnL over time.
@@ -160,10 +193,7 @@ impl PositionValue {
 
     /// Add an open position's, `None` on overflow.
     fn add(&mut self, position: &Position) -> Option<()> {
-        let quantity = match position.side {
-            Side::Buy => position.quantity_abs,
-            Side::Sell => -position.quantity_abs,
-        };
+        let quantity = signed_quantity(position);
         self.quantity = self.quantity.checked_add(quantity)?;
         self.realised = self.realised.checked_add(position.pnl_realised)?;
         self.carry = self.carry.checked_add(position.carry)?;
@@ -299,11 +329,18 @@ impl Recorder {
     ///
     /// Before a [`SimStepper`](crate::execution::sim::SimStepper)'s first call: the account's
     /// opening balances reach the engine in that one.
-    pub fn new<GlobalData, InstrumentData, Strategy, Risk>(
+    pub fn new<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>(
         options: RecordingOptions,
-        engine: &SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+        engine: &Engine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
     ) -> Self
     where
+        Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
         let time = engine.clock.time();
@@ -360,14 +397,24 @@ impl Recorder {
                 })
             })
             .collect();
-        let opened_with_positions = state
+        let mut opening_positions = state
             .instruments
             .0
             .values()
-            .any(|state| !state.position.positions.is_empty());
+            .enumerate()
+            .flat_map(|(index, state)| {
+                let held = state.position.positions.iter();
+                held.map(move |(id, position)| {
+                    OpeningPosition::new(InstrumentIndex(index), id.clone(), position)
+                })
+            })
+            .collect::<Vec<_>>();
+        opening_positions
+            .sort_by(|a, b| (a.instrument, &a.position_id).cmp(&(b.instrument, &b.position_id)));
 
         let mut recorder = Self {
             instant: time,
+            clock: time,
             dirty_instruments: DirtySet::all(instruments.len()),
             dirty_assets: DirtySet::all(assets.len()),
             balances: vec![None; assets.len()],
@@ -377,6 +424,8 @@ impl Recorder {
             quotes,
             holding: Vec::new(),
             interval: None,
+            filled: false,
+            down: Vec::new(),
             recording: Recording {
                 format: RECORDING_FORMAT,
                 time_start: time,
@@ -386,11 +435,12 @@ impl Recorder {
                 assets,
                 instruments,
                 opening_balances,
-                opened_with_positions,
+                opening_positions,
                 opening_pnl: Vec::new(),
                 fills: Vec::new(),
                 exits: Vec::new(),
                 cash_flows: Vec::new(),
+                marks: Vec::new(),
                 balances: Vec::new(),
                 positions: Vec::new(),
                 pnl: Vec::new(),
@@ -411,20 +461,23 @@ impl Recorder {
         recorder
     }
 
-    /// Record what one call to a [`SimStepper`](crate::execution::sim::SimStepper) did, given what
-    /// it returned and the `engine` it drove.
+    /// Record what one call did, given the audits of what it returned and the `engine` as it left
+    /// it.
+    ///
+    /// It reads the engine and its clock, and does no I/O, so it can be called under a lock that
+    /// guards the engine.
     ///
     /// Pass every call's audits, once each, before making the next call: the PnL is read from the
     /// engine as it stands now, and written at the engine clock's instant. Several calls at one
     /// instant, such as a step and the settles after it, give one sample, of the last.
     ///
-    /// A call can deliver account events of instants before its own: with a venue latency, for an
-    /// order sent after the last call and not booked with
+    /// A `SimStepper`'s call can deliver account events of instants before its own: with a venue
+    /// latency, for an order sent after the last call and not booked with
     /// [`settle`](crate::execution::sim::SimStepper::settle), for an order that expired, or for a
     /// fill against a venue event between two steps. Each fill keeps its own time, but the engine
     /// is read once, after them all, so the PnL, balances and cash flows are dated at the call's
-    /// instant. With no latency, settle after acting and record that call, to have an action's fills
-    /// sampled when they happened. With one, they are sampled at the step that delivers them.
+    /// instant. With no latency, settle after acting and record that call, to have an action's
+    /// fills sampled when they happened. With one, they are sampled at the step that delivers them.
     ///
     /// Nothing checks the order of calls. The fills, exits and cash flows of audits not passed are
     /// missing, those passed twice are there twice, and the PnL and balances they changed are read
@@ -434,14 +487,30 @@ impl Recorder {
     ///
     /// May panic if `engine` has fewer instruments or assets than the one given to
     /// [`new`](Self::new). With any other engine but that one the recording is meaningless.
-    pub fn record<GlobalData, InstrumentData, Strategy, Risk, OnTradingDisabled, OnDisconnect>(
+    pub fn record<
+        Clock,
+        GlobalData,
+        InstrumentData,
+        ExecutionTxs,
+        Strategy,
+        Risk,
+        OnTradingDisabled,
+        OnDisconnect,
+    >(
         &mut self,
-        engine: &SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
+        engine: &Engine<
+            Clock,
+            EngineState<GlobalData, InstrumentData>,
+            ExecutionTxs,
+            Strategy,
+            Risk,
+        >,
         audits: &[EngineAudit<
             EngineEvent<InstrumentData::MarketEventKind>,
             EngineOutput<OnTradingDisabled, OnDisconnect>,
         >],
     ) where
+        Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
         self.advance(engine.clock.time());
@@ -454,7 +523,7 @@ impl Recorder {
     /// The recording, up to the last instant recorded.
     pub fn finish(mut self) -> Recording {
         self.write_instant();
-        self.write_interval();
+        self.write_held();
         self.recording.time_end = self.instant;
         let quotes = self.quotes.iter();
         self.recording.opening_pnl = quotes
@@ -476,21 +545,40 @@ impl Recorder {
         };
         match &audit.event {
             EngineEvent::Market(MarketStreamEvent::Item(event)) => {
+                // Almost always none is down: the exchange is not looked up for every event.
+                if !self.down.is_empty()
+                    && let Some(exchange) = self.recording.exchange_index(event.exchange)
+                {
+                    self.mark_up(ConnectivityDimension::MarketData, exchange);
+                }
                 self.dirty_instruments.add(event.instrument.index());
             }
-            EngineEvent::Account(AccountStreamEvent::Item(event)) => self.observe_account(event),
+            EngineEvent::Account(AccountStreamEvent::Item(event)) => {
+                // A stream opened again starts with a snapshot. No other event shows that it is up:
+                // a failed attempt to open it is one, and so is the answer to an order request,
+                // which does not travel on it.
+                if matches!(event.kind, AccountEventKind::Snapshot(_)) {
+                    self.mark_up(ConnectivityDimension::Account, event.exchange);
+                }
+                self.observe_account(event);
+            }
+            EngineEvent::Market(MarketStreamEvent::Reconnecting(exchange)) => {
+                self.mark_down(ConnectivityDimension::MarketData, *exchange);
+            }
+            EngineEvent::Account(AccountStreamEvent::Reconnecting(exchange)) => {
+                self.mark_down(ConnectivityDimension::Account, *exchange);
+            }
             EngineEvent::ContractExpiry(key) => self.dirty_instruments.add(key.index()),
             // A split changes the options on the instrument too.
             EngineEvent::CorporateAction { .. } => self.dirty_instruments.add_all(),
-            EngineEvent::Market(MarketStreamEvent::Reconnecting(_))
-            | EngineEvent::Account(AccountStreamEvent::Reconnecting(_))
-            | EngineEvent::Shutdown(_)
+            EngineEvent::Shutdown(_)
             | EngineEvent::Command(_)
             | EngineEvent::TradingStateUpdate(_) => {}
         }
         for output in audit.outputs.iter() {
             match output {
                 EngineOutput::FillBooked(fill) => {
+                    self.filled = true;
                     self.dirty_instruments.add(fill.trade.instrument.index());
                     self.recording.fills.push((**fill).clone());
                 }
@@ -515,8 +603,40 @@ impl Recorder {
                         });
                     }
                 }
+                EngineOutput::PositionDrift(drift) => {
+                    self.mark(RecordedMarkKind::PositionDrift(drift.clone()));
+                }
                 _ => {}
             }
+        }
+    }
+
+    fn mark(&mut self, kind: RecordedMarkKind) {
+        let time = self.instant;
+        self.recording.marks.push(RecordedMark { time, kind });
+    }
+
+    /// Mark the `stream` of `exchange` as down, unless it already is or the engine does not track
+    /// that exchange.
+    fn mark_down(&mut self, stream: ConnectivityDimension, exchange: ExchangeId) {
+        let Some(exchange) = self.recording.exchange_index(exchange) else {
+            return;
+        };
+        if !self.down.contains(&(exchange, stream)) {
+            self.down.push((exchange, stream));
+            self.mark(RecordedMarkKind::StreamDown { exchange, stream });
+        }
+    }
+
+    /// Mark the `stream` of `exchange` as up again, if it was down.
+    fn mark_up(&mut self, stream: ConnectivityDimension, exchange: ExchangeIndex) {
+        let down = self
+            .down
+            .iter()
+            .position(|down| *down == (exchange, stream));
+        if let Some(down) = down {
+            self.down.swap_remove(down);
+            self.mark(RecordedMarkKind::StreamUp { exchange, stream });
         }
     }
 
@@ -549,6 +669,12 @@ impl Recorder {
             AccountEventKind::MarginDebt(update) => self.dirty_assets.add(update.asset.index()),
             // A split changes the options on the instrument too.
             AccountEventKind::CorporateAction(_) => self.dirty_instruments.add_all(),
+            AccountEventKind::FillRecoveryGaveUp(gap) => {
+                self.mark(RecordedMarkKind::FillRecoveryGaveUp {
+                    exchange: event.exchange,
+                    gap: gap.clone(),
+                });
+            }
             // A trade that changes a position or its PnL is reported as an `EngineOutput::FillBooked`.
             _ => {}
         }
@@ -603,13 +729,23 @@ impl Recorder {
         }
     }
 
-    /// Move to `time`, writing what the instant left changed. Does nothing unless `time` is later.
+    /// Move to `time`, writing what the instant left changed. Does nothing when the clock has not
+    /// moved.
+    ///
+    /// A `time` no later than the instant, which only a wall clock set back gives, leaves the
+    /// instant where it is, so that the series stay in time order. What was read since still
+    /// counts: it is held for the instant's sample, which is written once the clock is past it.
     pub(super) fn advance(&mut self, time: Timestamp) {
-        if time <= self.instant {
+        if time == self.clock {
             return;
         }
-        self.write_instant();
-        self.instant = time;
+        self.clock = time;
+        if time > self.instant {
+            self.write_instant();
+            self.instant = time;
+        } else {
+            self.hold_instant();
+        }
     }
 
     /// Write what was read at the current instant, as far as it changed anything.
@@ -622,6 +758,16 @@ impl Recorder {
             self.recording.balances.push(sample);
         }
 
+        self.hold_instant();
+        let options = &self.recording.options;
+        let filled = std::mem::take(&mut self.filled);
+        if options.interval.is_none() || (filled && options.fill_samples) {
+            self.write_held();
+        }
+    }
+
+    /// Hold what was read at the current instant for its sample, as far as it changed anything.
+    fn hold_instant(&mut self) {
         let mut changed = false;
         while let Some(index) = self.fresh.pop() {
             let track = &self.instruments[index];
@@ -642,9 +788,6 @@ impl Recorder {
             if std::mem::take(&mut self.quotes[index].changed) {
                 self.hold_quote(index);
             }
-        }
-        if self.recording.options.interval.is_none() {
-            self.write_interval();
         }
     }
 
@@ -713,13 +856,16 @@ impl Recorder {
             .interval
             .map(|length| interval_of(self.instant, length));
         if self.interval != interval {
-            self.write_interval();
+            self.write_held();
             self.interval = interval;
         }
     }
 
     /// Write every held sample, in time order.
-    fn write_interval(&mut self) {
+    fn write_held(&mut self) {
+        if self.holding.is_empty() {
+            return;
+        }
         let recording = &mut self.recording;
         let tracks = &mut self.instruments;
         self.holding
