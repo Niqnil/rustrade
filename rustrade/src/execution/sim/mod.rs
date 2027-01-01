@@ -19,6 +19,7 @@ use market::{FoldSplit, FoldedSplits};
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
+    corporate_action::VenueCorporateAction,
     error::OrderError,
     exchange::mock::{
         CorporateActionRefusal, CorporateActionResponse, SimulatedVenue, VenueOutcome,
@@ -362,7 +363,7 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
         // An account event injected into the source ranks with the ones this runner schedules.
         EngineEvent::Account(_) => CLASS_ACCOUNT,
         // Auxiliary and control events lead, matching the merge this runner reads from: a stock
-        // split adjusts a position before any fill stamped at that instant is applied to it.
+        // split reaches a venue before the market data at that instant, which is at the new scale.
         _ => CLASS_AUX,
     }
 }
@@ -438,26 +439,35 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///
 /// Actions leading is the tie-break described above: of the things stamped `T`, a venue acts on
 /// what it was handed before the `Engine` is shown anything. Auxiliary events keeping the next tie
-/// matches the source merge this runner reads from: a stock split must adjust a position before any
-/// fill stamped at that instant is applied to it. Account events preceding market data at one
-/// instant is the rule this type exists for — a fill stamped at `T` must reach the `Engine` before
-/// the market event at `T` marks the resulting position to that price, or the terminal
-/// `pnl_unrealised` describes a position the run did not hold. An order deadline follows every
-/// account event at its instant, so the `Engine` has a fill stamped at the deadline before it
+/// matches the source merge this runner reads from: a stock split must reach a venue before the
+/// market data stamped at that instant, which is at the new scale. Account events preceding market
+/// data at one instant is the rule this type exists for — a fill stamped at `T` must reach the
+/// `Engine` before the market event at `T` marks the resulting position to that price, or the
+/// terminal `pnl_unrealised` describes a position the run did not hold. An order deadline follows
+/// every account event at its instant, so the `Engine` has a fill stamped at the deadline before it
 /// decides what is left to cancel, and precedes market data, so the cancel it sends acts before a
 /// tick at that instant could fill the order. See `# An order's cancel_after`.
 ///
 /// # A corporate action reaches the venues too
 /// A [`CorporateAction`](EngineEvent::CorporateAction) in the source is handed to every venue whose
-/// own exchange lists its instrument, with [`SimulatedVenue::apply_corporate_action`], before the
-/// `Engine` is shown it, as a market event is, with the event's rounding `policy`. On a stock split
-/// the venue cancels or adjusts the orders on the instrument, by its
+/// own exchange lists its instrument, with [`SimulatedVenue::apply_corporate_action`], under the
+/// event's rounding `policy`. On a stock split the venue cancels or adjusts the orders on the
+/// instrument, by its
 /// [`MockExecutionConfig::split`](rustrade_execution::client::mock::MockExecutionConfig::split)
 /// rule, restates the account's holding of it, and trades nothing on it until its next market
-/// event. What the venue caused reaches the `Engine` one `from_venue` leg later, so the `Engine`
-/// has already applied the split to its own state when the venue's reports arrive. A whole-number
-/// forward split adjusts the options on the instrument too, at the venue as in the `Engine`: see
-/// the method's `# What a split does to the options on the equity`.
+/// event. A whole-number forward split adjusts the options on the instrument too, at the venue as
+/// in the `Engine`: see the method's `# What a split does to the options on the equity`.
+///
+/// **The `Engine` hears of it from the venue.** It is shown the venue's
+/// [`AccountEventKind::CorporateAction`] in place of the source's event, one `from_venue` leg
+/// later, and applies the action from that. So a fill made before a split reaches the `Engine`
+/// before the split does, and an order the venue adjusted after it, as all are on one stream:
+/// - For that leg the `Engine` can be shown a price at the new scale while its position is still on
+///   the old one, and its unrealised PnL is off by the split until the venue's event arrives.
+/// - An auxiliary event at the split's own instant, such as a command given with it, reaches the
+///   `Engine` before the split, even at a `from_venue` of zero. Market data at that instant comes
+///   after the split then.
+/// - An action no venue has, as one every venue refuses, is shown to the `Engine` from the source.
 ///
 /// The market this runner holds for the instrument and those options is restated with
 /// [`VenueMarketUpdate::apply_split`], and put back with [`VenueMarketUpdate::undo_split`] when the
@@ -469,9 +479,7 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// would go on with different share counts. An action the `Engine` refuses for the same reason,
 /// such as a split of an option, changes nothing on either side, and the run goes on. Undoing a
 /// split that can no longer be undone, as once it has traded, ends the run: correct the split and
-/// run again. So does undoing one if the `Engine` was shown, after the split, a fill the venue made
-/// before it, as the `Engine` then takes the instrument to have traded since the split, and the
-/// venue does not.
+/// run again.
 ///
 /// **Known limitation:** an `Engine` that holds several positions in one instrument, under
 /// [`OmsMode::Hedging`](crate::engine::state::position::OmsMode::Hedging), rounds each by itself at
@@ -1168,6 +1176,9 @@ pub(crate) enum Routed {
     /// After everything due at or before it in the queue: a bar that released a held market
     /// order, whose fill is due no later than the bar at `from_venue = 0`.
     AfterReleased,
+    /// Never: a corporate action a venue has, which the `Engine` learns of from the venue's own
+    /// account stream.
+    FromVenue,
 }
 
 /// How [`SimRunner`] reports a [`SimFault`]: a panic carrying its message, as it always has.
@@ -1369,7 +1380,8 @@ where
     /// budget, and its market data reaches the venues first. See [`route_market`].
     ///
     /// Returns the event when it is to be shown now, and `None` when it was held back behind what
-    /// it released, to be shown by [`take_deferred`](Self::take_deferred).
+    /// it released, to be shown by [`take_deferred`](Self::take_deferred), or is one the venue
+    /// tells the `Engine` of, in the queue.
     pub(crate) fn route_source(
         &mut self,
         time: Timestamp,
@@ -1391,6 +1403,7 @@ where
 
         Ok(match routed {
             Routed::Now => Some(event),
+            Routed::FromVenue => None,
             Routed::AfterReleased => {
                 debug_assert!(
                     self.deferred.is_none(),
@@ -1544,7 +1557,8 @@ where
 ///
 /// # A bar that releases a held market order is shown after what it released
 /// Returns [`Routed::AfterReleased`] when the event is a bar that releases a market order a venue
-/// was holding for it — see [`MarketOrderTiming::NextBar`] — and [`Routed::Now`] otherwise. See
+/// was holding for it — see [`MarketOrderTiming::NextBar`] — [`Routed::FromVenue`] for a corporate
+/// action a venue has, and [`Routed::Now`] otherwise. See
 /// `A bar that fills a held market order` in [`SimRunner`]'s `# Ordering contract`.
 ///
 /// [`MarketOrderTiming::NextBar`]: rustrade_execution::fill::MarketOrderTiming::NextBar
@@ -1578,7 +1592,7 @@ where
             policy,
             effective_time,
         } => {
-            route_corporate_action::<MarketKind>(
+            return route_corporate_action::<MarketKind>(
                 venues,
                 market,
                 splits,
@@ -1590,8 +1604,7 @@ where
                 kind,
                 *policy,
                 *effective_time,
-            )?;
-            return Ok(Routed::Now);
+            );
         }
         _ => return Ok(Routed::Now),
     };
@@ -1686,19 +1699,18 @@ where
 /// [`SimulatedVenue::apply_corporate_action`] under the event's `policy`, and schedules what each
 /// caused, one `from_venue` leg after `effective_time`, as a tick-caused fill is.
 ///
-/// The source event is shown to the `Engine` at once, and it ranks ahead of account deliverables at
-/// its instant, so the `Engine` applies the action to its own state before it sees what the venue
-/// did: an order the venue cancelled on a split arrives as a report of an order the `Engine` has
-/// already rescaled.
+/// A venue that has the action announces it first among those, and the `Engine` applies it from
+/// that event, so [`Routed::FromVenue`]: it then stands between the fills and reports from before
+/// it, already in the queue, and those from after it. Returns [`Routed::Now`] where no venue has
+/// it: the `Engine` then hears of it from the source, and refuses one a venue refused.
 ///
 /// When a venue applies it, the market folded so far for `instrument`, and for each option the split
 /// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds, and taken
 /// back when the split is undone. The next event then adds to a fold on the scale it is on.
 ///
 /// # Errors
-/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply (see
-/// [`engine_refuses_too`]), or undoes a split the `Engine` will not (see
-/// [`fill_shown_since_split`]).
+/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
+/// [`engine_refuses_too`].
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
@@ -1712,10 +1724,11 @@ fn route_corporate_action<MarketKind>(
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
     effective_time: Timestamp,
-) -> Result<(), RouteFault>
+) -> Result<Routed, RouteFault>
 where
     MarketKind: VenueMarketUpdate,
 {
+    let mut routed = Routed::Now;
     for (exchange, slot) in venues.iter_mut() {
         let Some(name) = slot
             .indexer
@@ -1725,46 +1738,32 @@ where
             continue;
         };
 
-        // No clone: the name borrows `slot.indexer`, a field apart from `slot.venue`.
-        let outcome = slot
-            .venue
-            .apply_corporate_action(id, name, kind, policy, effective_time);
-        let refusal = match outcome.response {
-            CorporateActionResponse::Refused(refusal) if !engine_refuses_too(refusal) => {
-                Some(refusal)
+        let action = VenueCorporateAction::new(
+            id.clone(),
+            name.clone(),
+            kind.clone(),
+            policy,
+            effective_time,
+        );
+        let outcome = slot.venue.apply_corporate_action(&action, effective_time);
+        match outcome.response {
+            CorporateActionResponse::Refused(refusal) if engine_refuses_too(refusal) => {}
+            CorporateActionResponse::Refused(refusal) => {
+                return Err(RouteFault::Diverged(
+                    RustradeError::CorporateActionRefused {
+                        exchange: slot.indexer.map.exchange.value,
+                        instrument: action.instrument,
+                        id: action.id,
+                        time: effective_time,
+                        refusal,
+                    },
+                ));
             }
-            CorporateActionResponse::Applied
-                if fill_shown_since_split(splits, pending, instrument, kind) =>
-            {
-                Some(CorporateActionRefusal::TradedSinceSplit)
-            }
-            _ => None,
-        };
-        if let Some(refusal) = refusal {
-            return Err(RouteFault::Diverged(
-                RustradeError::CorporateActionRefused {
-                    exchange: slot.indexer.map.exchange.value,
-                    instrument: name.clone(),
-                    id: id.clone(),
-                    time: effective_time,
-                    refusal,
-                },
-            ));
+            _ => routed = Routed::FromVenue,
         }
         if outcome.response == CorporateActionResponse::Applied
-            && let Some(mut split) =
-                FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
+            && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
         {
-            split.fills_undelivered = pending
-                .iter()
-                .filter(|Reverse(event)| event.exchange == *exchange)
-                .filter(|Reverse(event)| {
-                    fill_instrument(&event.payload)
-                        .and_then(|name| slot.indexer.map.find_instrument_index(name).ok())
-                        .is_some_and(|filled| split.adjusts(filled))
-                })
-                .map(|Reverse(event)| event.seq)
-                .collect();
             splits.restate::<MarketKind>(instrument, id, &split, market);
         }
 
@@ -1785,39 +1784,7 @@ where
         schedule_events(pending, seq, *exchange, delivers, outcome.events);
     }
 
-    Ok(())
-}
-
-/// The instrument `payload` tells the `Engine` a fill of, if it does.
-fn fill_instrument(payload: &Payload) -> Option<&InstrumentNameExchange> {
-    match payload {
-        Payload::Deliver(Deliverable::Account(event)) => match &event.kind {
-            AccountEventKind::Trade(trade) => Some(&trade.instrument),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Whether `kind` undoes a split of `instrument` and the `Engine` has been shown, since that split,
-/// a fill the venue made before it.
-///
-/// To the venue the split came after the fill, so it can be undone. To the `Engine` the instrument
-/// has traded since, so it refuses. A fill still on its way when the split is undone is no such
-/// fill: neither side counts it, and it reaches the `Engine` on the scale it was made at.
-fn fill_shown_since_split<State>(
-    splits: &FoldedSplits<State>,
-    pending: &BinaryHeap<Reverse<ScheduledEvent>>,
-    instrument: InstrumentIndex,
-    kind: &CorporateActionKind,
-) -> bool {
-    let CorporateActionKind::UndoStockSplit { id } = kind else {
-        return false;
-    };
-    splits
-        .fills_undelivered_at(instrument, id)
-        .iter()
-        .any(|seq| !pending.iter().any(|Reverse(event)| event.seq == *seq))
+    Ok(routed)
 }
 
 /// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
@@ -2788,7 +2755,7 @@ mod tests {
         match event {
             EngineEvent::Market(_) => "market",
             EngineEvent::ContractExpiry(_) => "aux",
-            EngineEvent::CorporateAction { .. } => "split",
+            EngineEvent::CorporateAction { .. } => "source_split",
             EngineEvent::Shutdown(Shutdown::AfterDrain) => "after_drain",
             EngineEvent::Shutdown(Shutdown::Immediate) => "shutdown",
             EngineEvent::Account(AccountStreamEvent::Item(event)) => match &event.kind {
@@ -2798,6 +2765,7 @@ mod tests {
                 AccountEventKind::OrderSnapshot(_) => "order",
                 AccountEventKind::OrderCancelled(_) => "cancelled",
                 AccountEventKind::OrderDeadline(_) => "deadline",
+                AccountEventKind::CorporateAction(_) => "split",
                 _ => "account_other",
             },
             _ => "other",
@@ -3299,7 +3267,11 @@ mod tests {
     /// The venue trades nothing on the instrument between the split and its next market event.
     #[tokio::test]
     async fn after_a_split_the_venue_waits_for_the_instrument_s_next_market_event() {
-        let mut harness = Harness::new(0, vec![market(0, dec!(100)), split(10)]);
+        // Something after the split, so the run is not yet at its end when the split is shown.
+        let later =
+            EngineEvent::TradingStateUpdate(crate::engine::state::trading::TradingState::Enabled);
+        let source = vec![market(0, dec!(100)), split(10), Timed::new(later, at(20))];
+        let mut harness = Harness::new(0, source);
         assert_eq!(harness.next().await, Some("snapshot"));
         assert_eq!(harness.next().await, Some("market"));
         assert_eq!(harness.next().await, Some("split"));

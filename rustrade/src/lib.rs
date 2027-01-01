@@ -273,6 +273,13 @@ pub enum EngineEvent<
     ///   daily bars close well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
+    /// - **Not for a simulated venue's instrument in paper trading.** That venue announces an
+    ///   action it applies on its account stream, as an
+    ///   [`AccountEventKind::CorporateAction`](rustrade_execution::AccountEventKind::CorporateAction),
+    ///   and the engine handles that as it does this event: see
+    ///   [`PaperVenue::apply_corporate_action`](execution::paper::PaperVenue::apply_corporate_action).
+    ///   In a backtest the event goes in the source all the same, and the runner passes it to the
+    ///   venue.
     /// - Correct a split applied by mistake as `# Correcting a split` below says, not with a second
     ///   split of `1 / ratio`.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it

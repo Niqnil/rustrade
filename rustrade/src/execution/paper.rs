@@ -23,6 +23,7 @@ use rustrade_execution::{
         request_borrow_capacity, request_checkpoint, request_corporate_action,
         request_exercise_instruction,
     },
+    corporate_action::VenueCorporateAction,
     error::{ConnectivityError, UnindexedClientError},
     exchange::mock::{
         CorporateActionResponse, MockExchangeClock,
@@ -595,40 +596,39 @@ impl PaperVenue {
     /// [`SimulatedVenue::apply_corporate_action`](rustrade_execution::exchange::mock::SimulatedVenue::apply_corporate_action)
     /// for what a stock split does to it, and what it does not do yet.
     ///
-    /// The `Engine` does not pass a corporate action on to a paper venue: feed the same action to
-    /// both, this call when it takes effect and the
-    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction) to the `Engine`. The
-    /// venue applies it when the request reaches it, ordered as a query is (see `# Ordering` on
-    /// this type), and stamps what it causes then. What it causes goes on its account stream
-    /// before this call answers with what it did.
+    /// **The venue tells the `Engine`.** It puts the action on its account stream as it applies it,
+    /// after the fills and order reports from before it and ahead of what it causes, and the
+    /// `Engine` applies the action from there
+    /// ([`AccountEventKind::CorporateAction`](rustrade_execution::AccountEventKind::CorporateAction)).
+    /// So this call is all a caller makes: do not also feed the `Engine` an
+    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction). The `Engine` skips
+    /// one it already has under the `id`, but one that reaches it before the venue's reports from
+    /// before the split puts those on the wrong scale.
     ///
-    /// **Check the answer before feeding the `Engine`.** On
-    /// [`Refused`](rustrade_execution::exchange::mock::CorporateActionResponse::Refused) the venue
-    /// changed nothing. Give the `Engine` the action only once the venue has applied it, or the two
-    /// go on with different share counts. It has when it answers `Applied`, or `AlreadyApplied` to
-    /// a retry of a call whose answer was lost. A backtest ends the run on a refusal the `Engine`
-    /// would not share.
+    /// Call this when the action takes effect. The venue applies it when the request reaches it,
+    /// ordered as a query is (see `# Ordering` on this type), and stamps what it causes then. The
+    /// action and what it causes go on its account stream before this call answers with what it
+    /// did. On [`Refused`](rustrade_execution::exchange::mock::CorporateActionResponse::Refused)
+    /// it changed nothing and told the `Engine` nothing. A backtest ends the run on a refusal the
+    /// `Engine` would not share.
     ///
-    /// Undo a split with a
-    /// [`CorporateActionKind::UndoStockSplit`], given to both in the same way. `effective_time` is
-    /// not used then, as the split's own is on record. Undo it only once the `Engine` has the
-    /// fills the venue made before the split: one that reached the `Engine` after the split was
-    /// injected makes the `Engine` refuse the undo, as traded since, while the venue applies it. An
-    /// `Engine` holding several positions in one instrument can part from the venue at a split too:
-    /// see the known limitation on [`SimRunner`](crate::execution::sim::SimRunner).
+    /// **If the account stream loses it.** A stream that lags is opened again with a snapshot,
+    /// which does not say a split was applied, so the `Engine` stays on the old scale and reports
+    /// a [`PositionDrift`](crate::engine::state::position::PositionDrift). Make this
+    /// call again under the same `id`: the venue changes nothing, answers `AlreadyApplied` and
+    /// announces the action again. Do so before trading on, as the `Engine` rescales a fill from
+    /// after the split with the rest.
     ///
-    /// **Known limitation under
-    /// [`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust):** the
-    /// venue's report of an order it adjusted can reach the `Engine` before the action does. The
-    /// `Engine` then rescales the order a second time, and holds the wrong price and quantity for
-    /// it until the venue next reports them. Under `Cancel`, the default, no order is left to
-    /// rescale.
+    /// Undo a split with a [`CorporateActionKind::UndoStockSplit`], in the same way.
+    /// `effective_time` is not used then, as the split's own is on record. An `Engine` holding
+    /// several positions in one instrument can part from the venue at a split: see the known
+    /// limitation on [`SimRunner`](crate::execution::sim::SimRunner).
     ///
     /// # The market after a split
-    /// `effective_time` is the first instant the instrument trades at the new scale: give the
-    /// `Engine`'s event the same. As the venue applies a split, the tap feeding it restates what it
-    /// holds from before `effective_time` for the instrument and for each option the split adjusts,
-    /// with [`VenueMarketUpdate::apply_split`], and puts it back with
+    /// `effective_time` is the first instant the instrument trades at the new scale, for the
+    /// venue's feed and the `Engine` alike. As the venue applies a split, the tap feeding it
+    /// restates what it holds from before `effective_time` for the instrument and for each option
+    /// the split adjusts, with [`VenueMarketUpdate::apply_split`], and puts it back with
     /// [`VenueMarketUpdate::undo_split`] when the split is undone. So from the instrument's next
     /// market event the venue prices it as the `Engine` does, and until then it trades nothing on
     /// it. An event of one of them that the tap was taking in as the venue booked the split may
@@ -687,10 +687,7 @@ impl PaperVenue {
             &request_tx,
             self.exchange,
             (self.clock)(),
-            id,
-            instrument,
-            kind,
-            policy,
+            VenueCorporateAction::new(id, instrument, kind, policy, effective_time),
             on_applied,
         )
         .await

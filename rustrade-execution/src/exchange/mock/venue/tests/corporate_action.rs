@@ -20,7 +20,8 @@ fn split(ratio: &str) -> CorporateActionKind {
 }
 
 fn apply_split(venue: &mut SimulatedVenue, id: &str, seconds: i64) -> CorporateActionOutcome {
-    venue.apply_corporate_action(
+    apply_action(
+        venue,
         id,
         &instrument_name(),
         &split("2"),
@@ -103,6 +104,46 @@ fn a_split_cancels_every_order_on_its_instrument_releasing_each_hold() {
     assert_eq!(state.filled_quantity, Some(Decimal::ZERO));
     assert_eq!(state.reason, Some(EndReason::CorporateAction));
     assert!(venue.orders_open(&[]).unwrap().is_empty());
+}
+
+/// The venue announces a split after what came before it, here an order whose time runs out at the
+/// split, and before what the split causes. It announces an undo the same way, and each action it
+/// is given again, which causes nothing.
+#[test]
+fn an_action_is_announced_between_what_came_before_it_and_what_it_causes() {
+    let mut venue = quoted_venue();
+    let until_split = TimeInForce::GoodTillDate { expiry: time(5) };
+    let _ = venue.open_order(limit_request("due", Side::Buy, "1", "48000", until_split));
+    rest(&mut venue, "bid", Side::Buy, "1", "48000");
+    let action = |id: &str, kind| {
+        let policy = SplitRoundingPolicy::Fractional;
+        VenueCorporateAction::new(id.into(), instrument_name(), kind, policy, time(3))
+    };
+    let mut kinds = |action: &VenueCorporateAction<InstrumentNameExchange>, seconds| {
+        let outcome = venue.apply_corporate_action(action, time(seconds));
+        let kinds = outcome.events.iter().map(|event| match &event.kind {
+            AccountEventKind::CorporateAction(announced) => {
+                assert_eq!(announced, action);
+                "action".to_owned()
+            }
+            AccountEventKind::OrderSnapshot(report) => report.0.order.key.cid.to_string(),
+            _ => "balance".to_owned(),
+        });
+        kinds.collect::<Vec<_>>()
+    };
+
+    let wrong = action("wrong", split("2"));
+    assert_eq!(
+        kinds(&wrong, 5),
+        ["balance", "due", "action", "balance", "bid", "balance"]
+    );
+    assert_eq!(kinds(&wrong, 6), ["action"]);
+    let undo = action(
+        "undo",
+        CorporateActionKind::UndoStockSplit { id: "wrong".into() },
+    );
+    assert_eq!(kinds(&undo, 7), ["action", "balance"]);
+    assert_eq!(kinds(&undo, 8), ["action"]);
 }
 
 #[test]
@@ -318,7 +359,8 @@ fn a_refused_action_changes_nothing_and_does_not_record_its_id() {
     let mut venue = quoted_venue();
     rest(&mut venue, "bid", Side::Buy, "1", "48000");
 
-    let unknown = venue.apply_corporate_action(
+    let unknown = apply_action(
+        &mut venue,
         "split-1",
         &InstrumentNameExchange::new("NOPE"),
         &split("2"),
@@ -344,7 +386,8 @@ fn a_refused_action_changes_nothing_and_does_not_record_its_id() {
 fn a_split_of_an_instrument_that_is_not_the_deliverable_equity_is_refused() {
     let mut venue = make_cfd_venue("100000", FeeModelConfig::default());
 
-    let outcome = venue.apply_corporate_action(
+    let outcome = apply_action(
+        &mut venue,
         "split-1",
         &cfd_instrument_name(),
         &split("2"),
@@ -397,7 +440,8 @@ fn a_split_of_one_of_two_equities_on_a_pair_is_refused_as_ambiguous() {
         ("BTCUSDT", "0.5"),
         ("BTCUSDT_2", "1.5"),
     ] {
-        let refused = venue.apply_corporate_action(
+        let refused = apply_action(
+            &mut venue,
             "split-1",
             &InstrumentNameExchange::new(instrument),
             &split(ratio),
@@ -527,7 +571,8 @@ fn apply(
     policy: SplitRoundingPolicy,
     seconds: i64,
 ) -> CorporateActionOutcome {
-    venue.apply_corporate_action(
+    apply_action(
+        venue,
         "split-1",
         &instrument_name(),
         &split(ratio),
@@ -1123,7 +1168,8 @@ fn a_split_whose_restated_holding_overflows_is_refused_and_changes_nothing() {
     assert!(refused.events.is_empty());
     assert_eq!(venue.account.free(&base()), huge);
     // Not recorded: the same id applies once the ratio fits.
-    let applied = venue.apply_corporate_action(
+    let applied = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &split("1"),
@@ -1151,7 +1197,8 @@ mod options_on_the_equity {
         ratio: &str,
         seconds: i64,
     ) -> CorporateActionOutcome {
-        venue.apply_corporate_action(
+        apply_action(
+            venue,
             id,
             &spy_name(),
             &split(ratio),
@@ -1493,7 +1540,8 @@ mod options_on_the_equity {
 
         // 0.126 of a share floored away, paid at 100 ÷ 126: about 0.1 of cash, which holds the
         // put's extra step.
-        let outcome = venue.apply_corporate_action(
+        let outcome = apply_action(
+            &mut venue,
             "split-1",
             &spy_name(),
             &split("126"),

@@ -197,7 +197,8 @@ fn a_band_reaches_only_the_side_an_order_trades_toward() {
 fn a_split_restates_the_band() {
     let mut venue = banded_under(BandPolicy::Clip);
 
-    let _ = venue.apply_corporate_action(
+    let _ = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &rustrade_instrument::corporate_action::CorporateActionKind::StockSplit {

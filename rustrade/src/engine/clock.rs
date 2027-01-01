@@ -412,6 +412,8 @@ impl<MarketEventKind: Debug> TimeExchange for EngineEvent<MarketEventKind> {
                 // time the deadline fell due: the clock must reach it, or the cancel the engine
                 // sends would be stamped before the deadline it answers.
                 AccountEventKind::OrderDeadline(deadline) => Some(deadline.deadline),
+                // As for `EngineEvent::CorporateAction`, below.
+                AccountEventKind::CorporateAction(action) => Some(action.effective_time),
                 _ => None,
             },
             // The corporate action carries its own resolved effective instant, so the
@@ -430,10 +432,11 @@ mod tests {
     use crate::engine::state::position::SplitRoundingPolicy;
     use jiff::{civil, tz::Offset};
     use rust_decimal::Decimal;
-    use rustrade_data::event::MarketEvent;
+    use rustrade_data::{event::MarketEvent, streams::reconnect};
+    use rustrade_execution::{AccountEvent, corporate_action::VenueCorporateAction};
     use rustrade_instrument::{
         corporate_action::{CorporateActionKind, SplitRatio},
-        exchange::ExchangeId,
+        exchange::{ExchangeId, ExchangeIndex},
         instrument::InstrumentIndex,
     };
 
@@ -614,6 +617,21 @@ mod tests {
             corporate_action_event(effective).time_exchange(),
             Some(effective),
             "CorporateAction must report effective_time as its exchange time"
+        );
+        let announced = EngineEvent::<()>::Account(reconnect::Event::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::CorporateAction(VenueCorporateAction::new(
+                "test-split".into(),
+                InstrumentIndex::new(0),
+                CorporateActionKind::UndoStockSplit { id: "split".into() },
+                SplitRoundingPolicy::Fractional,
+                effective,
+            )),
+        }));
+        assert_eq!(
+            announced.time_exchange(),
+            Some(effective),
+            "and so does one a venue announces"
         );
 
         // In-order: the midnight split precedes that day's intraday events — the clock

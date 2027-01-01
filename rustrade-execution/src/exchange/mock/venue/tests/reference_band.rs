@@ -245,8 +245,7 @@ fn undoing_a_split_takes_a_reported_reference_back() {
         assert!(reported(&mut venue, 2, report("100")).is_empty());
         let act = |venue: &mut SimulatedVenue, id: &str, kind, seconds| {
             let policy = SplitRoundingPolicy::Fractional;
-            let _ =
-                venue.apply_corporate_action(id, &instrument_name(), &kind, policy, time(seconds));
+            let _ = apply_action(venue, id, &instrument_name(), &kind, policy, time(seconds));
             venue.reference_inputs[&instrument_name()].reported()
         };
 
@@ -268,7 +267,8 @@ fn undoing_a_split_takes_a_reported_reference_back() {
 #[test]
 fn a_split_restates_the_reference() {
     let mut venue = referenced();
-    let _ = venue.apply_corporate_action(
+    let _ = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &rustrade_instrument::corporate_action::CorporateActionKind::StockSplit {

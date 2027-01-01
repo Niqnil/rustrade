@@ -248,7 +248,29 @@ where
             }
             EngineEvent::Account(account) => {
                 let output = self.update_from_account_stream(account);
-                ProcessAudit::with_account_update(event, output)
+                // The venue applied a corporate action: the engine applies it to its own state
+                // here, where the venue's stream puts it. As for one injected, below.
+                let action = match account {
+                    AccountStreamEvent::Item(AccountEvent {
+                        kind: AccountEventKind::CorporateAction(action),
+                        ..
+                    }) => Some(self.process_corporate_action(
+                        &action.id,
+                        &action.instrument,
+                        &action.kind,
+                        action.policy,
+                        action.effective_time,
+                    )),
+                    _ => None,
+                };
+                let mut audit = ProcessAudit::with_account_update(event, output);
+                if let Some(outputs) = action {
+                    for output in outputs {
+                        audit = audit.add_output(output);
+                    }
+                    generates_algo_orders = false;
+                }
+                audit
             }
             EngineEvent::Market(market) => {
                 let output = self.update_from_market_stream(market);
@@ -527,6 +549,11 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// [`Engine::attribute_cash_flow`] on each account event first, or a cash flow on the account as
     /// a whole stays on the account unless its `instrument` is already set, and comes back as
     /// [`CashFlowRouted::Account`] even when the strategy would have attributed it.
+    ///
+    /// Applies no [`CorporateAction`](AccountEventKind::CorporateAction) a venue announces, for
+    /// which [`Engine::process`](Processor::process) calls
+    /// [`Engine::process_corporate_action`] after this. A caller passing events here directly does
+    /// the same, or the engine stays on the scale from before the split.
     pub fn update_from_account_stream(
         &mut self,
         event: &AccountStreamEvent,

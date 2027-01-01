@@ -19,7 +19,7 @@ fn act(
     policy: SplitRoundingPolicy,
     seconds: i64,
 ) -> CorporateActionOutcome {
-    venue.apply_corporate_action(id, instrument, kind, policy, time(seconds))
+    apply_action(venue, id, instrument, kind, policy, time(seconds))
 }
 
 fn split(

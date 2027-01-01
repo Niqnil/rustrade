@@ -13447,6 +13447,7 @@ mod tests {
     use crate::{
         balance::{Balance, MarginDetails},
         cash_flow::CashFlowKind,
+        corporate_action::VenueCorporateAction,
         error::OrderError,
         exchange::mock::{
             fixtures::*,
@@ -13478,6 +13479,7 @@ mod tests {
     use jiff::{civil::Time, tz::TimeZone};
     use rustrade_instrument::{
         Underlying,
+        corporate_action::{CorporateActionKind, SplitRoundingPolicy},
         instrument::{
             kind::cfd::CfdContract, name::InstrumentNameInternal, quote::InstrumentQuoteAsset,
         },
@@ -13961,6 +13963,29 @@ mod tests {
             .iter()
             .filter(|event| !matches!(event.kind, AccountEventKind::MarginDebt(_)))
             .collect()
+    }
+
+    /// Applies a corporate action effective at the instant it is applied, and takes its
+    /// announcement out of the events, having checked the venue made it once if it knows the
+    /// action, and never for one it refused. So a test reads what the action did.
+    fn apply_action(
+        venue: &mut SimulatedVenue,
+        id: &str,
+        instrument: &InstrumentNameExchange,
+        kind: &CorporateActionKind,
+        policy: SplitRoundingPolicy,
+        at: Timestamp,
+    ) -> CorporateActionOutcome {
+        let action =
+            VenueCorporateAction::new(id.into(), instrument.clone(), kind.clone(), policy, at);
+        let mut outcome = venue.apply_corporate_action(&action, at);
+        let before = outcome.events.len();
+        outcome
+            .events
+            .retain(|event| event.kind != AccountEventKind::CorporateAction(action.clone()));
+        let refused = matches!(outcome.response, CorporateActionResponse::Refused(_));
+        assert_eq!(before - outcome.events.len(), usize::from(!refused));
+        outcome
     }
 
     /// The balance restatement a venue owes, read off the event it emitted.

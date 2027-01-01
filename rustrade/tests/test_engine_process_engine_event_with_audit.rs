@@ -57,6 +57,7 @@ use rustrade_execution::{
     MarketSnapshot, PerContractFeeModel,
     balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate},
     cash_flow::CashFlow,
+    corporate_action::VenueCorporateAction,
     error::{AmendRefusal, ApiError, OrderError},
     order::{
         Order, OrderKey, OrderKind, TimeInForce,
@@ -3905,6 +3906,65 @@ fn test_unattributed_fee_replica_parity() {
     assert_eq!(replica_instrument, live_instrument);
 }
 
+/// The corporate action in `event` as a venue announces it on its account stream.
+fn announced(event: EngineEvent<DataKind>) -> EngineEvent<DataKind> {
+    let EngineEvent::CorporateAction {
+        id,
+        instrument,
+        kind,
+        policy,
+        effective_time,
+    } = event
+    else {
+        panic!("not a corporate action: {event:?}");
+    };
+    let action = VenueCorporateAction::new(id, instrument, kind, policy, effective_time);
+    EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::CorporateAction(action),
+    }))
+}
+
+/// A split asks the strategy for no orders, injected or announced by a venue, though this one would
+/// open at the next event.
+#[test]
+fn a_corporate_action_generates_no_algo_orders() {
+    for by_venue in [false, true] {
+        let (execution_tx, _execution_rx) = mpsc_unbounded();
+        let mut engine = build_engine(TradingState::Disabled, execution_tx);
+        engine.process(market_event_trade(1, 0, dec!(100)));
+        engine.state.trading = TradingState::Enabled;
+        let split = EngineEvent::CorporateAction {
+            id: "split".into(),
+            instrument: InstrumentIndex(0),
+            kind: CorporateActionKind::StockSplit {
+                ratio: SplitRatio::new(dec!(2)).unwrap(),
+            },
+            policy: SplitRoundingPolicy::Fractional,
+            effective_time: time_plus_days(STARTING_TIMESTAMP, 2),
+        };
+        let split = if by_venue { announced(split) } else { split };
+
+        engine.process(split);
+        let processed = &engine
+            .state
+            .instruments
+            .instrument_index(&InstrumentIndex(0))
+            .corporate_actions_processed;
+        assert!(processed.contains("split"), "by the venue: {by_venue}");
+        assert!(
+            !engine.state.has_requests_in_flight(),
+            "by the venue: {by_venue}"
+        );
+
+        engine.process(EngineEvent::TradingStateUpdate(TradingState::Enabled));
+        assert!(
+            engine.state.has_requests_in_flight(),
+            "by the venue: {by_venue}"
+        );
+    }
+}
+
 /// Live engine vs audit-replica parity for a `CorporateAction` reverse split under `Floor`,
 /// across multiple positions (Hedging) — one surviving, one floored to zero.
 ///
@@ -3914,6 +3974,12 @@ fn test_unattributed_fee_replica_parity() {
 /// `InstrumentState` equality, which also covers tear-sheet parity for the closed position.
 #[test]
 fn test_corporate_action_replica_parity_floor_split() {
+    for announced in [false, true] {
+        corporate_action_replica_parity_floor_split(announced);
+    }
+}
+
+fn corporate_action_replica_parity_floor_split(by_venue: bool) {
     use rustrade::engine::audit::{
         AuditTick, EngineAudit, context::EngineContext, state_replica::StateReplicaManager,
     };
@@ -3954,6 +4020,11 @@ fn test_corporate_action_replica_parity_floor_split() {
         },
         policy: SplitRoundingPolicy::Floor,
         effective_time,
+    };
+    let ca_event = if by_venue {
+        announced(ca_event)
+    } else {
+        ca_event
     };
     let audit_tick = process_with_audit(&mut engine, ca_event.clone());
 
@@ -5251,6 +5322,12 @@ fn test_corporate_action_pre_validation_rejects_option_leg_overflow() {
 /// guards against the handler and the replica drifting apart on the option path.
 #[test]
 fn test_corporate_action_option_replica_parity_standard_split() {
+    for announced in [false, true] {
+        corporate_action_option_replica_parity_standard_split(announced);
+    }
+}
+
+fn corporate_action_option_replica_parity_standard_split(by_venue: bool) {
     use rustrade::engine::audit::{
         AuditTick, EngineAudit, context::EngineContext, state_replica::StateReplicaManager,
     };
@@ -5277,6 +5354,11 @@ fn test_corporate_action_option_replica_parity_standard_split() {
         },
         policy: SplitRoundingPolicy::Floor,
         effective_time,
+    };
+    let ca_event = if by_venue {
+        announced(ca_event)
+    } else {
+        ca_event
     };
     let audit_tick = process_with_audit(&mut engine, ca_event.clone());
 

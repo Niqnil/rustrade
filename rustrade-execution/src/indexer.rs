@@ -4,6 +4,7 @@ use crate::{
     UnindexedAccountEvent, UnindexedAccountSnapshot,
     balance::{AssetBalance, AssetBalanceUpdate},
     cash_flow::CashFlow,
+    corporate_action::VenueCorporateAction,
     error::{
         AccountReinitFailure, AccountStreamInitError, ApiError, ClientError, KeyError, OrderError,
         UnindexedAccountStreamInitError, UnindexedApiError, UnindexedClientError,
@@ -158,6 +159,15 @@ impl AccountEventIndexer {
             AccountEventKind::OrderDeadline(deadline) => AccountEventKind::OrderDeadline(
                 OrderDeadline::new(self.order_key(deadline.key)?, deadline.deadline),
             ),
+            AccountEventKind::CorporateAction(action) => {
+                AccountEventKind::CorporateAction(VenueCorporateAction::new(
+                    action.id,
+                    self.map.find_instrument_index(&action.instrument)?,
+                    action.kind,
+                    action.policy,
+                    action.effective_time,
+                ))
+            }
         };
 
         Ok(AccountEvent { exchange, kind })

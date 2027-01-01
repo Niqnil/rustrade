@@ -814,7 +814,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 AccountEventApplied::default()
             }
             // Changes no state. That includes `OrderDeadline`: the engine acts on it after the
-            // update, in `Engine::process`, because only the engine sends the cancel.
+            // update, in `Engine::process`, because only the engine sends the cancel. And
+            // `CorporateAction`, which it applies there too, as it does one injected.
             _ => AccountEventApplied::default(),
         };
 

@@ -1381,11 +1381,99 @@ fn a_split_undone_leaves_the_venue_and_the_engine_as_they_were() {
     assert_eq!(balance(&s.engine, "btc"), Decimal::ZERO);
 }
 
-/// Bought and sold at the venue before the split, and shown to the engine only after it: the venue
-/// can undo the split, and the engine, to which the fills came since, cannot.
+/// A fill made before the split and still on its way at it reaches the engine before the split
+/// does, as the venue sends both, so the engine rescales it with the rest. With or without one, the
+/// engine learns of the split a leg after it.
 #[test]
-fn an_undo_after_a_fill_from_before_the_split_arrived_ends_the_session() {
-    let split_with_fills_on_their_way = || {
+fn a_fill_on_its_way_at_a_split_is_rescaled_with_the_position() {
+    // Sent at 1, the buy is at the venue at 3 and seen at 5.
+    for (split_at, before_it_is_seen) in [(4, dec!(4)), (8, dec!(4))] {
+        let mut s = session(4000, holding_btc());
+        s.stepper
+            .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+            .unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(2), "buy"));
+        s.stepper.settle(&mut s.engine).unwrap();
+        let split = action(BTC, split_at, "split", split_by(dec!(2)));
+        s.stepper
+            .step(&mut s.engine, at(split_at), [split])
+            .unwrap();
+
+        // The venue's event is due two seconds after the split.
+        let next = split_at + 1;
+        s.stepper
+            .step(&mut s.engine, at(next), [bar(BTC, next, dec!(50))])
+            .unwrap();
+        let held = position(&s.engine, BTC).unwrap();
+        assert_eq!(held.1, before_it_is_seen, "split at {split_at}");
+
+        let last = split_at + 10;
+        s.stepper
+            .step(&mut s.engine, at(last), [bar(BTC, last, dec!(50))])
+            .unwrap();
+        // 2 at 90 and 2 at 100, twice the shares at half the price.
+        assert_eq!(
+            position(&s.engine, BTC),
+            Some((Side::Buy, dec!(8), dec!(47.5))),
+            "split at {split_at}"
+        );
+        assert_eq!(balance(&s.engine, "btc"), dec!(8), "split at {split_at}");
+    }
+}
+
+/// The venue announces a split it is given again, and the engine, which has it from the first
+/// announcement, skips the second, though both were still on their way.
+#[test]
+fn a_split_given_twice_within_a_leg_is_applied_once_by_both() {
+    let mut s = session(4000, holding_btc());
+    s.stepper
+        .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+        .unwrap();
+    for secs in [4, 5] {
+        let split = action(BTC, secs, "split", split_by(dec!(2)));
+        let audits = s.stepper.step(&mut s.engine, at(secs), [split]).unwrap();
+        assert!(
+            events(&audits).is_empty(),
+            "nothing is shown from the source"
+        );
+    }
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90)))
+    );
+
+    let audits = s
+        .stepper
+        .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(50))])
+        .unwrap();
+
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(4), dec!(45)))
+    );
+    assert_eq!(balance(&s.engine, "btc"), dec!(4));
+    let skipped = audits
+        .iter()
+        .filter_map(|audit| match audit {
+            EngineAudit::Process(process) => Some(process.outputs.iter()),
+            EngineAudit::FeedEnded => None,
+        })
+        .flatten()
+        .filter(|output| {
+            matches!(
+                output,
+                rustrade::engine::EngineOutput::CorporateActionAlreadyProcessed { .. }
+            )
+        })
+        .count();
+    assert_eq!(skipped, 1);
+}
+
+/// Bought and sold at the venue before the split, and still on their way to the engine at it. To
+/// both, the trades came before the split, so both can undo it, whenever that is.
+#[test]
+fn a_split_with_fills_on_their_way_can_be_undone_by_both() {
+    for undone_at in [5, 30] {
         let mut s = session(4000, holding_btc());
         s.stepper
             .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
@@ -1395,49 +1483,19 @@ fn an_undo_after_a_fill_from_before_the_split_arrived_ends_the_session() {
         s.stepper.settle(&mut s.engine).unwrap();
         let split = action(BTC, 4, "wrong", split_by(dec!(10)));
         s.stepper.step(&mut s.engine, at(4), [split]).unwrap();
-        assert_eq!(
-            position(&s.engine, BTC),
-            Some((Side::Buy, dec!(20), dec!(9)))
-        );
-        s
-    };
-    let undo = |secs| [action(BTC, secs, "undo", undo_of("wrong"))];
 
-    // Whether or not the engine is still waiting for something else, here a buy on its way.
-    for (waiting, undone_at) in [(false, 30), (true, 21)] {
-        let mut s = split_with_fills_on_their_way();
+        let undo = action(BTC, undone_at, "undo", undo_of("wrong"));
         s.stepper
-            .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(100))])
+            .step(&mut s.engine, at(undone_at), [undo])
             .unwrap();
-        if waiting {
-            s.engine.action(&order(ETH, Side::Buy, dec!(1), "eth"));
-            s.stepper.settle(&mut s.engine).unwrap();
-        }
-        let refused = s
-            .stepper
-            .step(&mut s.engine, at(undone_at), undo(undone_at))
-            .unwrap_err();
-        assert!(
-            matches!(
-                &refused,
-                RustradeError::CorporateActionRefused {
-                    refusal: CorporateActionRefusal::TradedSinceSplit,
-                    ..
-                }
-            ),
-            "{refused}"
-        );
-    }
+        s.stepper
+            .step(&mut s.engine, at(40), [bar(BTC, 40, dec!(100))])
+            .unwrap();
 
-    // Still on their way when the split is undone, they are booked at the scale they were made at.
-    let mut s = split_with_fills_on_their_way();
-    s.stepper.step(&mut s.engine, at(5), undo(5)).unwrap();
-    s.stepper
-        .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(100))])
-        .unwrap();
-    let held = position(&s.engine, BTC).unwrap();
-    assert_eq!((held.0, held.1), (Side::Buy, dec!(2)));
-    assert_eq!(balance(&s.engine, "btc"), dec!(2));
+        let held = position(&s.engine, BTC).unwrap();
+        assert_eq!((held.0, held.1), (Side::Buy, dec!(2)), "{undone_at}");
+        assert_eq!(balance(&s.engine, "btc"), dec!(2), "{undone_at}");
+    }
 }
 
 /// A bar closing as the split takes effect reaches the engine after it, so the split did not

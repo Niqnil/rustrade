@@ -211,7 +211,12 @@ pub struct Orders<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex>(
 /// the split: its terms are rescaled with the rest, as a venue that accepted it before the split
 /// adjusts it as any other resting order.
 ///
-/// **Known limitations:**
+/// **Known limitations,** where the split is injected
+/// ([`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction)), as for a live venue. A
+/// simulated venue announces it on its account stream, in order with its reports and fills, so
+/// none of them applies there:
+/// - A report of an order the venue has already adjusted, received before the split is injected, is
+///   rescaled with the rest. The order then has the wrong price and quantity until the next report.
 /// - A report the venue sent before the split and the engine receives after it is taken as the
 ///   venue's word on the split, putting the order back on its old scale until the next report.
 ///   A report's time cannot tell the two apart: the venue may adjust the order before the

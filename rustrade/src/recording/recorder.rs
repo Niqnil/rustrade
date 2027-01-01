@@ -547,6 +547,8 @@ impl Recorder {
                 self.dirty_assets.add(update.0.asset.index());
             }
             AccountEventKind::MarginDebt(update) => self.dirty_assets.add(update.asset.index()),
+            // A split changes the options on the instrument too.
+            AccountEventKind::CorporateAction(_) => self.dirty_instruments.add_all(),
             // A trade that changes a position or its PnL is reported as an `EngineOutput::FillBooked`.
             _ => {}
         }

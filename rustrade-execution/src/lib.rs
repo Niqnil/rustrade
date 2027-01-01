@@ -104,6 +104,8 @@ pub use cash_flow::{
     CashFlow, CashFlowId, CashFlowKind, CashFlowPeriod, CashFlowsRead, InterestTiming,
 };
 pub mod client;
+/// A corporate action a venue reports on the account stream.
+pub mod corporate_action;
 pub mod error;
 pub mod exchange;
 pub mod exercise;
@@ -434,6 +436,16 @@ pub enum AccountEventKind<ExchangeKey, AssetKey, InstrumentKey> {
     /// The engine cancels what is left of the order, and reports what it did; see
     /// [`OrderDeadline`](order::deadline::OrderDeadline).
     OrderDeadline(order::deadline::OrderDeadline<ExchangeKey, InstrumentKey>),
+
+    /// The venue applied a corporate action, such as a stock split, to an instrument.
+    ///
+    /// Sent only by a simulated venue, as it applies the action: after the fills and order reports
+    /// from before it, and before those of the orders it cancelled or adjusted for it. The
+    /// `rustrade` engine applies the action to its own state from this event, so each report is
+    /// taken on the scale it was made on. No live client sends one. See [`VenueCorporateAction`].
+    ///
+    /// [`VenueCorporateAction`]: corporate_action::VenueCorporateAction
+    CorporateAction(corporate_action::VenueCorporateAction<InstrumentKey>),
 }
 
 impl<ExchangeKey, AssetKey, InstrumentKey> AccountEvent<ExchangeKey, AssetKey, InstrumentKey>
