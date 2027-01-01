@@ -56,10 +56,12 @@
 //!
 //! # Limits
 //!
-//! - While a stream is down nothing it would have sent is known, and every series holds its last
-//!   value. [`marks`](Recording::marks) says when that was, and what else may be missing. They are
-//!   per exchange, so an outage of one of several market data connections can look shorter than it
-//!   was: see [`RecordedMarkKind::StreamUp`].
+//! - While a stream is down nothing it would have sent is known. With market data down, an open
+//!   position keeps its last price. With only the account stream down, it is still valued at each
+//!   new price, but on the quantity last known, so its PnL moves and can be wrong.
+//!   [`marks`](Recording::marks) says when a stream was down, and what else may be missing. They
+//!   are per exchange, so an outage of one of several market data connections can look shorter than
+//!   it was: see [`RecordedMarkKind::StreamUp`].
 //! - Between two of the strategy's own market events an open position's price does not move. With a
 //!   [venue feed](crate::backtest::BacktestArgsConstant::with_venue_feed), which the engine never
 //!   sees, the PnL between the strategy's bars is known only at fills.
@@ -243,6 +245,8 @@ pub struct RecordedCashFlow {
 
 /// Something that may have left a recording wrong or incomplete, such as a stream that went down.
 ///
+/// Like a [`Recording`], it needs a self-describing data format, such as JSON.
+///
 /// `#[non_exhaustive]`, so a field can be added without breaking a caller.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -260,9 +264,10 @@ pub struct RecordedMark {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum RecordedMarkKind {
     /// A stream went down. Until its [`StreamUp`](Self::StreamUp), what it would have sent is
-    /// missing, and the series that depend on it hold the value they had: a market stream's prices,
-    /// or an account stream's fills and balances, unless the venue sends them later. Marked once,
-    /// however often the stream then tries to reconnect.
+    /// missing: a market stream's prices, or an account stream's fills and balances, unless the
+    /// venue sends them later. Prices, or quantities and balances, stay as they were last known.
+    /// The PnL can still move, by what the other stream sends. Marked once, however often the
+    /// stream then tries to reconnect.
     ///
     /// An exchange's market data can come over several connections, which the engine cannot tell
     /// apart. This is then any one of them.
@@ -295,7 +300,11 @@ pub enum RecordedMarkKind {
     /// An account snapshot reported a position that differs from the engine's. The recording's
     /// positions and PnL are the engine's. Marked for each snapshot that does.
     PositionDrift(PositionDrift),
-    /// A mark a newer version wrote, of a kind this one does not know. What it said is dropped.
+    /// A mark this version cannot read. What it said is dropped.
+    ///
+    /// Usually a newer version wrote it: a kind this one does not know, or a kind it knows holding
+    /// a value it does not, such as a new reason in a
+    /// [`FillRecoveryGaveUp`](Self::FillRecoveryGaveUp). A damaged mark reads as this too.
     #[serde(untagged, deserialize_with = "anything")]
     Unknown,
 }
