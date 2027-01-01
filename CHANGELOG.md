@@ -60,9 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   venue now record what a split changes and put it back: positions, strikes, balances, and the
   orders or market from before it. Either refuses once the equity or an option on it has traded
   since, as such a fill is on the market's own scale: see `EngineEvent::CorporateAction`. A
-  backtest whose venue refuses ends with an error, as does one where only the engine would, having
-  been shown a fill since the split that the venue made before it. `EngineOutput::SplitUndone`
-  reports an undone split. `SplitHistory::from_actions` refuses an action that undoes one.
+  backtest whose venue refuses ends with an error. `EngineOutput::SplitUndone` reports an undone
+  split. `SplitHistory::from_actions` refuses an action that undoes one.
   - **Breaking:** `InstrumentDataState` has a new required method,
     `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
     also takes the state. `before` is the state as it was just before the split, which the engine
@@ -121,8 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies the split, the `PaperMarketFeed::tap` feeding it restates the market it holds from before
   then, for the equity and for each option the split adjusts. Before, the next market event gave the
   venue its old market back: with a book of 99 / 101 held, a buy after a 10-for-1 split filled at
-  100. To migrate, pass the `effective_time` given to `EngineEvent::CorporateAction`, and give
-  venues sharing a feed the split under one `id`. `request_corporate_action` and
+  100. To migrate, pass the first instant the instrument trades at the new scale, and give venues
+  sharing a feed the split under one `id`. `request_corporate_action` and
   `MockExchangeRequest::corporate_action` take an optional `OnApplied` hook, called as the venue
   applies the action. A market event taken in at the very moment the venue books the split is
   skipped, with a warning, as its price may be the old one.
@@ -134,9 +133,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CorporateActionRefusal`, before the engine is shown the split. A split both refuse, such as one
   of an option, still changes nothing and the run goes on. To migrate, settle what the
   `CorporateActionRefusal` names before such a split: often, close the options on the equity, or
-  cancel an order that holds it. Add an arm to an exhaustive `match` on `RustradeError`. With a
-  paper venue, give the engine the split only once `PaperVenue::apply_corporate_action` has applied
-  it.
+  cancel an order that holds it. Add an arm to an exhaustive `match` on `RustradeError`.
+- **Breaking: a simulated venue tells the engine of a split on its account stream** (`rustrade`,
+  `rustrade-execution`, #1434), as the new `AccountEventKind::CorporateAction`, after the fills and
+  order reports from before the split and ahead of those it causes. The engine applies the split
+  from there. It used to learn of it by another path, which nothing kept in order with the venue's
+  reports:
+  - In paper trading under `SplitAction::Adjust`, an order the venue had adjusted was rescaled a
+    second time: a buy of 10 at 95 was held as 40 at 23.75 after a 2-for-1 split, where the venue
+    had 20 at 47.50.
+  - In a backtest with latency, a fill from before a split that reached the engine after it was
+    booked on the old scale: with 2 shares held and 18 bought just before a 2-for-1 split, the
+    engine held 22 and the venue 40.
+  - To migrate in paper trading, call `PaperVenue::apply_corporate_action` alone, and stop giving
+    the engine an `EngineEvent::CorporateAction` too. After a reconnect of the account stream that
+    may have lost a split, make the same call again.
+  - A backtest still takes the split in its source. Its engine is now shown the venue's event in
+    place of the source's, one `from_venue` leg later, so audits hold that one. An auxiliary event
+    at the split's own instant reaches the engine before the split. A split with fills still on
+    their way can now be undone, where the run ended with an error.
+  - `SimulatedVenue::apply_corporate_action`, `request_corporate_action` and
+    `MockExchangeRequest::corporate_action` take the action as the new `VenueCorporateAction`. A
+    caller driving a venue itself passes its events on to the engine, in place of its own split.
+  - An order or amend the venue takes after the split is on the terms it was sent with there, so
+    the engine no longer rescales one still unanswered when it applies a venue's split.
+  - Code that hands account events to `Engine::update_from_account_stream` itself gets this one back
+    as `UpdateFromAccountOutput::CorporateAction`, and passes it to the new
+    `Engine::process_venue_corporate_action`.
 - **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
   reason. It also gains `Ord`, `Hash` and the serde impls.
 - **Breaking: `InstrumentState` has a new field, `last_split`** (`rustrade`, #1419), what the last

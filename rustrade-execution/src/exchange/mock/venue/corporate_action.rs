@@ -5,9 +5,10 @@ use super::{
     booked_report, mid_or_last,
 };
 use crate::{
-    UnindexedAccountEvent,
+    AccountEventKind, UnindexedAccountEvent,
     balance::{Balance, MarginDetails},
     client::mock::SplitAction,
+    corporate_action::VenueCorporateAction,
     exchange::mock::{
         account::Delivery,
         orders::{NotQueued, OpenOrder, Rank, RestingOrder},
@@ -148,13 +149,28 @@ pub enum CorporateActionRefusal {
 }
 
 impl SimulatedVenue {
-    /// Applies the corporate action `id` of `kind` to `instrument`, effective at `time_exchange`,
-    /// as the venue that lists it would, rounding a share count it leaves fractional as `policy`
-    /// says.
+    /// Applies `action` at `time_exchange`, as the venue that lists its instrument would, rounding
+    /// a share count it leaves fractional as its `policy` says.
+    ///
+    /// The venue only passes the action's `effective_time` on, in the event below: it restates what
+    /// it holds as it applies the action, whichever of the two instants is earlier.
+    ///
+    /// # It announces the action on its account stream
+    /// The first event the action causes is an
+    /// [`AccountEventKind::CorporateAction`] carrying it.
+    /// So a consumer of the stream has every fill and order report from before the action when it
+    /// learns of it, and gets what the action did to the orders after it. One refused is not
+    /// announced.
+    ///
+    /// An action already applied is announced again, for a consumer that lost the first, with the
+    /// values given this time: **repeat an action with the values it was first given**, as the
+    /// venue does not check them. A report of each open order on the instrument, and on each option
+    /// on it, follows. Such a consumer may have been told an order's terms since the action and
+    /// rescale them on hearing of it, and the report gives it the venue's own.
     ///
     /// # What a stock split does
-    /// A split of `ratio` multiplies every quantity of the equity by `ratio` and divides every
-    /// price of it by `ratio`. In order:
+    /// Below, `instrument` is the action's. A split of `ratio` multiplies every quantity of the
+    /// equity by `ratio` and divides every price of it by `ratio`. In order:
     /// - **Orders:** under the venue's [`SplitAction`] for the split (see
     ///   [`MockExecutionConfig::split`](crate::client::mock::MockExecutionConfig::split)), each
     ///   order on `instrument` is cancelled, releasing what it held, or, under
@@ -235,10 +251,10 @@ impl SimulatedVenue {
     /// # Idempotent by `id`
     /// The venue records the id of each action it applies to an instrument, and changes nothing for
     /// an id it has already applied to it, answering
-    /// [`AlreadyApplied`](CorporateActionResponse::AlreadyApplied). The record is part of the
-    /// venue's [`snapshot`](Self::snapshot). An id restored from a snapshot of a release that did
-    /// not record the instrument counts as applied to every one. Give each action, the undoing of a
-    /// split included, an id of its own.
+    /// [`AlreadyApplied`](CorporateActionResponse::AlreadyApplied) and announcing it again. The
+    /// record is part of the venue's [`snapshot`](Self::snapshot). An id restored from a snapshot
+    /// of a release that did not record the instrument counts as applied to every one. Give each
+    /// action, the undoing of a split included, an id of its own.
     ///
     /// # Undoing a split
     /// A [`CorporateActionKind::UndoStockSplit`] undoes the last split applied to `instrument`,
@@ -271,26 +287,40 @@ impl SimulatedVenue {
     /// # Returns what the action caused, which a driver must deliver
     /// The clock is first moved to `time_exchange`, as by [`advance_time`](Self::advance_time),
     /// whatever the answer, and the events that move causes come first. An order whose deadline
-    /// falls at the split therefore expires rather than being cancelled by it. What the split
-    /// causes follows. `time_exchange` is clamped as `advance_time` clamps it, and everything the
-    /// split reports is stamped at the clamped instant.
+    /// falls at the split therefore expires rather than being cancelled by it. The announcement and
+    /// what the split causes follow. `time_exchange` is clamped as `advance_time` clamps it, and
+    /// everything the split reports is stamped at the clamped instant.
     ///
     /// # Panics
     /// As [`advance_time`](Self::advance_time).
     #[must_use]
     pub fn apply_corporate_action(
         &mut self,
-        id: &str,
-        instrument: &InstrumentNameExchange,
-        kind: &CorporateActionKind,
-        policy: SplitRoundingPolicy,
+        action: &VenueCorporateAction<InstrumentNameExchange>,
         time_exchange: Timestamp,
     ) -> CorporateActionOutcome {
+        let VenueCorporateAction {
+            id,
+            instrument,
+            kind,
+            policy,
+            effective_time: _,
+        } = action;
         let mut events = self.advance_time(time_exchange);
         let time_exchange = self.time_exchange();
+        let announcement = UnindexedAccountEvent {
+            exchange: self.exchange,
+            kind: AccountEventKind::CorporateAction(action.clone()),
+        };
 
         let response = match self.corporate_action_refusal(id, instrument, kind) {
-            Some(response) => response,
+            Some(response) => {
+                if response == CorporateActionResponse::AlreadyApplied {
+                    events.push(announcement);
+                    self.report_orders_again(instrument, &mut events);
+                }
+                response
+            }
             None => {
                 let applied = match kind {
                     CorporateActionKind::StockSplit { ratio } => {
@@ -300,14 +330,16 @@ impl SimulatedVenue {
                             Some(SplitAdjustmentKind::Standard) => OptionSplit::Restate,
                             _ => OptionSplit::RefuseIfHeld,
                         };
-                        self.plan_split(instrument, *ratio, policy, options)
+                        self.plan_split(instrument, *ratio, *policy, options)
                             .map(|plan| {
+                                events.push(announcement);
                                 self.record_split(id, instrument, *ratio, &plan);
                                 self.commit_split(instrument, plan, time_exchange, &mut events);
                             })
                     }
                     CorporateActionKind::UndoStockSplit { id: undone } => {
                         self.plan_split_undo(instrument, undone).map(|plan| {
+                            events.push(announcement);
                             self.commit_split_undo(id, instrument, plan, time_exchange, &mut events)
                         })
                     }
@@ -368,6 +400,29 @@ impl SimulatedVenue {
             return refuse(CorporateActionRefusal::AmbiguousSplitTarget);
         }
         None
+    }
+
+    /// Pushes a report of each open order on `instrument` and on each option on it onto `events`,
+    /// by client order id.
+    fn report_orders_again(
+        &self,
+        instrument: &InstrumentNameExchange,
+        events: &mut Vec<UnindexedAccountEvent>,
+    ) {
+        let options = self.options_on(instrument);
+        let mut orders = self
+            .account
+            .orders_open()
+            .filter(|order| {
+                let listed = &order.key.instrument;
+                listed == instrument || options.binary_search(&listed).is_ok()
+            })
+            .collect::<Vec<_>>();
+        orders.sort_unstable_by(|a, b| a.key.cid.cmp(&b.key.cid));
+        events.extend(orders.into_iter().map(|order| {
+            let report = booked_report(order.clone().map_state(OrderState::active));
+            self.build_account_event(Snapshot(report))
+        }));
     }
 
     /// Refuses an action for `reason`, with a warning saying why.

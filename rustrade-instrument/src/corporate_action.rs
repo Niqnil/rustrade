@@ -265,7 +265,7 @@ impl CorporateActionKind {
 ///
 /// `#[non_exhaustive]`: a future broker rounding mode (e.g. net-then-round across lots) can be
 /// added without breaking downstream exhaustive matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum SplitRoundingPolicy {
     /// Whole-share brokers: round the scaled share count toward zero to a whole share. The

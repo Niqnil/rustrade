@@ -3,6 +3,7 @@ use crate::{
     balance::AssetBalance,
     borrow_capacity::BorrowCapacity,
     client::{BorrowCapacityClient, ExecutionClient, OptionExerciseClient, OrderStatusClient},
+    corporate_action::VenueCorporateAction,
     error::{
         ClientError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
         UnindexedClientError, UnindexedOrderError,
@@ -41,7 +42,6 @@ use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     calendar::{DailySession, SessionCalendar},
-    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::ExchangeId,
     instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange,
@@ -49,7 +49,6 @@ use rustrade_instrument::{
     },
 };
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -1470,10 +1469,10 @@ pub enum SplitAction {
     ///
     /// The limit price is divided by the ratio and rounded down to the instrument's tick size. The
     /// unfilled quantity is multiplied by the ratio and rounded down as the action's
-    /// [`SplitRoundingPolicy`] says, to a whole share under `Floor`, and then to the instrument's
-    /// quantity step. What has filled is multiplied by the ratio exactly. With no tick size or
-    /// step, the price or quantity is exact. An order whose price or unfilled quantity rounds to
-    /// zero is cancelled instead.
+    /// [`SplitRoundingPolicy`](rustrade_instrument::corporate_action::SplitRoundingPolicy) says, to
+    /// a whole share under `Floor`, and then to the instrument's quantity step. What has filled is
+    /// multiplied by the ratio exactly. With no tick size or step, the price or quantity is exact.
+    /// An order whose price or unfilled quantity rounds to zero is cancelled instead.
     Adjust,
 }
 
@@ -2051,27 +2050,22 @@ pub async fn request_checkpoint(
 }
 
 /// Asks the [`MockExchange`](crate::exchange::mock::MockExchange) that reads `request_tx` to apply
-/// the corporate action `id` of `kind` to `instrument`, rounding a share count it leaves
-/// fractional as `policy` says, with the request stamped `time_request`.
+/// `action`, with the request stamped `time_request`.
 ///
 /// The exchange applies it when the request reaches it, as
 /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::venue::SimulatedVenue::apply_corporate_action)
-/// says, sends what it caused on its account stream, and answers with what it did. It applies it
-/// whether or not this call is still awaited. `on_applied` is called as it applies it: see
-/// [`OnApplied`].
+/// says, sends it and what it caused on its account stream, and answers with what it did. It
+/// applies it whether or not this call is still awaited. `on_applied` is called as it applies it:
+/// see [`OnApplied`].
 ///
 /// # Errors
 /// [`ConnectivityError::ExchangeOffline`] for `mocked_exchange` when the exchange is not running:
 /// it never started, or it has stopped.
-#[allow(clippy::too_many_arguments)] // The channel, its exchange, and the request's own fields.
 pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
     time_request: Timestamp,
-    id: SmolStr,
-    instrument: InstrumentNameExchange,
-    kind: CorporateActionKind,
-    policy: SplitRoundingPolicy,
+    action: VenueCorporateAction<InstrumentNameExchange>,
     on_applied: Option<OnApplied>,
 ) -> Result<CorporateActionResponse, UnindexedClientError> {
     let offline =
@@ -2081,10 +2075,7 @@ pub async fn request_corporate_action(
         .send(MockExchangeRequest::corporate_action(
             time_request,
             response_tx,
-            id,
-            instrument,
-            kind,
-            policy,
+            action,
             on_applied,
         ))
         .map_err(|_| offline())?;

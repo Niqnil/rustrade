@@ -26,6 +26,7 @@ use crate::{
                 applied::{OrderAdopted, OrderNotAdopted, OrderReplaced},
                 in_flight_recorder::InFlightRequestRecorder,
                 manager::OrderManager,
+                split::SplitSource,
                 terms::{OrderTerms, OrderTermsChanged, OrderTermsDiverged},
             },
             position::{
@@ -51,6 +52,7 @@ use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind,
+    corporate_action::VenueCorporateAction,
     order::{Order, id::ClientOrderId},
     trade::{AssetFees, Trade, TradeId, TradeOrigin},
 };
@@ -248,7 +250,22 @@ where
             }
             EngineEvent::Account(account) => {
                 let output = self.update_from_account_stream(account);
-                ProcessAudit::with_account_update(event, output)
+                // The venue applied a corporate action: the engine applies it to its own state
+                // here, where the venue's stream puts it. As for one injected, below.
+                let action = match &output {
+                    UpdateFromAccountOutput::CorporateAction(action) => {
+                        Some(self.process_venue_corporate_action(action))
+                    }
+                    _ => None,
+                };
+                let mut audit = ProcessAudit::with_account_update(event, output);
+                if let Some(outputs) = action {
+                    for output in outputs {
+                        audit = audit.add_output(output);
+                    }
+                    generates_algo_orders = false;
+                }
+                audit
             }
             EngineEvent::Market(market) => {
                 let output = self.update_from_market_stream(market);
@@ -527,6 +544,12 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// [`Engine::attribute_cash_flow`] on each account event first, or a cash flow on the account as
     /// a whole stays on the account unless its `instrument` is already set, and comes back as
     /// [`CashFlowRouted::Account`] even when the strategy would have attributed it.
+    ///
+    /// A [`CorporateAction`](AccountEventKind::CorporateAction) a venue announces is returned as
+    /// [`UpdateFromAccountOutput::CorporateAction`], **not applied**.
+    /// [`Engine::process`](Processor::process) passes it to
+    /// [`Engine::process_venue_corporate_action`]. A caller passing events here directly does the
+    /// same, or the engine stays on the scale from before the split.
     pub fn update_from_account_stream(
         &mut self,
         event: &AccountStreamEvent,
@@ -558,6 +581,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                         self.state.position_checkpoints(event.exchange),
                         self.state.corporate_action_checkpoints(event.exchange),
                     )));
+                }
+                if let AccountEventKind::CorporateAction(action) = &event.kind {
+                    return UpdateFromAccountOutput::CorporateAction(action.clone());
                 }
                 let AccountEventKind::Snapshot(snapshot) = &event.kind else {
                     return if applied.is_empty() {
@@ -1004,6 +1030,35 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         outputs
     }
 
+    /// Applies a corporate action a venue announced on its account stream, as
+    /// [`process_corporate_action`](Self::process_corporate_action) applies one injected, and
+    /// returns the same outputs.
+    ///
+    /// It differs in what the venue has not answered yet: an order whose open is unanswered is not
+    /// rescaled, nor listed in the [`EngineOutput::OpenOrdersAtSplit`], and the new values of an
+    /// unanswered amend are kept as sent. A simulated run delivers the answers to what the venue
+    /// took before the action ahead of the announcement, so a request still unanswered reached the
+    /// venue after it, and is on the terms it was sent with there. In paper trading the answers
+    /// travel apart from the announcement: see "After a split" on
+    /// [`TrackedOrder`](crate::engine::state::order::TrackedOrder) for when they cross.
+    pub fn process_venue_corporate_action<OnTradingDisabled, OnDisconnect>(
+        &mut self,
+        action: &VenueCorporateAction,
+    ) -> Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>
+    where
+        Clock: EngineClock,
+        InstrumentData: InstrumentDataState,
+    {
+        self.apply_corporate_action(
+            SplitSource::Venue,
+            &action.id,
+            &action.instrument,
+            &action.kind,
+            action.policy,
+            action.effective_time,
+        )
+    }
+
     /// Processes a `CorporateAction` (stock split / reverse split) for the given instrument,
     /// adjusting **every** open position and returning the observable outputs to fold into the
     /// audit.
@@ -1114,6 +1169,24 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         Clock: EngineClock,
         InstrumentData: InstrumentDataState,
     {
+        self.apply_corporate_action(SplitSource::Injected, id, key, kind, policy, effective_time)
+    }
+
+    /// The steps of [`process_corporate_action`](Self::process_corporate_action), for an action
+    /// heard of from `source`.
+    fn apply_corporate_action<OnTradingDisabled, OnDisconnect>(
+        &mut self,
+        source: SplitSource,
+        id: &SmolStr,
+        key: &InstrumentIndex,
+        kind: &CorporateActionKind,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) -> Vec<EngineOutput<OnTradingDisabled, OnDisconnect>>
+    where
+        Clock: EngineClock,
+        InstrumentData: InstrumentDataState,
+    {
         let mut outputs = Vec::new();
         // Engine clock time for deterministic stamping. Not `effective_time`, which the clock may
         // already be past: a split can arrive late.
@@ -1193,7 +1266,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         let ratio = match kind {
             CorporateActionKind::StockSplit { ratio } => ratio,
             CorporateActionKind::UndoStockSplit { id: undone } => {
-                match split_target.prepare_split_undo(undone) {
+                match split_target.prepare_split_undo(undone, source) {
                     Ok(plan) => self.undo_split(id, key, plan, &mut outputs),
                     Err(reason) => {
                         warn!(
@@ -1261,6 +1334,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             policy,
             effective_time,
             adjust_options_in_place,
+            source,
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -1971,7 +2045,9 @@ pub enum EngineOutput<
 
     /// The orders an instrument tracked when a split was applied, with the terms the engine
     /// rescaled each to. Also those it put back when the split was undone: there, `pre_split` holds
-    /// the terms before the undoing and `post_split` those after it.
+    /// the terms before the undoing and `post_split` those after it. At a split a venue announced,
+    /// it leaves out an order whose open is unanswered, which is not rescaled: see
+    /// [`Engine::process_venue_corporate_action`].
     ///
     /// The engine rescales its **view** of each order exactly (quantity and filled quantity × the
     /// ratio, prices ÷ the ratio, no rounding) and takes the venue's next report of it whatever it
@@ -2611,6 +2687,11 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     /// actions. See
     /// [`EngineOutput::Checkpoint`].
     Checkpoint(Box<EngineCheckpoint>),
+
+    /// The venue announced a corporate action, which is **not yet applied**: pass it to
+    /// [`Engine::process_venue_corporate_action`], as [`Engine::process`](Processor::process) does.
+    /// It becomes no [`EngineOutput`] itself; that call returns them.
+    CorporateAction(VenueCorporateAction<InstrumentKey>),
 }
 
 /// Output produced by the [`Engine`] updating from an [`MarketStreamEvent`], used to construct

@@ -288,10 +288,6 @@ pub(crate) struct FoldSplit {
     /// option on it, as the action does not say whether its split adjusted them.
     adjusted: Vec<InstrumentIndex>,
     change: FoldChange,
-    /// The fills of those instruments the venue had made at the split and the `Engine` had not
-    /// been shown, by their number in the runner's queue. None for a paper venue, which does not
-    /// know them.
-    pub(crate) fills_undelivered: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -320,22 +316,11 @@ struct LastFoldSplit<State> {
     id: SmolStr,
     ratio: SplitRatio,
     effective_time: Timestamp,
-    /// See [`FoldSplit::fills_undelivered`].
-    fills_undelivered: Vec<u64>,
     /// Each fold restated, as it was before.
     before: Vec<(InstrumentIndex, State)>,
 }
 
 impl<State> FoldedSplits<State> {
-    /// The [`fills_undelivered`](FoldSplit::fills_undelivered) at the split of `instrument` under
-    /// `id`, or none if that is not the last split these folds were restated for.
-    pub(crate) fn fills_undelivered_at(&self, instrument: InstrumentIndex, id: &SmolStr) -> &[u64] {
-        self.last
-            .get(&instrument)
-            .filter(|split| split.id == *id)
-            .map_or(&[], |split| &split.fills_undelivered)
-    }
-
     /// Restates `market` for `split`, applied to `instrument` under `id`, unless it was already.
     ///
     /// An instrument with no event yet is told of a split too, as the `Engine` tells its state: a
@@ -371,7 +356,6 @@ impl<State> FoldedSplits<State> {
                     id: id.clone(),
                     ratio: *ratio,
                     effective_time: *effective_time,
-                    fills_undelivered: split.fills_undelivered.clone(),
                     before: split.adjusted.iter().map(restate).collect(),
                 };
                 self.last.insert(instrument, last);
@@ -435,11 +419,7 @@ impl FoldSplit {
             })
             .map(|(key, _)| key)
             .collect();
-        Some(Self {
-            adjusted,
-            change,
-            fills_undelivered: Vec::new(),
-        })
+        Some(Self { adjusted, change })
     }
 
     /// Whether the split restates the market of `instrument`.
@@ -1101,24 +1081,18 @@ mod tests {
         let mut market = FnvHashMap::from_iter([(key, Some(dec!(60)))]);
         let mut folded = FoldedSplits::default();
         let mut apply = |id: &str, kind| {
-            let mut split = FoldSplit::new(&listed, key, &kind, Timestamp::MIN).unwrap();
-            split.fills_undelivered = vec![7];
+            let split = FoldSplit::new(&listed, key, &kind, Timestamp::MIN).unwrap();
             folded.restate::<LastPrice>(key, &id.into(), &split, &mut market);
-            let waiting = |id: &str| folded.fills_undelivered_at(key, &id.into()).len();
-            (market[&key].unwrap(), waiting("a"), waiting("b"))
+            market[&key].unwrap()
         };
 
-        assert_eq!(apply("a", split(dec!(2))), (dec!(30), 1, 0));
-        assert_eq!(apply("a", split(dec!(2))), (dec!(30), 1, 0), "again");
-        assert_eq!(apply("b", split(dec!(3))), (dec!(10), 0, 1));
-        assert_eq!(apply("undo-a", undo("a")), (dec!(10), 0, 1), "not the last");
-        assert_eq!(apply("undo-b", undo("b")), (dec!(30), 0, 0));
-        assert_eq!(apply("undo-b-again", undo("b")), (dec!(30), 0, 0));
-        assert_eq!(
-            apply("b", split(dec!(3))),
-            (dec!(30), 0, 0),
-            "its id stays used"
-        );
+        assert_eq!(apply("a", split(dec!(2))), dec!(30));
+        assert_eq!(apply("a", split(dec!(2))), dec!(30), "again");
+        assert_eq!(apply("b", split(dec!(3))), dec!(10));
+        assert_eq!(apply("undo-a", undo("a")), dec!(10), "not the last");
+        assert_eq!(apply("undo-b", undo("b")), dec!(30));
+        assert_eq!(apply("undo-b-again", undo("b")), dec!(30));
+        assert_eq!(apply("b", split(dec!(3))), dec!(30), "its id stays used");
     }
 
     /// A kind without bars reports none, so a venue holding market orders for the next bar

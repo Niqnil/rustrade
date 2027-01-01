@@ -528,18 +528,13 @@ impl MockExchange {
             },
             MockExchangeRequestKind::CorporateAction {
                 response_tx,
-                id,
-                instrument,
-                kind,
-                policy,
+                action,
                 on_applied,
             } => {
-                // At the instant the request is booked, which the caller times as the action's
-                // effective instant: a time of its own could move the venue's clock past it.
+                // At the instant the request is booked, not the action's effective one, which the
+                // venue's clock may not have reached: applying it then would move the clock there.
                 let now = self.venue.time_exchange();
-                let outcome =
-                    self.venue
-                        .apply_corporate_action(&id, &instrument, &kind, policy, now);
+                let outcome = self.venue.apply_corporate_action(&action, now);
                 if outcome.response == CorporateActionResponse::Applied
                     && let Some(on_applied) = on_applied
                 {
@@ -2389,6 +2384,7 @@ mod tests {
     /// the instrument is observed again. A second send under the same id changes nothing.
     #[tokio::test(start_paused = true)]
     async fn a_paper_venue_applies_a_split_it_is_sent() {
+        use crate::corporate_action::VenueCorporateAction;
         use crate::{
             client::mock::request_corporate_action,
             order::state::{InactiveOrderState, OrderState},
@@ -2415,10 +2411,13 @@ mod tests {
                 request_tx,
                 EXCHANGE,
                 Timestamp::now(),
-                "split-1".into(),
-                instrument_name(),
-                split,
-                SplitRoundingPolicy::Fractional,
+                VenueCorporateAction::new(
+                    "split-1".into(),
+                    instrument_name(),
+                    split,
+                    SplitRoundingPolicy::Fractional,
+                    Timestamp::UNIX_EPOCH,
+                ),
                 None,
             )
             .await
@@ -2426,6 +2425,15 @@ mod tests {
 
         let answer = send(&paper.request_tx).await;
 
+        // First, and with the caller's instant rather than the one it was booked at.
+        let AccountEventKind::CorporateAction(action) = paper.next_event().await.kind else {
+            panic!("the venue announces the split before what it caused");
+        };
+        assert_eq!(
+            (action.id.as_str(), &action.instrument),
+            ("split-1", &instrument_name())
+        );
+        assert_eq!(action.effective_time, Timestamp::UNIX_EPOCH);
         let AccountEventKind::BalanceSnapshot(released) = paper.next_event().await.kind else {
             panic!("the cancel releases the hold first");
         };
@@ -2450,6 +2458,7 @@ mod tests {
     /// the answer, and not at all for one the venue does not apply.
     #[tokio::test(start_paused = true)]
     async fn a_corporate_action_s_hook_is_called_as_the_venue_applies_it() {
+        use crate::corporate_action::VenueCorporateAction;
         use crate::exchange::mock::request::OnApplied;
         use rustrade_instrument::corporate_action::{
             CorporateActionKind, SplitRatio, SplitRoundingPolicy,
@@ -2470,12 +2479,15 @@ mod tests {
                 .send(MockExchangeRequest::corporate_action(
                     paper.start,
                     response_tx,
-                    "split".into(),
-                    instrument_name(),
-                    CorporateActionKind::StockSplit {
-                        ratio: SplitRatio::new(d("2")).unwrap(),
-                    },
-                    SplitRoundingPolicy::Fractional,
+                    VenueCorporateAction::new(
+                        "split".into(),
+                        instrument_name(),
+                        CorporateActionKind::StockSplit {
+                            ratio: SplitRatio::new(d("2")).unwrap(),
+                        },
+                        SplitRoundingPolicy::Fractional,
+                        paper.start,
+                    ),
                     Some(OnApplied::new(move || {
                         let _ = called_tx.send(sent.elapsed().as_millis());
                     })),

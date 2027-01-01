@@ -680,7 +680,8 @@ fn a_split_overnight_is_not_a_purchase() {
     fills(&mut venue, spy_name(), Side::Buy, "200");
     let _ = venue.advance_time(at("2023-11-15T20:50:00Z"));
     let _ = set(&mut venue, spy_name(), "90", "2023-11-15T20:55:00Z");
-    let split = venue.apply_corporate_action(
+    let split = apply_action(
+        &mut venue,
         "split",
         &spy_name(),
         &CorporateActionKind::StockSplit {
@@ -711,7 +712,8 @@ fn a_split_undone_overnight_is_not_a_purchase() {
             CorporateActionKind::UndoStockSplit { id: "wrong".into() },
         ),
     ] {
-        let applied = venue.apply_corporate_action(
+        let applied = apply_action(
+            &mut venue,
             id,
             &spy_name(),
             &kind,

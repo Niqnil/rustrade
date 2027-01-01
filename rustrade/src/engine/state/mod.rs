@@ -482,6 +482,10 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
     /// Updates the internal state from an `AccountEvent`.
     ///
+    /// Not from an [`AccountEventKind::CorporateAction`], which changes nothing here: the `Engine`
+    /// applies it, with
+    /// [`Engine::process_venue_corporate_action`](crate::engine::Engine::process_venue_corporate_action).
+    ///
     /// Returns what the event did: to positions, each fill booked, the
     /// [`PositionExited`](position::PositionExited) its fills closed and each reduce-only fill cut
     /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade));
@@ -814,7 +818,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 AccountEventApplied::default()
             }
             // Changes no state. That includes `OrderDeadline`: the engine acts on it after the
-            // update, in `Engine::process`, because only the engine sends the cancel.
+            // update, in `Engine::process`, because only the engine sends the cancel. And
+            // `CorporateAction`, which it applies there too, as it does one injected.
             _ => AccountEventApplied::default(),
         };
 

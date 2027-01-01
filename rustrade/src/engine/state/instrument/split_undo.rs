@@ -20,7 +20,7 @@ use crate::engine::{
         instrument::{
             InstrumentState, InstrumentStates, SplitEligibleTarget, data::InstrumentDataState,
         },
-        order::split::{OrderBeforeSplit, PreparedOrdersSplit},
+        order::split::{OrderBeforeSplit, PreparedOrdersSplit, SplitSource},
         position::{Position, PreparedSplit, SplitError},
     },
 };
@@ -85,6 +85,7 @@ impl<InstrumentData> LastSplit<InstrumentData> {
         effective_time: Timestamp,
         state: &InstrumentState<InstrumentData>,
         positions: &[(PositionId, PreparedSplit)],
+        source: SplitSource,
     ) -> Self
     where
         InstrumentData: Clone,
@@ -118,7 +119,7 @@ impl<InstrumentData> LastSplit<InstrumentData> {
                 _ => None,
             },
             positions: positions.iter().map(held).collect(),
-            orders: state.orders.before_split(),
+            orders: state.orders.before_split(source),
             data: Some(state.data.clone()),
         }
     }
@@ -202,6 +203,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
     pub(crate) fn prepare_split_undo(
         &self,
         undone: &SmolStr,
+        source: SplitSource,
     ) -> Result<SplitUndoPlan, UnsupportedCorporateActionReason> {
         let equity = self.target;
         if !equity.corporate_actions_processed.contains(undone) {
@@ -219,7 +221,7 @@ impl<InstrumentData> SplitEligibleTarget<'_, InstrumentData> {
         });
         let legs = std::iter::once(equity)
             .chain(options)
-            .map(|state| undo_leg(state, undoable(state, undone)?))
+            .map(|state| undo_leg(state, undoable(state, undone)?, source))
             .collect::<Result<_, _>>()?;
         Ok(SplitUndoPlan {
             undone: undone.clone(),
@@ -251,10 +253,11 @@ fn undoable<'a, InstrumentData>(
 fn undo_leg<InstrumentData>(
     state: &InstrumentState<InstrumentData>,
     last: &LastSplit<InstrumentData>,
+    source: SplitSource,
 ) -> Result<SplitUndoLeg, UnsupportedCorporateActionReason> {
     let orders = state
         .orders
-        .prepare_split_undo(last.ratio, &last.orders)
+        .prepare_split_undo(last.ratio, &last.orders, source)
         .map_err(|SplitError::Overflow| UnsupportedCorporateActionReason::ArithmeticOverflow)?;
     let restored = |before: &HeldThroughSplit| {
         let prepared = PreparedSplit::restoring(

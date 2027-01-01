@@ -407,7 +407,7 @@ where
 /// Events from [`BacktestArgsConstant::aux_events`] (corporate actions, contract expiries, commands)
 /// are **pre-merged** with the market stream into one time-ordered stream before the engine, so each
 /// is processed at the correct point in simulated time. An aux event sharing a timestamp with a
-/// market event is ordered **first** (so e.g. a split applies before same-instant fills), and the
+/// market event is ordered **first** (so e.g. a split reaches the venue before that event), and the
 /// engine clock is seeded from `min(first_market_event, first_aux_event)` — an aux event scheduled
 /// before the first market tick still orders and stamps correctly. The merge/tie-break/seed logic is
 /// unit-tested in `backtest::tests`.
@@ -438,8 +438,7 @@ where
 ///
 /// Returns [`RustradeError::CorporateActionRefused`] when a simulated venue refuses a split the
 /// engine would have applied, such as a reverse split while the account holds an option on the
-/// equity, or would undo a split the engine will not because it was shown a fill since. The two
-/// would go on with different share counts, so there is no result.
+/// equity. The two would go on with different share counts, so there is no result.
 ///
 /// Returns [`RustradeError::VenueFeed`] when a [venue feed](BacktestArgsConstant::with_venue_feed)
 /// is not in time order, when none of it reached a venue, or when the market data has a bar with no
@@ -834,8 +833,8 @@ where
 /// - `aux` MUST be sorted ascending by [`Timed::time`] (the [`AuxEventSource`] obligation); the
 ///   market stream is assumed time-sorted by `time_exchange`.
 /// - Aux events win ties (`aux.time <= market.time`), so an injected event at the same instant as a
-///   market event is processed first — e.g. a stock split adjusts positions before any fill stamped
-///   at that instant.
+///   market event is processed first — e.g. a stock split reaches the venue before a price at the
+///   new scale does.
 /// - Between two **aux** events at the same instant, ordering follows their original
 ///   [`AuxEventSource`] order: the aux side is consumed as a stable, in-order iterator and the merge
 ///   never reorders equal-time aux events. Inject aux events already in the order you want ties

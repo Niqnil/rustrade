@@ -9,14 +9,14 @@ use std::sync::Arc;
 /// Source of auxiliary (non-market) [`EngineEvent`]s to interleave with the market-event replay
 /// during a backtest, in simulated-time order.
 ///
-/// The backtest harness pre-merges these events with the market stream into a single
-/// time-ordered [`Stream`](futures::Stream) **before** the engine channel, so an injected
+/// The backtest harness pre-merges these events with the market stream into a single time-ordered
+/// [`Stream`](futures::Stream) **before** the engine channel, so an injected
 /// [`EngineEvent::CorporateAction`] (or [`EngineEvent::ContractExpiry`]) is processed at exactly
 /// the right point in the timeline. Live trading injects the same events directly via
-/// `System.feed_tx`; this trait is the backtest equivalent. A backtest also hands each
-/// [`EngineEvent::CorporateAction`] to the simulated venues that list its instrument, as a live
-/// venue applies the action itself: see [`SimRunner`](crate::execution::sim::SimRunner)'s
-/// `# A corporate action reaches the venues too`.
+/// `System.feed_tx`; this trait is the backtest equivalent. A backtest hands each
+/// [`EngineEvent::CorporateAction`] to the simulated venue that lists its instrument, and the
+/// engine hears of it from that venue, after the venue's latency: see
+/// [`SimRunner`](crate::execution::sim::SimRunner)'s `# A corporate action reaches the venues too`.
 ///
 /// The default implementation, [`NoAuxEvents`], yields nothing — existing backtests opt out at
 /// negligible per-event overhead.

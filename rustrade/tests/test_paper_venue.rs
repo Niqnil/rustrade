@@ -50,9 +50,10 @@ use rustrade_data::{
     subscription::{book::OrderBookL1, candle::Candle, trade::PublicTrade},
 };
 use rustrade_execution::{
-    AccountEventKind, AccountSnapshot,
+    AccountEvent, AccountEventKind, AccountSnapshot,
     balance::{AssetBalance, Balance},
-    client::mock::MockExecutionConfig,
+    client::mock::{MockExecutionConfig, SplitConfig},
+    corporate_action::VenueCorporateAction,
     error::{ApiError, ClientError, ConnectivityError, UnindexedClientError},
     exchange::mock::{CorporateActionResponse, SimulatedVenue},
     fee::{FeeModelConfig, PercentageFeeModel},
@@ -894,6 +895,10 @@ async fn both_halves_restored_after_a_split_agree_on_it() {
         policy: SplitRoundingPolicy::Floor,
         effective_time: at(1),
     };
+    let venue_action = |id: &str, kind: &CorporateActionKind| {
+        let policy = SplitRoundingPolicy::Floor;
+        VenueCorporateAction::new(id.into(), btc_name.clone(), kind.clone(), policy, at(1))
+    };
     let split = CorporateActionKind::StockSplit {
         ratio: SplitRatio::new(dec!(3)).unwrap(),
     };
@@ -928,8 +933,7 @@ async fn both_halves_restored_after_a_split_agree_on_it() {
     let seed = PositionSeed::new(name, Side::Buy, dec!(10), dec!(100), start());
     let mut engine = system(PaperOptions::default(), vec![seed]);
     let mut venue = SimulatedVenue::new_market_driven(&config(), venue_instruments());
-    let policy = SplitRoundingPolicy::Floor;
-    let applied = venue.apply_corporate_action("wrong", &btc_name, &split, policy, at(1));
+    let applied = venue.apply_corporate_action(&venue_action("wrong", &split), at(1));
     assert_eq!(applied.response, CorporateActionResponse::Applied);
     engine.process(action("wrong", &split));
     let after_split = (dec!(30), strike / dec!(3));
@@ -949,17 +953,151 @@ async fn both_halves_restored_after_a_split_agree_on_it() {
     assert_eq!(engine_holds(&engine.state), after_split);
     assert_eq!(venue_holds(&venue), after_split);
 
-    let again = venue.apply_corporate_action("wrong", &btc_name, &split, policy, at(2));
+    let again = venue.apply_corporate_action(&venue_action("wrong", &split), at(2));
     assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
     engine.process(action("wrong", &split));
     assert_eq!(engine_holds(&engine.state), after_split);
     assert_eq!(venue_holds(&venue), after_split);
 
-    let undone = venue.apply_corporate_action("undo", &btc_name, &undo, policy, at(3));
+    let undone = venue.apply_corporate_action(&venue_action("undo", &undo), at(3));
     assert_eq!(undone.response, CorporateActionResponse::Applied);
     engine.process(action("undo", &undo));
     assert_eq!(engine_holds(&engine.state), (dec!(10), strike));
     assert_eq!(venue_holds(&venue), (dec!(10), strike));
+}
+
+/// The caller gives a split to the paper venue alone. The engine applies it from the venue's
+/// stream, between the fill and order from before it and the order the venue adjusted for it, so it
+/// holds what the venue does. Fed to the engine as well, after the answer, it changes nothing.
+/// Given to the venue again, it is announced again, for an engine whose stream lost it.
+#[tokio::test(start_paused = true)]
+async fn an_engine_applies_a_split_from_the_paper_venue_s_stream() {
+    type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
+    const BTC: InstrumentIndex = InstrumentIndex(0);
+    let instruments = instruments();
+    let engine = || {
+        let (_market_tx, market_rx) = futures::channel::mpsc::unbounded::<
+            reconnect::Event<ExchangeId, MarketEvent<InstrumentIndex, DataKind>>,
+        >();
+        let (tap, feed) = PaperMarketFeed::tap(market_rx);
+        SystemBuilder::new(SystemArgs::new(
+            &instruments,
+            vec![],
+            TokioClock::starting_at(start()),
+            DefaultStrategy::<State>::default(),
+            DefaultRiskManager::<State>::default(),
+            tap,
+            DefaultGlobalData,
+            |_| DefaultInstrumentMarketData::default(),
+        ))
+        .paper_venue(config(), PaperOptions::default(), &feed)
+        .build::<EngineEvent, _>()
+        .unwrap()
+        .engine
+    };
+    let account = |event: &AccountEvent| {
+        EngineEvent::<DataKind>::Account(reconnect::Event::Item(event.clone()))
+    };
+    // The shares held, and the resting order's price and quantity.
+    let holds = |state: &State| {
+        let held = state.instruments.instrument_index(&BTC);
+        let shares = held.position.positions.values().next().unwrap();
+        let resting = held.orders.0.get(&ClientOrderId::new("resting"));
+        let resting = resting.map(|order| (order.order.price, order.order.quantity));
+        (shares.quantity_abs, resting)
+    };
+
+    let anchor = tokio::time::Instant::now();
+    let until = |offset_ms| tokio::time::sleep_until(anchor + Duration::from_millis(offset_ms));
+    let adjusting = config().with_split(SplitConfig::ADJUST_FORWARD);
+    let (build, venue, market_tx) = paper_build(&instruments, adjusting);
+    let mut execution = build.init().await.unwrap();
+    let execution_tx = execution
+        .execution_txs
+        .find(&ExchangeIndex(0))
+        .unwrap()
+        .clone();
+    until(1_000).await;
+    market_tx
+        .unbounded_send(reconnect::Event::Item(trade_event(1_000, dec!(100))))
+        .unwrap();
+    until(1_500).await;
+    let orders = [
+        ("resting", limit(Side::Buy, dec!(10), dec!(95), gtc())),
+        ("filled", market(Side::Buy, dec!(2))),
+    ];
+    for (cid, state) in orders {
+        execution_tx
+            .send(ExecutionRequest::Open(OrderEvent {
+                key: OrderKey {
+                    exchange: ExchangeIndex(0),
+                    instrument: BTC,
+                    strategy: StrategyId::new("paper"),
+                    cid: ClientOrderId::new(cid),
+                },
+                state,
+            }))
+            .unwrap();
+    }
+    until(3_000).await;
+    let split = CorporateActionKind::StockSplit {
+        ratio: SplitRatio::new(dec!(2)).unwrap(),
+    };
+    let give = || {
+        venue.apply_corporate_action(
+            "split".into(),
+            instruments.instruments()[BTC.0].value.name_exchange.clone(),
+            split.clone(),
+            SplitRoundingPolicy::Floor,
+            at(3_000),
+        )
+    };
+    assert_eq!(give().await.unwrap(), CorporateActionResponse::Applied);
+    until(4_000).await;
+    let stream = delivered(&mut execution);
+    let is_split =
+        |event: &AccountEvent| matches!(event.kind, AccountEventKind::CorporateAction(_));
+    assert_eq!(stream.iter().filter(|event| is_split(event)).count(), 1);
+
+    let mut told = engine();
+    for event in &stream {
+        if is_split(event) {
+            assert_eq!(
+                holds(&told.state),
+                (dec!(2), Some((Some(dec!(95)), dec!(10))))
+            );
+        }
+        told.process(account(event));
+    }
+    let after = (dec!(4), Some((Some(dec!(47.5)), dec!(20))));
+    assert_eq!(holds(&told.state), after);
+    told.process(EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: BTC,
+        kind: split.clone(),
+        policy: SplitRoundingPolicy::Floor,
+        effective_time: at(3_000),
+    });
+    assert_eq!(holds(&told.state), after);
+
+    let mut untold = engine();
+    for event in stream.iter().filter(|event| !is_split(event)) {
+        untold.process(account(event));
+    }
+    assert_eq!(holds(&untold.state).0, dec!(2));
+    assert_eq!(
+        give().await.unwrap(),
+        CorporateActionResponse::AlreadyApplied
+    );
+    until(5_000).await;
+    let again = delivered(&mut execution);
+    // It has the order as the venue adjusted it, rescales that too, and is told it once more.
+    assert_eq!(holds(&untold.state).1, after.1);
+    assert!(is_split(&again[0]), "{again:#?}");
+    for event in &again {
+        untold.process(account(event));
+    }
+    assert_eq!(holds(&untold.state), after);
 }
 
 /// A checkpoint of another exchange, or whose halves hold different positions, fails the build.

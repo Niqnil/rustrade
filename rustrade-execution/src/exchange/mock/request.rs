@@ -2,6 +2,7 @@ use crate::{
     UnindexedAccountSnapshot,
     balance::AssetBalance,
     borrow_capacity::BorrowCapacity,
+    corporate_action::VenueCorporateAction,
     error::{UnindexedApiError, UnindexedOrderError},
     exchange::mock::{CorporateActionResponse, ExternalChange},
     exercise::{ExerciseAck, ExerciseInstruction},
@@ -18,13 +19,9 @@ use crate::{
 };
 use jiff::Timestamp;
 use rustrade_instrument::{
-    Side,
-    asset::name::AssetNameExchange,
-    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
-    exchange::ExchangeId,
+    Side, asset::name::AssetNameExchange, exchange::ExchangeId,
     instrument::name::InstrumentNameExchange,
 };
-use smol_str::SmolStr;
 use tokio::sync::oneshot;
 
 /// What to do as a venue applies a corporate action, on the driver's own task: before the driver
@@ -233,27 +230,20 @@ impl MockExchangeRequest {
         )
     }
 
-    /// A request to apply the corporate action `id` of `kind` to `instrument`, rounding as
-    /// `policy` says: see [`MockExchangeRequestKind::CorporateAction`]. What it causes goes to the
-    /// account stream; `response_tx` hears what the venue did with it, and `on_applied` is called
-    /// as the venue applies it: see [`OnApplied`].
+    /// A request to apply `action`: see [`MockExchangeRequestKind::CorporateAction`]. What it
+    /// causes goes to the account stream; `response_tx` hears what the venue did with it, and
+    /// `on_applied` is called as the venue applies it: see [`OnApplied`].
     pub fn corporate_action(
         time_request: Timestamp,
         response_tx: oneshot::Sender<CorporateActionResponse>,
-        id: SmolStr,
-        instrument: InstrumentNameExchange,
-        kind: CorporateActionKind,
-        policy: SplitRoundingPolicy,
+        action: VenueCorporateAction<InstrumentNameExchange>,
         on_applied: Option<OnApplied>,
     ) -> Self {
         Self::new(
             time_request,
             MockExchangeRequestKind::CorporateAction {
                 response_tx,
-                id,
-                instrument,
-                kind,
-                policy,
+                action,
                 on_applied,
             },
         )
@@ -355,18 +345,14 @@ pub enum MockExchangeRequestKind {
         cid: ClientOrderId,
         change: ExternalChange,
     },
-    /// Apply the corporate action `id` of `kind` to `instrument`, as the venue that lists it would,
-    /// at the instant the driver books the request: see
+    /// Apply `action`, as the venue that lists its instrument would, at the instant the driver
+    /// books the request: see
     /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::SimulatedVenue::apply_corporate_action).
-    /// So send it when the action takes effect. What it causes goes to the account stream, ahead
-    /// of the answer.
+    /// So send it when the action takes effect. The action and what it causes go to the account
+    /// stream, ahead of the answer.
     CorporateAction {
         response_tx: oneshot::Sender<CorporateActionResponse>,
-        id: SmolStr,
-        instrument: InstrumentNameExchange,
-        kind: CorporateActionKind,
-        /// How the broker rounds a share count the action leaves fractional.
-        policy: SplitRoundingPolicy,
+        action: VenueCorporateAction<InstrumentNameExchange>,
         /// Called as the venue applies the action, or never if it does not.
         on_applied: Option<OnApplied>,
     },

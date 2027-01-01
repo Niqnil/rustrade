@@ -267,12 +267,23 @@ pub enum EngineEvent<
     ///   [`UnknownInstrument`](engine::UnsupportedCorporateActionReason::UnknownInstrument); a valid
     ///   key for the wrong instrument cannot be detected.
     /// - Supply the `policy` (matching the broker's rounding behaviour) and a resolved
-    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at the
-    ///   old scale: a backtest applies the action before a market event at the same instant, so a
-    ///   bar closing then or later would put its old price on the split position. Some providers'
-    ///   daily bars close well into the next day: see that function's "When to override".
+    ///   `effective_time` (see [`split_event_instant`]). It must come after every observation at
+    ///   the old scale: a backtest gives the venue the action before a market event at the same
+    ///   instant, and the engine a `from_venue` leg later, so a bar closing then or later at the
+    ///   old scale would put its old price on the split position. Some providers' daily bars close
+    ///   well into the next day: see that function's "When to override".
     /// - **Inject once**, after the broker has applied the action, before processing new fills on
     ///   the post-split scale.
+    /// - **Not for a simulated venue's instrument in paper trading.** That venue announces an
+    ///   action it applies on its account stream, as an
+    ///   [`AccountEventKind::CorporateAction`](rustrade_execution::AccountEventKind::CorporateAction),
+    ///   and the engine handles that as it does this event, except for an open or amend the venue
+    ///   has not answered: see
+    ///   [`Engine::process_venue_corporate_action`](engine::Engine::process_venue_corporate_action)
+    ///   and
+    ///   [`PaperVenue::apply_corporate_action`](execution::paper::PaperVenue::apply_corporate_action).
+    ///   In a backtest the event goes in the source all the same, and the runner passes it to the
+    ///   venue.
     /// - Correct a split applied by mistake as `# Correcting a split` below says, not with a second
     ///   split of `1 / ratio`.
     /// - Do **not** inject a `ratio == 1` no-op "split". It is a non-event, yet it is not silent: it

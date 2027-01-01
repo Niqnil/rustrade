@@ -62,6 +62,7 @@ use rustrade_execution::{
     balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate, MarginDetails},
     cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, VenueLatency},
+    corporate_action::VenueCorporateAction,
     fee::{FeeModelConfig, PercentageFeeModel},
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
     order::{
@@ -1614,35 +1615,46 @@ fn a_hedge_is_the_sum_of_its_positions() {
     );
 }
 
-/// The split changes the quantity and leaves the PnL as it was, and the next bar is on the new scale.
+/// The split changes the quantity and leaves the PnL as it was, and the next bar is on the new
+/// scale. The same for one the venue announces.
 #[test]
 fn a_split_changes_the_quantity_at_its_own_instant() {
-    let mut engine = seeded(BTC, dec!(10));
-    engine.process(EngineEvent::Market(market((1, BTC, dec!(102)))));
-    engine.process(EngineEvent::CorporateAction {
+    let kind = CorporateActionKind::StockSplit {
+        ratio: SplitRatio::new(dec!(2)).unwrap(),
+    };
+    let (instrument, policy) = (InstrumentIndex::new(BTC), SplitRoundingPolicy::Fractional);
+    let action = VenueCorporateAction::new("split".into(), instrument, kind.clone(), policy, at(2));
+    let injected = EngineEvent::CorporateAction {
         id: "split".into(),
-        instrument: InstrumentIndex::new(BTC),
-        kind: CorporateActionKind::StockSplit {
-            ratio: SplitRatio::new(dec!(2)).unwrap(),
-        },
-        policy: SplitRoundingPolicy::Fractional,
+        instrument,
+        kind,
+        policy,
         effective_time: at(2),
-    });
-    engine.process(EngineEvent::Market(market((3, BTC, dec!(52)))));
-    let (_, recording) = engine.finish();
-    let samples = of(&recording, BTC);
-    assert_eq!(
-        samples
-            .iter()
-            .skip(1)
-            .map(|s| (s.time, s.quantity, s.net.close))
-            .collect::<Vec<_>>(),
-        [
-            (at(1), dec!(10), dec!(20)),
-            (at(2), dec!(20), dec!(20)),
-            (at(3), dec!(20), dec!(40)),
-        ]
-    );
+    };
+    let announced = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::CorporateAction(action),
+    }));
+    for split in [injected, announced] {
+        let mut engine = seeded(BTC, dec!(10));
+        engine.process(EngineEvent::Market(market((1, BTC, dec!(102)))));
+        engine.process(split);
+        engine.process(EngineEvent::Market(market((3, BTC, dec!(52)))));
+        let (_, recording) = engine.finish();
+        let samples = of(&recording, BTC);
+        assert_eq!(
+            samples
+                .iter()
+                .skip(1)
+                .map(|s| (s.time, s.quantity, s.net.close))
+                .collect::<Vec<_>>(),
+            [
+                (at(1), dec!(10), dec!(20)),
+                (at(2), dec!(20), dec!(20)),
+                (at(3), dec!(20), dec!(40)),
+            ]
+        );
+    }
 }
 
 /// Driving the runner directly records what `backtest` does.
