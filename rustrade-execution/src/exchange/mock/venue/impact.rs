@@ -1,0 +1,910 @@
+//! What a taker pays for its share of recent volume, and the most of it that fills: the
+//! measurements behind [`MarketImpactConfig`], and the price and quantity they give.
+
+use super::{SimulatedVenue, Throttled, same_timeframe};
+use crate::{
+    impact::MarketImpactConfig,
+    market::{MarketBar, MarketObservation},
+    slippage::RATE_DECIMAL_PLACES,
+};
+use fnv::{FnvHashMap, FnvHashSet};
+use jiff::Timestamp;
+use rust_decimal::{
+    Decimal,
+    prelude::{FromPrimitive, ToPrimitive},
+};
+use rustrade_instrument::{Side, instrument::name::InstrumentNameExchange};
+use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, fmt, time::Duration};
+use tracing::warn;
+
+/// How many steps a window moves in. Enough that the volatility of a full window is good to about
+/// a twentieth, and few enough that the bounce between bid and ask, which adds to every step's
+/// move, does not swamp it.
+const STEPS: u32 = 240;
+
+/// A full window of fewer steps than this has too few moves for a good volatility.
+const FEW_STEPS: usize = 20;
+
+/// The fewest steps a window holds: one move says nothing of how moves vary.
+const MIN_STEPS: usize = 2;
+
+/// The decimal places volumes are kept to, more than any venue's quantity step has. Rounded so that
+/// the totals, kept by adding what enters and subtracting what leaves, stay exact.
+const VOLUME_PLACES: u32 = 12;
+
+/// The decimal places a step's move and its square are kept to, for the same reason.
+const MOVE_PLACES: u32 = 18;
+
+/// The highest cost charged, as a fraction of the price: a million times it. Only there so that no
+/// measured volatility makes a price overflow.
+const MAX_COST: f64 = 1e6;
+
+/// A venue's [`MarketImpactConfig`], with what it has measured of each instrument.
+#[derive(Debug, Clone)]
+pub(super) struct Impact {
+    config: MarketImpactConfig,
+    /// The trading time of one step: a [`STEPS`]th of the window.
+    step: Duration,
+    windows: FnvHashMap<InstrumentNameExchange, ImpactWindow>,
+    /// Why the last observation of an instrument that could not be counted could not. Said in the
+    /// rejections, and not part of a snapshot.
+    uncounted: FnvHashMap<InstrumentNameExchange, Uncounted>,
+    /// The instruments whose full window has been warned of as holding few steps. Not part of a
+    /// snapshot.
+    warned_few: FnvHashSet<InstrumentNameExchange>,
+    /// How many of the venue's own trades paid no impact because their window was not full. What
+    /// its warning is rate-limited by. Not part of a snapshot.
+    unmeasured: Throttled,
+}
+
+/// What a bar or a trade lacks that the window needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Uncounted {
+    BarWithoutPeriod,
+    BarWithoutVolume,
+    TradeWithoutSize,
+}
+
+impl fmt::Display for Uncounted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BarWithoutPeriod => "a bar that states no period",
+            Self::BarWithoutVolume => "a bar that states no volume",
+            Self::TradeWithoutSize => "a trade that states no size",
+        })
+    }
+}
+
+/// What a full window measured of an instrument, as of now.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    /// Above zero.
+    volume: Decimal,
+    volatility: f64,
+    taken: Taken,
+}
+
+/// What this account's takers took, by the side they traded.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+struct Taken {
+    bought: Decimal,
+    sold: Decimal,
+}
+
+impl Taken {
+    fn on(&self, side: Side) -> Decimal {
+        match side {
+            Side::Buy => self.bought,
+            Side::Sell => self.sold,
+        }
+    }
+
+    fn add(&mut self, side: Side, quantity: Decimal) {
+        let taken = match side {
+            Side::Buy => &mut self.bought,
+            Side::Sell => &mut self.sold,
+        };
+        *taken = taken.saturating_add(quantity);
+    }
+}
+
+impl Impact {
+    pub(super) fn new(config: MarketImpactConfig) -> Self {
+        Self {
+            config,
+            step: (config.window() / STEPS).max(Duration::from_nanos(1)),
+            windows: FnvHashMap::default(),
+            uncounted: FnvHashMap::default(),
+            warned_few: FnvHashSet::default(),
+            unmeasured: Throttled::default(),
+        }
+    }
+
+    pub(super) fn windows(&self) -> &FnvHashMap<InstrumentNameExchange, ImpactWindow> {
+        &self.windows
+    }
+
+    /// Takes up the windows a snapshot holds.
+    pub(super) fn restore(&mut self, windows: Vec<(InstrumentNameExchange, ImpactWindow)>) {
+        self.windows = windows.into_iter().collect();
+    }
+
+    /// Puts `window`, restated by a split, in place of `instrument`'s.
+    pub(super) fn replace(&mut self, instrument: &InstrumentNameExchange, window: ImpactWindow) {
+        self.windows.insert(instrument.clone(), window);
+    }
+
+    /// Takes back a split of `ratio` from `instrument`'s window.
+    pub(super) fn undo_split(&mut self, instrument: &InstrumentNameExchange, ratio: Decimal) {
+        if let Some(window) = self.windows.get_mut(instrument) {
+            window.undo_split(ratio);
+        }
+    }
+
+    /// Counts what `observation` of `instrument` says traded, if it is a bar or a trade. Its market
+    /// was at `as_of`, and its bar, if any, began at `began`, which is `None` for a bar that does
+    /// not say.
+    fn observe(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        observation: &MarketObservation,
+        began: Option<Timestamp>,
+        as_of: Timestamp,
+    ) {
+        let traded = match (observation.bar, observation.trade) {
+            (Some(bar), _) => Traded::of_bar(bar, began, as_of),
+            (None, Some(trade)) => match trade.size.filter(|size| *size > Decimal::ZERO) {
+                Some(size) => Ok(Traded::Trade {
+                    price: trade.price,
+                    size,
+                }),
+                None => Err(Uncounted::TradeWithoutSize),
+            },
+            (None, None) => return,
+        };
+        let traded = match traded {
+            Ok(traded) => traded,
+            Err(reason) => {
+                // Looked up before it is entered, so the name is cloned only the first time.
+                match self.uncounted.get_mut(instrument) {
+                    Some(last) => *last = reason,
+                    None => {
+                        self.uncounted.insert(instrument.clone(), reason);
+                    }
+                }
+                return;
+            }
+        };
+        if !self.windows.contains_key(instrument) {
+            self.windows
+                .insert(instrument.clone(), ImpactWindow::default());
+        }
+        let Some(window) = self.windows.get_mut(instrument) else {
+            unreachable!("entered above");
+        };
+        let length = self.config.window();
+        window.record(traded, as_of, self.step, length);
+
+        let steps = window.steps.len();
+        if steps < FEW_STEPS && window.is_full(length) && !self.warned_few.contains(instrument) {
+            self.warned_few.insert(instrument.clone());
+            warn!(
+                instrument = %instrument,
+                window = ?length,
+                steps,
+                "SimulatedVenue measures market impact over a window that is full with only \
+                 {steps} steps of data, too few for a good volatility: lengthen \
+                 MarketImpactConfig's window, or feed finer data. Warned once an instrument"
+            );
+        }
+    }
+
+    /// What `instrument`'s full window measures, or why it measures nothing.
+    fn measure(&self, instrument: &InstrumentNameExchange) -> Result<Measured, String> {
+        let length = self.config.window();
+        let window = self.windows.get(instrument);
+        if let Some(window) = window.filter(|window| window.is_full(length)) {
+            if window.volume <= Decimal::ZERO {
+                return Err(format!(
+                    "nothing traded in {instrument} over the last {:?} of trading time, which \
+                     MockExecutionConfig::market_impact takes an order's share of",
+                    window.covered
+                ));
+            }
+            return Ok(Measured {
+                volume: window.volume,
+                volatility: as_f64(window.variance).max(0.0).sqrt(),
+                taken: window.taken,
+            });
+        }
+        let covered = window.map_or(Duration::ZERO, |window| window.covered);
+        let steps = window.map_or(0, |window| window.steps.len());
+        let uncounted = self
+            .uncounted
+            .get(instrument)
+            .map(|reason| format!(", and last left out {reason}"))
+            .unwrap_or_default();
+        Err(format!(
+            "MockExecutionConfig::market_impact needs {length:?} of {instrument}'s trading time, \
+             in at least {MIN_STEPS} steps, before an order takes, and has {covered:?} in \
+             {steps}{uncounted}"
+        ))
+    }
+
+    /// `price` moved against a taker on `side` for `quantity`, by what its share of `measured`
+    /// costs.
+    fn charged(
+        &self,
+        measured: &Measured,
+        side: Side,
+        quantity: Decimal,
+        price: Decimal,
+    ) -> Decimal {
+        let volume = as_f64(measured.volume);
+        let before = measured.taken.on(side);
+        let average = average_power(
+            as_f64(before) / volume,
+            as_f64(before.saturating_add(quantity)) / volume,
+            as_f64(self.config.exponent()),
+        );
+        let cost = as_f64(self.config.coefficient()) * measured.volatility * average;
+        // Rounded as a slippage rate is, so a price does not carry every digit of a root.
+        let cost = Decimal::from_f64(cost.min(MAX_COST))
+            .unwrap_or_default()
+            .round_dp(RATE_DECIMAL_PLACES);
+        moved_against(side, price, cost)
+    }
+
+    fn take(&mut self, instrument: &InstrumentNameExchange, side: Side, quantity: Decimal) {
+        if let Some(window) = self.windows.get_mut(instrument) {
+            window.take(side, quantity);
+        }
+    }
+}
+
+/// `value` as a float. Every [`Decimal`] has one.
+fn as_f64(value: Decimal) -> f64 {
+    value.to_f64().unwrap_or_default()
+}
+
+/// `price` moved against an order on `side` by `cost`, a fraction of it at or above zero: a buy
+/// pays `1 + cost` times it, and a sell gets it divided by as much, which no cost takes below zero.
+/// The other way round for a price below zero, where the larger number is the lower price.
+fn moved_against(side: Side, price: Decimal, cost: Decimal) -> Decimal {
+    if cost.is_zero() {
+        return price;
+    }
+    let factor = Decimal::ONE + cost;
+    match (side == Side::Buy) == (price >= Decimal::ZERO) {
+        true => price * factor,
+        false => price * (Decimal::ONE / factor).round_dp(RATE_DECIMAL_PLACES),
+    }
+}
+
+/// The average of `share ^ exponent` from a share of `start` to one of `end`.
+fn average_power(start: f64, end: f64, exponent: f64) -> f64 {
+    // A square root is exact to the last digit on every platform, and a power need not be.
+    let power = |share: f64| match exponent == 0.5 {
+        true => share.sqrt(),
+        false => share.powf(exponent),
+    };
+    let (width, middle) = (end - start, start + (end - start) / 2.0);
+    // Over so short a part of the curve, the difference below would lose its digits, and the curve
+    // is straight to within a billionth.
+    if width <= middle * 1e-4 {
+        return power(middle);
+    }
+    (end * power(end) - start * power(start)) / ((exponent + 1.0) * width)
+}
+
+/// One bar or one trade, with all the window needs of it.
+#[derive(Debug, Clone, Copy)]
+enum Traded {
+    Bar {
+        bar: MarketBar,
+        period: Duration,
+        began: Timestamp,
+        volume: Decimal,
+    },
+    Trade {
+        price: Decimal,
+        size: Decimal,
+    },
+}
+
+impl Traded {
+    fn of_bar(
+        bar: MarketBar,
+        began: Option<Timestamp>,
+        ended: Timestamp,
+    ) -> Result<Self, Uncounted> {
+        let (Some(period), Some(began)) = (
+            bar.period.filter(|period| !period.is_zero()),
+            began.filter(|began| *began < ended),
+        ) else {
+            return Err(Uncounted::BarWithoutPeriod);
+        };
+        let volume = bar
+            .volume
+            .filter(|volume| *volume >= Decimal::ZERO)
+            .ok_or(Uncounted::BarWithoutVolume)?;
+        Ok(Self::Bar {
+            bar,
+            period,
+            began,
+            volume,
+        })
+    }
+}
+
+/// One instrument's volume and volatility over a trailing window of trading time, and what this
+/// account's takers took of it.
+///
+/// Holds the fewest of the latest steps that cover the window, and at least [`MIN_STEPS`], so a
+/// full window may cover up to one step more than its length. The totals are of the steps held,
+/// and are rebuilt when a snapshot is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(from = "ImpactWindowRepr", into = "ImpactWindowRepr")]
+pub(super) struct ImpactWindow {
+    /// Oldest first.
+    steps: VecDeque<Step>,
+    /// The bars since the last step, which do not cover one yet.
+    building: Option<Building>,
+    /// The trades of the step under way, on a feed of trades.
+    trades: Option<Trades>,
+    /// The last trading counted.
+    last: Option<Last>,
+    /// How many of `steps`, from the front, the last split restated.
+    restated: usize,
+
+    covered: Duration,
+    volume: Decimal,
+    /// The sum of the squares of the steps' moves.
+    variance: Decimal,
+    taken: Taken,
+}
+
+/// What a snapshot holds of an [`ImpactWindow`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ImpactWindowRepr {
+    steps: VecDeque<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    building: Option<Building>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trades: Option<Trades>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<Last>,
+    #[serde(default)]
+    restated: usize,
+}
+
+impl From<ImpactWindowRepr> for ImpactWindow {
+    fn from(repr: ImpactWindowRepr) -> Self {
+        let ImpactWindowRepr {
+            steps,
+            building,
+            trades,
+            last,
+            restated,
+        } = repr;
+        let mut window = Self {
+            restated: restated.min(steps.len()),
+            steps,
+            building,
+            trades,
+            last,
+            ..Self::default()
+        };
+        window.total();
+        window
+    }
+}
+
+impl From<ImpactWindow> for ImpactWindowRepr {
+    fn from(window: ImpactWindow) -> Self {
+        Self {
+            steps: window.steps,
+            building: window.building,
+            trades: window.trades,
+            last: window.last,
+            restated: window.restated,
+        }
+    }
+}
+
+/// One step of a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct Step {
+    covered: Duration,
+    volume: Decimal,
+    /// The square of the price's move over it, as a fraction.
+    variance: Decimal,
+    /// What was taken after it was counted, and before the next was.
+    taken: Taken,
+}
+
+/// Trading that does not cover a step yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct Building {
+    covered: Duration,
+    volume: Decimal,
+    /// The price at its end over the price at its start, leaving out any move across a gap.
+    growth: Decimal,
+}
+
+/// The trades of one step under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct Trades {
+    from: Timestamp,
+    until: Timestamp,
+    first: Decimal,
+    last: Decimal,
+    last_at: Timestamp,
+    volume: Decimal,
+}
+
+/// The end of the last trading counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct Last {
+    ended: Timestamp,
+    /// The price there, or `None` if a split has changed what it means since.
+    close: Option<Decimal>,
+    /// The period of the bar it was, or `None` for trades.
+    period: Option<Duration>,
+}
+
+impl ImpactWindow {
+    fn is_full(&self, length: Duration) -> bool {
+        self.steps.len() >= MIN_STEPS && self.covered >= length
+    }
+
+    /// Counts `traded`, which ended, or happened, at `at`, unless it repeats trading counted
+    /// already.
+    fn record(&mut self, traded: Traded, at: Timestamp, step: Duration, length: Duration) {
+        match traded {
+            Traded::Trade { price, size } => self.record_trade(price, size, at, step, length),
+            Traded::Bar {
+                bar,
+                period,
+                began,
+                volume,
+            } => {
+                // A bar holds its opening instant, so a trade there is one of its own.
+                if let Some(trades) = self.trades {
+                    if began <= trades.last_at {
+                        return;
+                    }
+                    self.close_trades(trades.until.min(began), step, length);
+                }
+                let began = match self.last {
+                    Some(last) if at <= last.ended => return,
+                    Some(last) if began < last.ended => {
+                        // Bars of one timeframe follow one another, so they overlap only in how
+                        // they are labelled. Any other overlap is the same trading again.
+                        if !last
+                            .period
+                            .is_some_and(|counted| same_timeframe(counted, period))
+                        {
+                            return;
+                        }
+                        last.ended
+                    }
+                    _ => began,
+                };
+                self.count(Span {
+                    began,
+                    ended: at,
+                    open: bar.open,
+                    close: bar.close,
+                    volume,
+                    period: Some(period),
+                });
+                self.complete(step, length);
+            }
+        }
+    }
+
+    fn record_trade(
+        &mut self,
+        price: Decimal,
+        size: Decimal,
+        at: Timestamp,
+        step: Duration,
+        length: Duration,
+    ) {
+        if self.last.is_some_and(|last| at < last.ended) {
+            return;
+        }
+        if let Some(trades) = &mut self.trades {
+            if at < trades.until {
+                if at >= trades.from {
+                    trades.volume = trades.volume.saturating_add(size);
+                    if at >= trades.last_at {
+                        (trades.last, trades.last_at) = (price, at);
+                    }
+                }
+                return;
+            }
+            let until = trades.until;
+            self.close_trades(until, step, length);
+        }
+        let Some((from, until)) = step_holding(at, step) else {
+            return;
+        };
+        self.trades = Some(Trades {
+            from: self.last.map_or(from, |last| last.ended.max(from)),
+            until,
+            first: price,
+            last: price,
+            last_at: at,
+            volume: size,
+        });
+    }
+
+    /// Counts the trades of the step under way, if any, as the trading up to `until`.
+    fn close_trades(&mut self, until: Timestamp, step: Duration, length: Duration) {
+        let Some(trades) = self.trades.take() else {
+            return;
+        };
+        self.count(Span {
+            began: trades.from,
+            ended: until,
+            open: trades.first,
+            close: trades.last,
+            volume: trades.volume,
+            period: None,
+        });
+        self.complete(step, length);
+    }
+
+    /// Adds `span` to what is building towards a step.
+    fn count(&mut self, span: Span) {
+        // Across a gap, such as a night, the price moves with nothing traded: that move is not one
+        // the volume of the window made.
+        let from = self
+            .last
+            .filter(|last| last.ended == span.began)
+            .and_then(|last| last.close)
+            .unwrap_or(span.open);
+        self.last = Some(Last {
+            ended: span.ended,
+            close: Some(span.close),
+            period: span.period,
+        });
+        let building = self.building.get_or_insert(Building {
+            covered: Duration::ZERO,
+            volume: Decimal::ZERO,
+            growth: Decimal::ONE,
+        });
+        building.covered += between(span.began, span.ended);
+        building.volume = building
+            .volume
+            .saturating_add(span.volume.round_dp(VOLUME_PLACES));
+        building.growth = growth(from, span.close)
+            .and_then(|growth| growth.checked_mul(building.growth))
+            .map_or(building.growth, |growth| growth.round_dp(MOVE_PLACES));
+    }
+
+    /// Makes what is building a step, if it covers one, and lets go of the steps the window no
+    /// longer needs.
+    fn complete(&mut self, step: Duration, length: Duration) {
+        if self.building.is_none_or(|building| building.covered < step) {
+            return;
+        }
+        self.seal();
+        while self.steps.len() > MIN_STEPS
+            && self
+                .steps
+                .front()
+                .is_some_and(|oldest| self.covered - oldest.covered >= length)
+        {
+            let Some(oldest) = self.steps.pop_front() else {
+                unreachable!("the window holds more than {MIN_STEPS} steps");
+            };
+            self.covered -= oldest.covered;
+            self.volume -= oldest.volume;
+            self.variance -= oldest.variance;
+            self.taken.bought -= oldest.taken.bought;
+            self.taken.sold -= oldest.taken.sold;
+            self.restated = self.restated.saturating_sub(1);
+        }
+    }
+
+    /// Makes what is building a step, whatever it covers.
+    fn seal(&mut self) {
+        let Some(building) = self.building.take() else {
+            return;
+        };
+        let moved = building.growth - Decimal::ONE;
+        let step = Step {
+            covered: building.covered,
+            volume: building.volume,
+            variance: moved
+                .checked_mul(moved)
+                .unwrap_or_default()
+                .round_dp(MOVE_PLACES),
+            taken: Taken::default(),
+        };
+        self.covered += step.covered;
+        self.volume = self.volume.saturating_add(step.volume);
+        self.variance = self.variance.saturating_add(step.variance);
+        self.steps.push_back(step);
+    }
+
+    /// Counts `quantity` as taken on `side` since the last step. Before the first there is nothing
+    /// to count it with.
+    fn take(&mut self, side: Side, quantity: Decimal) {
+        if let Some(step) = self.steps.back_mut() {
+            let quantity = quantity.round_dp(VOLUME_PLACES);
+            step.taken.add(side, quantity);
+            self.taken.add(side, quantity);
+        }
+    }
+
+    /// Works the totals out from the steps.
+    fn total(&mut self) {
+        self.covered = self.steps.iter().map(|step| step.covered).sum();
+        self.volume = Decimal::ZERO;
+        self.variance = Decimal::ZERO;
+        self.taken = Taken::default();
+        for step in &self.steps {
+            self.volume = self.volume.saturating_add(step.volume);
+            self.variance = self.variance.saturating_add(step.variance);
+            self.taken.add(Side::Buy, step.taken.bought);
+            self.taken.add(Side::Sell, step.taken.sold);
+        }
+    }
+
+    /// This window after a split of `ratio`, which multiplies every quantity in it, or `None` if
+    /// one no longer fits a [`Decimal`]. A move is a fraction, which a split leaves as it is.
+    pub(super) fn rescaled(&self, ratio: Decimal) -> Option<Self> {
+        let mut window = self.clone();
+        // What is under way ends at the split, so that every step is on one side of it.
+        if let Some(trades) = window.trades.take() {
+            window.count(Span {
+                began: trades.from,
+                ended: trades.last_at,
+                open: trades.first,
+                close: trades.last,
+                volume: trades.volume,
+                period: None,
+            });
+        }
+        window.seal();
+        for step in &mut window.steps {
+            step.restate(|quantity| quantity.checked_mul(ratio))?;
+        }
+        window.restated = window.steps.len();
+        window.last = window.last.map(|last| Last {
+            close: None,
+            ..last
+        });
+        window.total();
+        Some(window)
+    }
+
+    /// Takes back a split of `ratio` that [`rescaled`](Self::rescaled) this window, from the steps
+    /// it restated. What was counted since is on its own scale.
+    fn undo_split(&mut self, ratio: Decimal) {
+        for step in self.steps.iter_mut().take(self.restated) {
+            let Some(()) = step.restate(|quantity| quantity.checked_div(ratio)) else {
+                unreachable!("the split multiplied each quantity by {ratio}, so dividing it fits");
+            };
+        }
+        self.restated = 0;
+        self.total();
+    }
+}
+
+impl Step {
+    /// Replaces each quantity by what `restated` makes of it, or stops at one it makes nothing of.
+    fn restate(&mut self, restated: impl Fn(Decimal) -> Option<Decimal>) -> Option<()> {
+        for quantity in [
+            &mut self.volume,
+            &mut self.taken.bought,
+            &mut self.taken.sold,
+        ] {
+            *quantity = restated(*quantity)?.round_dp(VOLUME_PLACES);
+        }
+        Some(())
+    }
+}
+
+/// A stretch of trading.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    began: Timestamp,
+    ended: Timestamp,
+    open: Decimal,
+    close: Decimal,
+    volume: Decimal,
+    period: Option<Duration>,
+}
+
+/// `to` over `from`, or `None` where either is not above zero, or it does not fit.
+fn growth(from: Decimal, to: Decimal) -> Option<Decimal> {
+    (from > Decimal::ZERO && to > Decimal::ZERO)
+        .then(|| to.checked_div(from))
+        .flatten()
+}
+
+/// The time from `from` to `to`, or zero if `to` is not after it.
+fn between(from: Timestamp, to: Timestamp) -> Duration {
+    Duration::try_from(to.duration_since(from)).unwrap_or_default()
+}
+
+/// The step of `step` that holds `at`, counted from the epoch so that it does not depend on when
+/// the feed began: its first instant and the next one's. `None` at the end of representable time.
+fn step_holding(at: Timestamp, step: Duration) -> Option<(Timestamp, Timestamp)> {
+    let step = i128::try_from(step.as_nanos()).ok()?;
+    let from = at.as_nanosecond().div_euclid(step) * step;
+    // The first step of representable time may begin before it.
+    let began = Timestamp::from_nanosecond(from).unwrap_or(Timestamp::MIN);
+    let until = Timestamp::from_nanosecond(from.checked_add(step)?).ok()?;
+    Some((began, until))
+}
+
+impl SimulatedVenue {
+    /// Counts what `observation` of `instrument` says traded towards what its takers pay for their
+    /// size, if this venue charges that: see [`MarketImpactConfig`]. Not where its session is
+    /// `closed`, so that it matches nothing.
+    pub(super) fn observe_volume(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        observation: &MarketObservation,
+        began: Option<Timestamp>,
+        as_of: Timestamp,
+        closed: bool,
+    ) {
+        if let Some(impact) = &mut self.impact
+            && !closed
+        {
+            impact.observe(instrument, observation, began, as_of);
+        }
+    }
+
+    /// The most an order that takes on `side` of `instrument` may fill now: what the book has left
+    /// where the feed gives a size, else this account's share of recent volume where the venue sets
+    /// one, else `None` for no limit.
+    ///
+    /// # Errors
+    /// Why the venue cannot price the order's size, and so refuses it: see [`MarketImpactConfig`]'s
+    /// `# The window`.
+    pub(super) fn taker_room(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+    ) -> Result<Option<Decimal>, String> {
+        if let Some(depth) = self.depth_available(instrument, side) {
+            return Ok(Some(depth));
+        }
+        let Some(impact) = &self.impact else {
+            return Ok(None);
+        };
+        let measured = impact.measure(instrument)?;
+        let most = impact.config.max_share() * measured.volume;
+        let left = (most - measured.taken.on(side)).max(Decimal::ZERO);
+        Ok(Some(self.on_quantity_grid(instrument, left)))
+    }
+
+    /// What a taker on `side` for `quantity` of `instrument` fills at, where the venue prices it at
+    /// `reference`: moved against it by the venue's slippage, which takes a draw, and then by what
+    /// its size costs where the feed gives no size on offer. Before any limit bounds it.
+    ///
+    /// Every taker's fill is priced here. An order has passed [`taker_room`](Self::taker_room), so
+    /// only one of the venue's own trades can find its size unpriced: it pays nothing for it, with
+    /// a warning.
+    pub(super) fn slipped(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        quantity: Decimal,
+        reference: Decimal,
+    ) -> Decimal {
+        let price = self.slippage.apply(side, reference);
+        if self.depth_available(instrument, side).is_some() {
+            return price;
+        }
+        let Some(impact) = &mut self.impact else {
+            return price;
+        };
+        match impact.measure(instrument) {
+            Ok(measured) => impact.charged(&measured, side, quantity, price),
+            Err(reason) => {
+                if let Some(unmeasured) = impact.unmeasured.record() {
+                    warn!(
+                        instrument = %instrument,
+                        unmeasured,
+                        "SimulatedVenue closed a position at a price with no market impact in it: \
+                         {reason}. This warning is rate-limited; `unmeasured` is the running total \
+                         for this venue"
+                    );
+                }
+                price
+            }
+        }
+    }
+
+    /// Draws down what a taker on `side` of `instrument` can still take by the `quantity` one just
+    /// took: of the book's size, and of this account's share of recent volume.
+    pub(super) fn consume_liquidity(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        quantity: Decimal,
+    ) {
+        self.consume_depth(instrument, side, quantity);
+        if let Some(impact) = &mut self.impact {
+            impact.take(instrument, side, quantity);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn assert_near(left: f64, right: f64) {
+        assert!((left - right).abs() <= right.abs() * 1e-8, "{left} {right}");
+    }
+
+    #[test]
+    fn the_average_of_a_power_is_over_the_part_of_the_curve_covered() {
+        assert_near(average_power(0.0, 0.04, 0.5), 0.2 * 2.0 / 3.0);
+        // The whole is the mean of its parts, weighed by their width.
+        let parts = average_power(0.0, 0.01, 0.5) * 0.25 + average_power(0.01, 0.04, 0.5) * 0.75;
+        assert_near(parts, average_power(0.0, 0.04, 0.5));
+        assert_near(average_power(1.0, 3.0, 1.0), 2.0);
+        assert_near(average_power(0.0, 3.0, 2.0), 3.0);
+        assert_eq!(average_power(0.0, 0.0, 0.5), 0.0);
+    }
+
+    /// Either side of where the middle of the curve stands in for its average.
+    #[test]
+    fn a_narrow_part_of_the_curve_is_averaged_without_losing_its_digits() {
+        for exponent in [0.5, 0.6, 2.0] {
+            for width in [1e-15, 0.99e-5, 1.01e-5] {
+                let middle: f64 = 0.1 + width / 2.0;
+                let average = average_power(0.1, 0.1 + width, exponent);
+                assert_near(average, middle.powf(exponent));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cost_is_against_the_order_whatever_the_sign_of_the_price() {
+        let quarter = d("0.25");
+        assert_eq!(moved_against(Side::Buy, d("100"), quarter), d("125"));
+        assert_eq!(moved_against(Side::Sell, d("100"), quarter), d("80"));
+        assert_eq!(moved_against(Side::Buy, d("-100"), quarter), d("-80"));
+        assert_eq!(moved_against(Side::Sell, d("-100"), quarter), d("-125"));
+        assert_eq!(moved_against(Side::Sell, d("3"), Decimal::ZERO), d("3"));
+        assert!(moved_against(Side::Sell, d("100"), d("1000")) > Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_price_at_or_below_zero_has_no_growth() {
+        assert_eq!(growth(d("2"), d("3")), Some(d("1.5")));
+        for (from, to) in [("0", "1"), ("1", "0"), ("-1", "1"), ("1", "-1")] {
+            assert_eq!(growth(d(from), d(to)), None);
+        }
+    }
+
+    #[test]
+    fn a_step_is_counted_from_the_epoch_and_holds_its_first_instant() {
+        let at = |seconds| Timestamp::from_second(seconds).unwrap();
+        let minute = Duration::from_secs(60);
+        assert_eq!(step_holding(at(60), minute), Some((at(60), at(120))));
+        assert_eq!(step_holding(at(119), minute), Some((at(60), at(120))));
+        assert_eq!(step_holding(at(-1), minute), Some((at(-60), at(0))));
+        assert_eq!(step_holding(Timestamp::MAX, minute), None);
+    }
+}

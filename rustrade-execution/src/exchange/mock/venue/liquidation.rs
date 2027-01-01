@@ -410,7 +410,7 @@ impl SimulatedVenue {
             (Side::Sell, Some(mid)) => want / mid,
         };
         let reference = self.taker_price(side, estimate, &snapshot)?;
-        let price = self.slippage.apply(side, reference);
+        let price = self.slipped(&instrument, side, estimate, reference);
         if price <= Decimal::ZERO {
             return None;
         }
@@ -542,7 +542,7 @@ impl SimulatedVenue {
             return false;
         };
         self.take_fee_apart(settlement, &mut commitment, time_exchange);
-        self.consume_depth(&instrument, side, quantity);
+        self.consume_liquidity(&instrument, side, quantity);
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {

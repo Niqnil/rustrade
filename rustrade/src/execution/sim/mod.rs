@@ -583,6 +583,9 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   than the bar is not filled in: nothing is matched there, and a warning says so if the bar
 ///   reached prices the venue feed never showed. The warnings compare the bar with the trading
 ///   since the bar before it, for up to eight timeframes of an instrument.
+/// - **Volume counts once too,** for a venue that charges takers for their share of it
+///   ([`MarketImpactConfig`](rustrade_execution::impact::MarketImpactConfig)): the venue feed's,
+///   and the source's only where the venue feed has nothing.
 /// - **A source bar left out does not make a stale market fresh.** Under
 ///   [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) the market is
 ///   then as old as what the venue feed last showed of it, so an order sent on the close of an
@@ -2580,6 +2583,7 @@ mod tests {
         exchange::mock::VenueInstrumentMarket,
         fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
         holding_cost::{AccrualDays, DailyAccrual, DayCount, RateSeries},
+        impact::MarketImpactConfig,
         market::{MarketDepth, MarketSnapshot},
         order::{
             OrderKey, OrderKind, TimeInForce,
@@ -6459,6 +6463,44 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The periods and volumes of a venue feed's bars reach the venue through the runner, where
+    /// they price a market order's size and limit it. The strategy's bar over the same trading
+    /// adds nothing.
+    #[tokio::test]
+    async fn a_market_order_pays_for_its_share_of_the_venue_feeds_volume() {
+        let impact = MarketImpactConfig::new(dec!(0.002))
+            .and_then(|impact| impact.with_window(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let high = [102, 102, 102, 102];
+        let mut harness = Harness::with_config(
+            config(0).with_market_impact(impact),
+            vec![minute(60, FLAT), minute(120, high), minute(180, high)],
+        )
+        .with_feed(feed_items(vec![
+            second(118, FLAT),
+            second(119, [100, 102, 100, 102]),
+            second(120, high),
+        ]));
+        harness.open_session().await;
+        let bar = harness.runner.next().await.expect("the second minute");
+        harness.follow(&bar);
+        harness.send_market(dec!(102), TimeInForce::ImmediateOrCancel);
+
+        let events = harness.rest_events().await;
+        let fills: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => Some((trade.quantity, trade.price.round_dp(4))),
+                _ => None,
+            })
+            .collect();
+        // Of the 0.01 asked for, a five-hundredth of the 3 that traded, at a volatility of 2%.
+        assert_eq!(fills, [(dec!(0.006), dec!(102.0304))]);
     }
 
     /// An order is matched against the venue feed at the feed's own instants, by bar or by trade,

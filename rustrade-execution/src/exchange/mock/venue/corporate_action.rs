@@ -558,6 +558,8 @@ impl SimulatedVenue {
             })
             .transpose()?;
 
+        let impact_window = self.restated_impact_window(instrument, ratio)?;
+
         let options = match option_split {
             OptionSplit::Restate => options
                 .into_iter()
@@ -588,6 +590,7 @@ impl SimulatedVenue {
             market,
             borrow_prices,
             reference_inputs,
+            impact_window,
             options,
             put_collateral,
         })
@@ -754,12 +757,14 @@ impl SimulatedVenue {
                     .ok_or(CorporateActionRefusal::Overflow)
             })
             .transpose()?;
+        let impact_window = self.restated_impact_window(option, ratio)?;
         Ok(OptionRestatement {
             option: option.clone(),
             strike,
             position,
             market,
             reference_inputs,
+            impact_window,
         })
     }
 
@@ -784,6 +789,7 @@ impl SimulatedVenue {
             market,
             borrow_prices,
             reference_inputs,
+            impact_window,
             options,
             put_collateral,
         } = plan;
@@ -839,6 +845,9 @@ impl SimulatedVenue {
         if let Some(inputs) = reference_inputs {
             self.reference_inputs.insert(instrument.clone(), inputs);
         }
+        if let (Some(window), Some(impact)) = (impact_window, &mut self.impact) {
+            impact.replace(instrument, window);
+        }
 
         // A restated position is still open, so no holding-cost boundary moves.
         for option in options {
@@ -857,6 +866,23 @@ impl SimulatedVenue {
         self.report_debt_changes(events);
     }
 
+    /// `instrument`'s market impact window after a split of `ratio`, if the venue keeps one.
+    fn restated_impact_window(
+        &self,
+        instrument: &InstrumentNameExchange,
+        ratio: Decimal,
+    ) -> Result<Option<super::impact::ImpactWindow>, CorporateActionRefusal> {
+        self.impact
+            .as_ref()
+            .and_then(|impact| impact.windows().get(instrument))
+            .map(|window| {
+                window
+                    .rescaled(ratio)
+                    .ok_or(CorporateActionRefusal::Overflow)
+            })
+            .transpose()
+    }
+
     /// Gives an option on a split equity the strike, position, market and reference inputs
     /// `restatement` holds. It reports nothing: see
     /// [`apply_corporate_action`](Self::apply_corporate_action).
@@ -871,6 +897,7 @@ impl SimulatedVenue {
             position,
             market,
             reference_inputs,
+            impact_window,
         } = restatement;
         let Some(InstrumentKind::Option(contract)) = self
             .instruments
@@ -886,6 +913,9 @@ impl SimulatedVenue {
         }
         if let Some(inputs) = reference_inputs {
             self.reference_inputs.insert(option.clone(), inputs);
+        }
+        if let (Some(window), Some(impact)) = (impact_window, &mut self.impact) {
+            impact.replace(&option, window);
         }
         if let Some(market) = market {
             self.market.insert(
@@ -1007,6 +1037,8 @@ pub(super) struct SplitPlan {
     borrow_prices: Option<super::PriceWindow>,
     /// What the equity's reference price is worked out from, restated, if the venue keeps it.
     pub(super) reference_inputs: Option<super::reference::ReferenceInputs>,
+    /// What the cost of its takers' size is worked out from, restated, if the venue keeps it.
+    impact_window: Option<super::impact::ImpactWindow>,
     /// The options on the equity, restated: every one the venue lists on a standard split, by
     /// name, and none on any other.
     pub(super) options: Vec<OptionRestatement>,
@@ -1036,6 +1068,8 @@ pub(super) struct OptionRestatement {
     pub(super) market: Option<VenueInstrumentMarket>,
     /// What its reference price is worked out from, restated, if the venue keeps it.
     pub(super) reference_inputs: Option<super::reference::ReferenceInputs>,
+    /// What the cost of its takers' size is worked out from, restated, if the venue keeps it.
+    impact_window: Option<super::impact::ImpactWindow>,
 }
 
 /// A buy limit order's terms after a split.

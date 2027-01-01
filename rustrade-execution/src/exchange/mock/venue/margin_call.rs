@@ -598,7 +598,8 @@ impl SimulatedVenue {
             .map_or(position, |shares| shares.min(position));
         let reference = self.taker_price(side, estimate, &snapshot)?;
         let band = self.band_limit(&instrument, side);
-        let price = clamp_to_band(side, self.slippage.apply(side, reference), band);
+        let slipped = self.slipped(&instrument, side, estimate, reference);
+        let price = clamp_to_band(side, slipped, band);
         if price <= Decimal::ZERO {
             return None;
         }
