@@ -42,6 +42,9 @@ use thiserror::Error;
 /// print outside that bar's high and low. Capping it would silently erase most of the rate. Nor
 /// is it rounded to the instrument's tick, which the venue does not know.
 ///
+/// The rate does not depend on the order's size. What a large order costs beyond a small one is
+/// [`MarketImpactConfig`](crate::impact::MarketImpactConfig)'s, charged on top of it.
+///
 /// # Reproducibility
 ///
 /// [`uniform`](Self::uniform) draws from its own generator, seeded by the `u64` in this

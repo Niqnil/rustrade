@@ -1,5 +1,6 @@
 //! A [`SimulatedVenue`]'s state as plain data, and the venue it restores.
 
+use super::impact::ImpactWindow;
 use super::price_window::PriceWindow;
 use super::{
     NetPosition, SimulatedVenue, VenueRegime,
@@ -65,7 +66,9 @@ use thiserror::Error;
 /// - The venue's clock: the latest instant it reached and the instant up to which it has charged
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
-///   the prices over the borrow price window, and how far the slippage stream has drawn. A
+///   the prices over the borrow price window, the volume and volatility over the
+///   [market impact](crate::impact::MarketImpactConfig) window with what the account took of it,
+///   and how far the slippage stream has drawn. A
 ///   restore whose cross margin configuration has no
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) ends the liquidation and
 ///   drops the call.
@@ -176,6 +179,11 @@ pub struct SimulatedVenueSnapshot {
     /// from before the field ignores it, so it restores a snapshot that has it into either kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     margin_kind: Option<SpotMarginKind>,
+    /// Sorted by instrument. What the venue measured to price a taker's size. Left out when empty,
+    /// and read as empty when absent, as `corporate_actions_applied` is. A release from before the
+    /// field ignores it, and charges no impact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impact_windows: Vec<(InstrumentNameExchange, ImpactWindow)>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -289,8 +297,8 @@ pub enum VenueRestoreError {
     #[error(transparent)]
     DuplicateOrder(#[from] DuplicateSeededOrder),
 
-    /// The snapshot lists one instrument twice among its positions, its borrow price windows, or
-    /// the strikes splits restated.
+    /// The snapshot lists one instrument twice among its positions, its borrow price windows, its
+    /// market impact windows, or the strikes splits restated.
     #[error("venue snapshot lists {0} twice")]
     DuplicateInstrument(InstrumentNameExchange),
 
@@ -435,6 +443,13 @@ impl SimulatedVenue {
             borrow_prices: self
                 .borrow_prices
                 .iter()
+                .map(|(instrument, window)| (instrument.clone(), window.clone()))
+                .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+                .collect(),
+            impact_windows: self
+                .impact
+                .iter()
+                .flat_map(|impact| impact.windows())
                 .map(|(instrument, window)| (instrument.clone(), window.clone()))
                 .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
                 .collect(),
@@ -622,6 +637,12 @@ impl SimulatedVenue {
             )
             .chain(
                 snapshot
+                    .impact_windows
+                    .iter()
+                    .map(|(instrument, _)| instrument),
+            )
+            .chain(
+                snapshot
                     .restated_strikes
                     .iter()
                     .map(|(instrument, _)| instrument),
@@ -638,6 +659,7 @@ impl SimulatedVenue {
         // Each list below becomes a map, which would keep one of two entries and drop the other.
         if let Some(repeat) = first_repeat(snapshot.positions.iter().map(|(name, _)| name))
             .or_else(|| first_repeat(snapshot.borrow_prices.iter().map(|(name, _)| name)))
+            .or_else(|| first_repeat(snapshot.impact_windows.iter().map(|(name, _)| name)))
             .or_else(|| first_repeat(snapshot.restated_strikes.iter().map(|(name, _)| name)))
             .or_else(|| first_repeat(&snapshot.lapse_instructed))
             .or_else(|| {
@@ -751,6 +773,7 @@ impl SimulatedVenue {
             located,
             stock_calls,
             margin_kind: _,
+            impact_windows,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -795,6 +818,17 @@ impl SimulatedVenue {
                 "restored venue drops the borrow price windows of its snapshot: the configuration \
                  sets no borrow price window"
             );
+        }
+        // One of another length than the snapshot's fills, or lets go, as it next counts a step.
+        match &mut venue.impact {
+            Some(impact) => impact.restore(impact_windows),
+            None if !impact_windows.is_empty() => tracing::warn!(
+                exchange = %config.mocked_exchange,
+                windows = impact_windows.len(),
+                "restored venue drops the market impact windows of its snapshot: the \
+                 configuration sets no market impact"
+            ),
+            None => {}
         }
         venue.check_collateral_held()?;
         venue

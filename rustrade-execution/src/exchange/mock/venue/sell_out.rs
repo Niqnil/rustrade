@@ -3,7 +3,7 @@
 
 use super::{
     ExpirySellOut, FeePricing, Fill, InstrumentTerms, NetPosition, SellOutAffordability,
-    SimulatedVenue, intrinsic,
+    SimulatedVenue, impact::VolumeAsOf, intrinsic,
 };
 use crate::{
     UnindexedAccountEvent,
@@ -190,7 +190,8 @@ impl SimulatedVenue {
                     .unwrap_or("the fill model gives no price"),
             );
         };
-        let price = self.slippage.apply(Side::Sell, reference) * (Decimal::ONE - config.haircut());
+        let price = self.slipped(instrument, Side::Sell, quantity, reference, VolumeAsOf::Now)
+            * (Decimal::ONE - config.haircut());
         // As no order fills an option at nothing.
         if price <= Decimal::ZERO {
             return not_sold("its price is not positive");
@@ -232,7 +233,7 @@ impl SimulatedVenue {
         events.append(&mut cancelled);
         self.take_fee_apart(&settlement, &mut commitment, at);
         self.record_fill(terms, instrument, Side::Sell, Fill { quantity, price });
-        self.consume_depth(instrument, Side::Sell, quantity);
+        self.consume_liquidity(instrument, Side::Sell, quantity);
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {

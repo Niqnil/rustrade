@@ -3,7 +3,9 @@
 
 use super::{
     FeePricing, InstrumentTerms, MarginCheck, NetPosition, Prices, Settlement, SimulatedVenue,
-    Valued, mid_or_last, owed,
+    Valued,
+    impact::{SizeCost, VolumeAsOf},
+    mid_or_last, owed,
 };
 use crate::{
     AccountEventKind, UnindexedAccountEvent,
@@ -89,7 +91,13 @@ struct Leg {
     terms: InstrumentTerms,
     side: Side,
     pay: AssetNameExchange,
+    /// What a trade for [`estimate`](Self::estimate) fills at.
     price: Decimal,
+    /// The quantity [`price`](Self::price) charges for.
+    estimate: Decimal,
+    /// The price before what the trade's size costs.
+    unsized_price: Decimal,
+    size_cost: Option<SizeCost>,
     /// What one unit of base costs in [`pay`](Self::pay), fee included where it is charged in it.
     /// Under a fee model that is not linear in quantity, the average over the quantity `leg`
     /// probed, which only seeds the search.
@@ -410,7 +418,9 @@ impl SimulatedVenue {
             (Side::Sell, Some(mid)) => want / mid,
         };
         let reference = self.taker_price(side, estimate, &snapshot)?;
-        let price = self.slippage.apply(side, reference);
+        let unsized_price = self.slippage.apply(side, reference);
+        let size_cost = self.size_cost(&instrument, side, VolumeAsOf::Now);
+        let price = size_cost.map_or(unsized_price, |cost| cost.charged(estimate, unsized_price));
         if price <= Decimal::ZERO {
             return None;
         }
@@ -453,6 +463,9 @@ impl SimulatedVenue {
             side,
             pay: pay.clone(),
             price,
+            estimate,
+            unsized_price,
+            size_cost,
             paid_per_unit,
             delivered_per_unit,
         })
@@ -475,9 +488,16 @@ impl SimulatedVenue {
         } else {
             self.searched_leg_quantity(leg, want, budget, depth)
         };
-        let Some((quantity, settlement)) = affordable else {
+        let Some((quantity, mut settlement)) = affordable else {
             return Decimal::ZERO;
         };
+        // Less than it was priced for, as where the account holds little of what it pays with. Its
+        // own size costs less, so the account can still pay for it.
+        let mut price = leg.price;
+        if let Some(cost) = leg.size_cost.filter(|_| quantity < leg.estimate) {
+            price = cost.charged(quantity, leg.unsized_price);
+            settlement = self.price_leg_at(leg, quantity, price);
+        }
 
         // `Repay`, so what the trade delivers into an asset the account owes repays that loan.
         // Nothing borrows, and the account covers the debit, so this is not refused.
@@ -485,7 +505,7 @@ impl SimulatedVenue {
             instrument: leg.instrument.clone(),
             terms: leg.terms.clone(),
             side: leg.side,
-            price: leg.price,
+            price,
             quantity,
         };
         match self.force_trade(
@@ -542,7 +562,7 @@ impl SimulatedVenue {
             return false;
         };
         self.take_fee_apart(settlement, &mut commitment, time_exchange);
-        self.consume_depth(&instrument, side, quantity);
+        self.consume_liquidity(&instrument, side, quantity);
 
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
@@ -571,12 +591,17 @@ impl SimulatedVenue {
     /// Priced at the venue's clock, as every leg is: [`check_margin`](Self::check_margin) moves the
     /// clock to its `time_exchange` before it liquidates, so that is the fill's time.
     fn price_leg(&self, leg: &Leg, quantity: Decimal) -> Settlement {
+        self.price_leg_at(leg, quantity, leg.price)
+    }
+
+    /// As [`price_leg`](Self::price_leg), at `price` in place of the leg's.
+    fn price_leg_at(&self, leg: &Leg, quantity: Decimal, price: Decimal) -> Settlement {
         self.fill_settlement(
             &leg.terms,
             NetPosition::default(),
             leg.side,
             quantity,
-            leg.price,
+            price,
             FeePricing::first(Liquidity::Taker, quantity, self.time_exchange()),
         )
     }

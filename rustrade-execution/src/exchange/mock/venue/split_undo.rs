@@ -365,6 +365,13 @@ impl SimulatedVenue {
             window.undo_split(before, split.ratio.get());
         }
 
+        if let Some(impact) = &mut self.impact {
+            let adjusted = split.options.iter().map(|adjusted| &adjusted.option);
+            for restated in std::iter::once(instrument).chain(adjusted) {
+                impact.undo_split(restated, split.ratio.get());
+            }
+        }
+
         for adjusted in split.options {
             let Some(InstrumentKind::Option(contract)) = self
                 .instruments

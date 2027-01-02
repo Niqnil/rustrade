@@ -62,6 +62,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `png` feature, which adds `resvg`. `ImageOptions` sets the size, the theme and the time range. With
   more bars than fit, neighbours are merged keeping their highs and lows, and the image says so. A
   PNG needs a font for text installed on the machine, whichever it is, and is an error without one.
+- **A large simulated order can pay for its size on candles, or on trades alone**
+  (`rustrade-execution`, #1453). Such data shows no size on offer, so a simulated venue fills a
+  market order, or a limit order that takes, whole at one price: an order for a thousand times what
+  a bar traded gets the price of an order for one unit. `MockExecutionConfig::market_impact`, off by
+  default, takes a `MarketImpactConfig`. The order then pays `0.5 × volatility × √share`, averaged
+  over what it takes, where its share is of the volume traded over the last day of trading time. 1%
+  of that volume at a volatility of 2% costs 0.067%. It fills no more than the share given, and the
+  rest ends or rests as where a book shows too little. Splitting an order does not make it cheaper.
+  The window, the 0.5 and the power are settable.
+  - **An order that takes is rejected until the window is full,** with the reason, so begin the data
+    a window before the first trade. A day of trading time is about 3.7 regular sessions of US
+    stocks. A venue restored from a snapshot takes up the window where it was. A night or a weekend
+    fills none of it, and the price's move across one counts towards the volatility.
+  - It needs each bar's period and volume, or each trade's size, in the unit orders are sized in.
+    Where the feed gives a book's size, that still decides the fill, at no impact.
+  - Liquidations pay it, and are not held to the largest share.
 - **A split applied by mistake can be undone** (`rustrade`, `rustrade-instrument`,
   `rustrade-execution`, #1419), with the new `CorporateActionKind::UndoStockSplit`, which names
   the split by its id. The advice until now, a second split of `1 / ratio`, left the options the

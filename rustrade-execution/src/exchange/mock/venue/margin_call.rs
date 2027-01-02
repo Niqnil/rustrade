@@ -4,6 +4,7 @@
 
 use super::{
     FeePricing, NetPosition, SimulatedVenue, clamp_to_band,
+    impact::VolumeAsOf,
     liquidation::{ForcedTrade, delivered},
     session::SessionRule,
 };
@@ -598,20 +599,26 @@ impl SimulatedVenue {
             .map_or(position, |shares| shares.min(position));
         let reference = self.taker_price(side, estimate, &snapshot)?;
         let band = self.band_limit(&instrument, side);
-        let price = clamp_to_band(side, self.slippage.apply(side, reference), band);
-        if price <= Decimal::ZERO {
+        let slipped = self.slippage.apply(side, reference);
+        let size_cost = self.size_cost(&instrument, side, VolumeAsOf::Now);
+        // Charged for the quantity it closes, which the search below is for.
+        let price_of = |quantity: Decimal| {
+            let price = size_cost.map_or(slipped, |cost| cost.charged(quantity, slipped));
+            clamp_to_band(side, price, band)
+        };
+        if price_of(estimate) <= Decimal::ZERO {
             return None;
         }
 
         // Closing shares frees what they are required, and costs the equity their spread and fee
         // take, which a minimum or a fee per order keeps from being in proportion to them.
-        let ends = |quantity: Decimal| {
+        let after = |quantity: Decimal| {
             let settled = self.fill_settlement(
                 &terms,
                 NetPosition::default(),
                 side,
                 quantity,
-                price,
+                price_of(quantity),
                 FeePricing::first(Liquidity::Taker, quantity, now),
             );
             let received = delivered(&settled.credit);
@@ -619,9 +626,14 @@ impl SimulatedVenue {
                 Side::Buy => settled.amount - received * mark,
                 Side::Sell => settled.amount * mark - received,
             };
-            standing.shortfall_after(quantity * frees, cost) <= Decimal::ZERO
+            standing.shortfall_after(quantity * frees, cost)
         };
-        let wanted = least_ending(net.abs(), self.share_step(&instrument), ends);
+        let wanted = least_ending(
+            net.abs(),
+            self.share_step(&instrument),
+            size_cost.is_some(),
+            after,
+        );
         let quantity = wanted.min(available);
         (quantity > Decimal::ZERO).then(|| Closing {
             cut_short: quantity < wanted,
@@ -629,7 +641,8 @@ impl SimulatedVenue {
                 instrument,
                 terms,
                 side,
-                price,
+                // Above zero, as the price for the estimate is: no cost takes one below.
+                price: price_of(quantity),
                 quantity,
             },
         })
@@ -685,25 +698,60 @@ impl SimulatedVenue {
     }
 }
 
-/// The least number of `step`s, up to all of `position`, whose closing `ends` a shortfall, or all
-/// of it if none does.
+/// The least number of `step`s, up to all of `position`, whose closing ends a shortfall, or all of
+/// it if none does. `after` is what closing a quantity leaves of it, at or below zero once it has
+/// ended.
 ///
-/// Exact while `ends` holds for every quantity above one it holds for. A fee charged only from some
-/// order size breaks that, and the quantity found may then be more than the least.
-fn least_ending(position: Decimal, step: Decimal, ends: impl Fn(Decimal) -> bool) -> Decimal {
+/// Exact while every quantity above one that ends it does too. A fee charged only from some order
+/// size breaks that, and the quantity found may then be more than the least.
+///
+/// What the trade's size costs, where `sized`, breaks it too: past some quantity, closing one more
+/// loses the account more than it frees. The search then looks first for a quantity that ends it or
+/// is past that point, from one step up, as half of a large position could be past it already. What
+/// is left can fall again further on, once a price band bounds the price or the account's equity is
+/// below what an initial requirement counts, so where that one ends nothing it looks as it does
+/// without the cost. Where two ranges of quantities end it, the one found may be in the later.
+fn least_ending(
+    position: Decimal,
+    step: Decimal,
+    sized: bool,
+    after: impl Fn(Decimal) -> Decimal,
+) -> Decimal {
     let Some(steps) = position.checked_div(step) else {
         return position;
     };
+    let (all, left) = (steps.ceil(), |steps: Decimal| after(steps * step));
+    let ends = |steps| left(steps) <= Decimal::ZERO;
+    if !sized {
+        return (first_step(all, ends) * step).min(position);
+    }
+
+    let stops = |steps| ends(steps) || left(steps + Decimal::ONE) >= left(steps);
+    let mut most = Decimal::ONE.min(all);
+    while most < all && !stops(most) {
+        most = (most * Decimal::TWO).min(all);
+    }
+    let first = first_step(most, stops);
+    let least = match ends(first) {
+        true => first,
+        false => first_step(all, ends),
+    };
+    (least * step).min(position)
+}
+
+/// The first number of steps that `holds`, or `most` if none below it does, where every number
+/// above one that holds does too.
+fn first_step(most: Decimal, holds: impl Fn(Decimal) -> bool) -> Decimal {
     // `short` steps are too few, and `enough` are enough or all there is.
-    let (mut short, mut enough) = (Decimal::ZERO, steps.ceil());
+    let (mut short, mut enough) = (Decimal::ZERO, most);
     while enough - short > Decimal::ONE {
         let middle = ((short + enough) / Decimal::TWO).floor();
-        match ends(middle * step) {
+        match holds(middle) {
             true => enough = middle,
             false => short = middle,
         }
     }
-    (enough * step).min(position)
+    enough
 }
 
 /// What `requirement` is for one share of `stock` at `mark`, in a position of `net`.
@@ -726,5 +774,67 @@ fn per_share(
         Requirement::Initial => {
             maintenance.max(config.initial().required(side, Decimal::ONE, mark))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// Ended from 9 to 15 shares, with the least left at 12.
+    fn valley(quantity: Decimal) -> Decimal {
+        (quantity - d("12")) * (quantity - d("12")) - d("10")
+    }
+
+    #[test]
+    fn the_least_that_ends_a_shortfall_is_closed_or_all_of_it() {
+        for sized in [false, true] {
+            let least = |position, after: fn(Decimal) -> Decimal| {
+                least_ending(d(position), Decimal::ONE, sized, after)
+            };
+            assert_eq!(least("300", |q| d("99.5") - q), d("100"));
+            assert_eq!(least("300", |q| d("0.5") - q), d("1"));
+            assert_eq!(least("300", |q| d("1000") - q), d("300"));
+            assert_eq!(least("2.5", |q| d("2.2") - q), d("2.5"));
+            assert_eq!(least("0.5", |q| d("0.2") - q), d("0.5"));
+
+            let in_tens = least_ending(d("300"), d("10"), sized, |q| d("95") - q);
+            assert_eq!(in_tens, d("100"));
+        }
+    }
+
+    /// Each quantity tried is settled in full, so a large position takes few of them.
+    #[test]
+    fn a_large_position_is_searched_in_few_tries() {
+        let tried = std::cell::Cell::new(0);
+        let after = |quantity: Decimal| {
+            tried.set(tried.get() + 1);
+            d("700000") - quantity
+        };
+        let least = least_ending(d("1000000"), Decimal::ONE, true, after);
+        assert_eq!(least, d("700000"));
+        assert!(tried.get() < 200, "{}", tried.get());
+    }
+
+    #[test]
+    fn what_ends_a_shortfall_is_found_though_closing_more_would_not() {
+        let least =
+            |after: &dyn Fn(Decimal) -> Decimal| least_ending(d("300"), Decimal::ONE, true, after);
+        assert_eq!(least(&valley), d("9"));
+        // What is left falls again once the account has no more equity to lose that counts.
+        assert_eq!(
+            least(&|q| valley(q.min(d("20"))) - (q - d("20")).max(Decimal::ZERO) / d("10")),
+            d("9")
+        );
+        // Not at the least of the valley, but where what is left falls again after it.
+        let falls_again = |q| (valley(q) + d("11")).min(d("100") - q);
+        assert_eq!(least(&falls_again), d("100"));
+        // Nowhere, so all of it goes.
+        assert_eq!(least(&|q| valley(q) + d("11")), d("300"));
     }
 }

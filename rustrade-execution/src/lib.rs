@@ -135,6 +135,8 @@ pub use holding_cost::{
     FundingModel, HeldPosition, HoldingCharge, HoldingCostModel, HolidayCalendar, RateSeries,
     RateSeriesUnsorted, SettlementCalendar, WeekendsOnly,
 };
+pub mod impact;
+pub use impact::{MarketImpactConfig, MarketImpactConfigError};
 pub mod indexer;
 pub mod map;
 pub mod margin;

@@ -94,6 +94,7 @@ use tracing::warn;
 mod config;
 mod corporate_action;
 mod expiry_rules;
+mod impact;
 mod lapse;
 mod liquidation;
 mod margin_call;
@@ -119,6 +120,7 @@ pub use corporate_action::{
 };
 pub use snapshot::{SimulatedVenueSnapshot, VenueCheckpoint, VenueRestoreError};
 
+use impact::VolumeAsOf;
 use price_window::PriceWindow;
 use session::{SessionCache, SessionHalt, SessionRule};
 use spot_pairs::{SpotPair, SpotPairs};
@@ -1004,7 +1006,8 @@ pub enum VenueRegime {
 /// Given that market, the three cases are:
 /// - **A market order**, and **a limit order marketable on arrival** — priced by the [`FillModel`],
 ///   then moved against the order by the configured
-///   [`slippage`](crate::client::mock::MockExecutionConfig::slippage). A limit order is then
+///   [`slippage`](crate::client::mock::MockExecutionConfig::slippage), and by what its size costs
+///   under [`market_impact`](MockExecutionConfig::market_impact). A limit order is then
 ///   *clamped* to its own limit: a buy never fills above it, a sell never below. Both are charged
 ///   [`Liquidity::Taker`].
 /// - **A resting limit order** — fills at its own limit price exactly, unless the price band's
@@ -1069,6 +1072,12 @@ pub enum VenueRegime {
 ///   cap should. A feed with a book therefore fills a resting order whole when its book reaches
 ///   it, trades or not, and the cap bites on a feed of trades alone or of bars. See
 ///   [`RestingLiquidity`] for what it measures and what it leaves uncapped.
+/// - **A taker's size is free where no size is known, unless asked.** On candles, or trades alone,
+///   a taker fills whole at one price however large it is. Under
+///   [`market_impact`](MockExecutionConfig::market_impact), an opt-in off by default, it pays for
+///   its share of what traded over a trailing window, fills no more than a set share of it, and is
+///   rejected until the window is full. See
+///   [`MarketImpactConfig`](crate::impact::MarketImpactConfig).
 /// - **A capped taker's remainder is a maker, and makers are not capped by the book.** So an order
 ///   the book could only partly fill rests the rest, and the very next tick that still crosses it
 ///   fills that remainder in full. The cap bounds what one order takes from one observation; it
@@ -1076,7 +1085,7 @@ pub enum VenueRegime {
 ///   keeps scarcity across observations, under [`RestingLiquidity::Capped`].
 /// - **Absent size means unlimited, not unfillable.** A feed with no sizes — trades only, candles,
 ///   a price-only export, or a [`RequestPriced`](VenueRegime::RequestPriced) venue, which has no
-///   market at all — caps nothing. See [`MarketDepth`].
+///   market at all — caps nothing, unless `market_impact` is set. See [`MarketDepth`].
 /// - **Depth is this account's own bound, not the market's.** It is reset by each
 ///   [`apply_market`](Self::apply_market) rather than accumulated, so it stops two of this
 ///   account's orders double-spending one observation's size and claims nothing about anyone
@@ -1491,6 +1500,10 @@ pub struct SimulatedVenue {
     /// Whether this venue models what stands ahead of a resting order at its price. Fixed at
     /// construction from [`MockExecutionConfig::resting_queue`].
     resting_queue: QueueModel,
+    /// What a taker's size costs where the feed gives no size on offer, and what this venue has
+    /// measured of each instrument to work it out from, or `None` to charge nothing. Fixed at
+    /// construction from [`MockExecutionConfig::market_impact`].
+    impact: Option<impact::Impact>,
     /// How many resting fills this venue has let through uncapped under
     /// [`RestingLiquidity::Capped`], because the print or bar that reached them carried no size.
     /// What its warning is rate-limited by. Not part of a snapshot.
@@ -1830,6 +1843,7 @@ impl SimulatedVenue {
             spot_fee_asset: config.spot_fee_asset,
             fill_model: taker_pricing::TakerPricing::new(Arc::new(config.fill_model)),
             slippage: Slippage::new(config.slippage),
+            impact: config.market_impact.map(impact::Impact::new),
             spot_pairs: SpotPairs::new(&instruments),
             instruments,
             account,
@@ -4219,6 +4233,11 @@ impl SimulatedVenue {
                         events.append(&mut self.end_held_immediate(instrument, time_exchange));
                     }
                 }
+                // After the release: an order held for this bar traded at the start of it.
+                self.observe_volume(instrument, &observation, began, as_of, closed);
+                if observation.bar.is_some() {
+                    self.mark_bar_volume(instrument);
+                }
                 if crosses_resting {
                     events.append(&mut self.match_resting(
                         instrument,
@@ -4231,6 +4250,8 @@ impl SimulatedVenue {
                 }
             }
             MarketOrderTiming::OnArrival => {
+                // Before the release: an order waiting for this observation trades after it.
+                self.observe_volume(instrument, &observation, began, as_of, closed);
                 if crosses_resting {
                     events.append(&mut self.match_resting(
                         instrument,
@@ -5437,10 +5458,19 @@ impl SimulatedVenue {
             return self.refuse_held(order, released, error, time_exchange);
         }
 
-        // What the releasing observation has to give this order, which is all of it wherever no
-        // size is known -- as on every candle feed -- and nothing where it is beyond the price
-        // band, as on arrival.
-        let filled_quantity = match self.depth_available(&order.key.instrument, side) {
+        // What there is for this order to take, as on arrival: nothing where the market is beyond
+        // the price band, and all of it where no size is known and the venue sets no limit.
+        let room = match self.taker_room(&order.key.instrument, side, release.volume_as_of()) {
+            Ok(room) => room,
+            // It was accepted, and the venue cannot say now what its size costs.
+            Err(reason) => {
+                let released = reservation
+                    .map(|reservation| self.release_reservation(reservation, time_exchange));
+                let error = UnindexedOrderError::Rejected(ApiError::OrderRejected(reason));
+                return self.refuse_held(order, released, error, time_exchange);
+            }
+        };
+        let filled_quantity = match room {
             _ if band.is_some_and(|band| !crosses(side, band, &priced_from)) => Decimal::ZERO,
             Some(available) => quantity.min(available),
             None => quantity,
@@ -5486,7 +5516,14 @@ impl SimulatedVenue {
         // Drawn only now that the order is known to trade, and handed back if the ledger refuses
         // it, as in `fill_on_arrival`, which the price band bounds it as.
         let slippage_before = self.slippage.clone();
-        let fill_price = clamp_to_band(side, self.slippage.apply(side, reference), band);
+        let slipped = self.slipped(
+            &order.key.instrument,
+            side,
+            filled_quantity,
+            reference,
+            release.volume_as_of(),
+        );
+        let fill_price = clamp_to_band(side, slipped, band);
 
         // Outside the venue's execution range, the taker expires unfilled, as on arrival.
         if self
@@ -5547,7 +5584,7 @@ impl SimulatedVenue {
         };
         self.take_fee_apart(&settlement, &mut committed, time_exchange);
 
-        self.consume_depth(&order.key.instrument, side, filled_quantity);
+        self.consume_liquidity(&order.key.instrument, side, filled_quantity);
         let fill = Fill {
             quantity: filled_quantity,
             price: fill_price,
@@ -5671,6 +5708,12 @@ impl SimulatedVenue {
                             let reason = EndReason::InsufficientFunds;
                             self.cancel_unfilled(order, released, time_exchange, reason)
                         }
+                        // As on arrival, with the reason.
+                        Refusal::Unmeasured(reason) => {
+                            let error =
+                                UnindexedOrderError::Rejected(ApiError::OrderRejected(reason));
+                            self.refuse_held(order, released, error, time_exchange)
+                        }
                     };
                 }
                 Reentry::Entered(Part {
@@ -5792,11 +5835,20 @@ impl SimulatedVenue {
         }
 
         // What the market has to give this order: nothing if it does not cross, and all of it
-        // wherever no size is known.
-        let filled_quantity = match self.depth_available(&order.key.instrument, side) {
-            _ if !marketable => Decimal::ZERO,
-            Some(available) => quantity.min(available),
-            None => quantity,
+        // wherever no size is known and the venue sets no limit of its own.
+        let room = match marketable {
+            true => self.taker_room(&order.key.instrument, side, release.volume_as_of()),
+            false => Ok(Some(Decimal::ZERO)),
+        };
+        let filled_quantity = match room {
+            Err(reason) => {
+                return Reentry::Refused {
+                    reservation,
+                    cause: Refusal::Unmeasured(reason),
+                };
+            }
+            Ok(Some(available)) => quantity.min(available),
+            Ok(None) => quantity,
         };
         let unfilled = quantity - filled_quantity;
 
@@ -5811,7 +5863,14 @@ impl SimulatedVenue {
                 .taker_price(side, quantity, &market)
                 .or(reference)
                 .unwrap_or(bound);
-            let price = clamp_to_limit(side, self.slippage.apply(side, price), bound);
+            let slipped = self.slipped(
+                &order.key.instrument,
+                side,
+                filled_quantity,
+                price,
+                release.volume_as_of(),
+            );
+            let price = clamp_to_limit(side, slipped, bound);
             let settlement = self.fill_settlement(
                 terms,
                 position,
@@ -5890,7 +5949,7 @@ impl SimulatedVenue {
                 // Drawn only now that the order has traded, and handed back if the ledger refused
                 // it.
                 if part.trade.is_some() {
-                    self.consume_depth(&order.key.instrument, side, filled_quantity);
+                    self.consume_liquidity(&order.key.instrument, side, filled_quantity);
                 }
                 Reentry::Entered(part)
             }
@@ -7872,6 +7931,12 @@ impl SimulatedVenue {
                     violation,
                 )));
             }
+            // The amend would make the order take, and the venue cannot say what its size costs:
+            // refused, the order left as it was.
+            Reentry::Refused {
+                cause: Refusal::Unmeasured(reason),
+                ..
+            } => return Err(refuse(reason)),
         };
 
         let traded = trade
@@ -9016,6 +9081,20 @@ impl SimulatedVenue {
             OrderKind::Limit => request.state.price,
             _ => None,
         };
+        // The order will meet the window as it stood at the last bar, and is told now if that was
+        // not full.
+        if limit.is_none()
+            && matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
+            && let Err(reason) = self.taker_room(&request.key.instrument, side, VolumeAsOf::LastBar)
+        {
+            return (
+                build_open_order_err_response(
+                    request,
+                    UnindexedOrderError::Rejected(ApiError::OrderRejected(reason)),
+                ),
+                None,
+            );
+        }
         // Decided within the price band, as the release will decide it.
         let band = self.band_limit(&request.key.instrument, side);
         let effect = self.margin_effect(request.state.margin_effect);
@@ -9744,9 +9823,22 @@ impl SimulatedVenue {
         let time_exchange = self.time_exchange();
         let side = request.state.side;
 
-        // What the book has to give this order, which is all of it wherever no size is known, and
-        // nothing where the market is beyond the band: no one trades there.
-        let filled_quantity = match self.depth_available(&request.key.instrument, side) {
+        // What there is for this order to take: what the book has left where a size is known, else
+        // this account's share of recent volume where the venue sets one, else all of it. Nothing
+        // where the market is beyond the band: no one trades there.
+        let room = match self.taker_room(&request.key.instrument, side, VolumeAsOf::Now) {
+            Ok(room) => room,
+            Err(reason) => {
+                return (
+                    build_open_order_err_response(
+                        request,
+                        UnindexedOrderError::Rejected(ApiError::OrderRejected(reason)),
+                    ),
+                    None,
+                );
+            }
+        };
+        let filled_quantity = match room {
             _ if band.is_some() && bound.is_some_and(|bound| !crosses(side, bound, &market)) => {
                 Decimal::ZERO
             }
@@ -9777,7 +9869,14 @@ impl SimulatedVenue {
         // per fill, and an order that is cancelled or rests whole takes no draw. One the ledger
         // refuses below hands its draw back, which needs the stream as it was.
         let slippage_before = self.slippage.clone();
-        let fill_price = self.slippage.apply(side, reference);
+        let instrument = &request.key.instrument;
+        let fill_price = self.slipped(
+            instrument,
+            side,
+            filled_quantity,
+            reference,
+            VolumeAsOf::Now,
+        );
 
         // The clamp, and the only place a limit price bounds a fill. A taker crossing the spread
         // can be filled better than its limit but never worse, so a buy never prints above it and
@@ -9892,7 +9991,7 @@ impl SimulatedVenue {
         self.take_fee_apart(&fill, &mut commitment, time_exchange);
 
         // Taken off the book only now that it is paid for, so a refused order consumes nothing.
-        self.consume_depth(&request.key.instrument, side, filled_quantity);
+        self.consume_liquidity(&request.key.instrument, side, filled_quantity);
         self.record_fill(
             terms,
             &request.key.instrument,
@@ -12336,6 +12435,17 @@ enum Release<'a> {
     Market(&'a MarketSnapshot),
 }
 
+impl Release<'_> {
+    /// What the size of an order it releases is measured against: nothing since the last bar where
+    /// it trades at the start of this one.
+    fn volume_as_of(&self) -> VolumeAsOf {
+        match self {
+            Self::Bar(_) => VolumeAsOf::LastBar,
+            Self::Market(_) => VolumeAsOf::Now,
+        }
+    }
+}
+
 /// A bar as it prices the orders held for it.
 #[derive(Debug, Clone, Copy)]
 struct BarRelease<'a> {
@@ -13107,6 +13217,9 @@ enum Refusal {
     Unaffordable(BalanceInsufficient),
     /// It would trade outside the venue's execution range, at the edge this names.
     OutsideExecutionRange(BoundsViolation),
+    /// It would take, and the venue cannot say what its size costs, as this says: see
+    /// [`MarketImpactConfig`](crate::impact::MarketImpactConfig).
+    Unmeasured(String),
 }
 
 /// How much of an arriving order traded, and at what price.
@@ -26061,6 +26174,7 @@ mod tests {
     mod locate;
     mod margin_call;
     mod margin_shortability;
+    mod market_impact;
     mod next_bar_grace;
     mod one_sided_book;
     mod option_ledger;

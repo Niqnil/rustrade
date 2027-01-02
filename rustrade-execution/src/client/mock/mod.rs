@@ -19,6 +19,7 @@ use crate::{
         BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
         QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
+    impact::MarketImpactConfig,
     margin::SpotMarginRegime,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
@@ -244,6 +245,15 @@ pub struct MockExecutionConfig {
     /// and combines with each.
     #[serde(default)]
     pub resting_queue: QueueModel,
+    /// What the mock exchange charges a taker for its size, and the most of recent volume it may
+    /// take, where the feed gives no size on offer: candles, or trades alone.
+    ///
+    /// Defaults to `None`: such a taker fills whole at one price, whatever its size. Set, it pays
+    /// for its share of the volume traded over a trailing window, and is rejected until the window
+    /// is full. It needs a driver that reports each bar's period and volume, or each trade's size.
+    /// See [`MarketImpactConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_impact: Option<MarketImpactConfig>,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -571,6 +581,7 @@ impl MockExecutionConfig {
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
+            market_impact: None,
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -706,6 +717,15 @@ impl MockExecutionConfig {
     pub fn with_resting_liquidity(self, resting_liquidity: RestingLiquidity) -> Self {
         Self {
             resting_liquidity,
+            ..self
+        }
+    }
+
+    /// This config with its [`market_impact`](Self::market_impact) set to `market_impact`.
+    #[must_use]
+    pub fn with_market_impact(self, market_impact: MarketImpactConfig) -> Self {
+        Self {
+            market_impact: Some(market_impact),
             ..self
         }
     }
