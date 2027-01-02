@@ -448,6 +448,39 @@ pub enum AccountEventKind<ExchangeKey, AssetKey, InstrumentKey> {
     ///
     /// [`VenueCorporateAction`]: corporate_action::VenueCorporateAction
     CorporateAction(corporate_action::VenueCorporateAction<InstrumentKey>),
+
+    /// A client lost its account connection, or has it back, while this stream stayed open.
+    ///
+    /// Sent by a client that restores its own connection. The engine sets the account's health
+    /// from it, and calls its `OnDisconnectStrategy` on each loss. See [`AccountConnection`].
+    Connection(AccountConnection),
+}
+
+/// What a client that restores its own account connection reports about it, as
+/// [`AccountEventKind::Connection`].
+///
+/// # Contract for a client
+/// - Send [`Lost`](Self::Lost) once per outage, not once per failed attempt, before the first
+///   attempt to reconnect.
+/// - Send [`Restored`](Self::Restored) once after each `Lost`, or end the stream.
+/// - Send neither for the connection the stream opens with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[non_exhaustive]
+pub enum AccountConnection {
+    /// The connection is down, and the client is restoring it. Fills and order updates may be
+    /// missing until [`Restored`](Self::Restored).
+    ///
+    /// Sent when the client finds the connection down. A connection that fell silent is found only
+    /// by a missed heartbeat, so the outage may have begun earlier. Events can still arrive before
+    /// `Restored`: what the client recovers, and the new connection's own events.
+    Lost,
+
+    /// The connection is back, and the client has finished recovering what it missed.
+    ///
+    /// Everything the client recovers comes before this. A span of fills it gave up on was
+    /// reported as [`FillRecoveryGaveUp`](AccountEventKind::FillRecoveryGaveUp) where the client
+    /// can tell; its docs say what it recovers.
+    Restored,
 }
 
 impl<ExchangeKey, AssetKey, InstrumentKey> AccountEvent<ExchangeKey, AssetKey, InstrumentKey>

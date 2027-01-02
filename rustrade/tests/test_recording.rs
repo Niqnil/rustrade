@@ -47,8 +47,10 @@ use rustrade::{
     risk::DefaultRiskManager,
     statistic::time::Daily,
     strategy::{
-        algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
     system::config::ExecutionConfig,
@@ -285,7 +287,7 @@ impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRis
 {
     type OnDisconnect = ();
 
-    fn on_disconnect(_: &mut TestEngine, _: ExchangeId) -> Self::OnDisconnect {}
+    fn on_disconnect(_: &mut TestEngine, _: ExchangeId, _: Disconnect) -> Self::OnDisconnect {}
 }
 
 impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>

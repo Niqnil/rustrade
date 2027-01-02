@@ -302,7 +302,8 @@ pub struct RecordedMark {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum RecordedMarkKind {
-    /// A stream went down. Until its [`StreamUp`](Self::StreamUp), what it would have sent is
+    /// A stream went down, or the client lost the connection an account stream comes over and is
+    /// restoring it. Until its [`StreamUp`](Self::StreamUp), what it would have sent is
     /// missing: a market stream's prices, or an account stream's fills and balances, unless the
     /// venue sends them later. Prices, or quantities and balances, stay as they were last known.
     /// The PnL can still move, by what the other stream sends. Marked once, however often the
@@ -320,8 +321,9 @@ pub enum RecordedMarkKind {
     /// has none.
     ///
     /// For an account stream that is the account snapshot it starts with when it is opened again,
-    /// just after any fills it recovered. For market data it is the exchange's next event, which
-    /// can come over a connection that never went down while the other still is.
+    /// just after any fills it recovered, or the client's report that it restored the connection.
+    /// For market data it is the exchange's next event, which can come over a connection that never
+    /// went down while the other still is.
     StreamUp {
         /// The exchange it is a stream of.
         exchange: ExchangeIndex,

@@ -10,7 +10,7 @@ use crate::{
         algo::AlgoStrategy,
         cash_flow_attribution::CashFlowAttributionStrategy,
         close_positions::{ClosePositionsStrategy, close_open_positions_with_market_orders},
-        on_disconnect::OnDisconnectStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
 };
@@ -124,6 +124,7 @@ impl<Clock, State, ExecutionTxs, Risk> OnDisconnectStrategy<Clock, State, Execut
     fn on_disconnect(
         _: &mut Engine<Clock, State, ExecutionTxs, Self, Risk>,
         _: ExchangeId,
+        _: Disconnect,
     ) -> Self::OnDisconnect {
     }
 }

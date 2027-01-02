@@ -28,7 +28,7 @@ use rustrade::{
         algo::AlgoStrategy,
         cash_flow_attribution::CashFlowAttributionStrategy,
         close_positions::{ClosePositionsStrategy, build_ioc_market_order_to_close_position},
-        on_disconnect::OnDisconnectStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
     system::{
@@ -271,6 +271,7 @@ impl<Clock, State, ExecutionTxs, Risk> OnDisconnectStrategy<Clock, State, Execut
     fn on_disconnect(
         _: &mut Engine<Clock, State, ExecutionTxs, Self, Risk>,
         _: ExchangeId,
+        _: Disconnect,
     ) -> Self::OnDisconnect {
     }
 }

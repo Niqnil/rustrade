@@ -1,5 +1,6 @@
 use derive_more::Constructor;
 use fnv::FnvHashSet;
+use rustrade_execution::AccountConnection;
 use rustrade_instrument::{
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
@@ -173,6 +174,49 @@ impl ConnectivityStates {
         let previous = self.global();
         self.connectivity_index_mut(exchange).account = Health::Healthy;
         self.log_global_transition(previous);
+    }
+
+    /// Updates from a client's report that it lost its account connection, or has it back, with
+    /// the account stream still open.
+    ///
+    /// # Panics
+    /// As [`Self::update_from_account_snapshot`] does, for an exchange with no `ConnectivityState`.
+    pub(crate) fn update_from_account_connection(
+        &mut self,
+        exchange: &ExchangeIndex,
+        connection: AccountConnection,
+    ) {
+        let health = match connection {
+            AccountConnection::Lost => Health::Reconnecting,
+            AccountConnection::Restored => Health::Healthy,
+            // `#[non_exhaustive]`: what a new state says about the health is not known here.
+            _ => return,
+        };
+        let id = self.exchange_id(*exchange);
+        match health {
+            Health::Reconnecting => warn!(
+                exchange = %id,
+                "EngineState received a lost account connection - the client is restoring it"
+            ),
+            Health::Healthy => info!(
+                exchange = %id,
+                "EngineState received a restored account connection"
+            ),
+        }
+        let previous = self.global();
+        self.connectivity_index_mut(exchange).account = health;
+        self.log_global_transition(previous);
+    }
+
+    /// The [`ExchangeId`] of the venue at `exchange`.
+    ///
+    /// # Panics
+    /// Panics if there is none, as [`Self::connectivity_index`] does.
+    pub(crate) fn exchange_id(&self, exchange: ExchangeIndex) -> ExchangeId {
+        self.exchanges
+            .get_index(exchange.index())
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("ConnectivityStates does not contain: {exchange}"))
     }
 
     /// Updates from an exchange MarketStream disconnection.
@@ -561,12 +605,16 @@ impl ConnectivityState {
         self.market_data
     }
 
-    /// Status of the account stream: [`Health::Healthy`] from an account snapshot until the stream
-    /// ends, and [`Health::Reconnecting`] before the first snapshot and from then until the next.
+    /// Status of the account connection.
+    ///
+    /// - [`Health::Healthy`] from an account snapshot, or from the client's report that it has
+    ///   [`Restored`](AccountConnection::Restored) the connection.
+    /// - [`Health::Reconnecting`] before the first snapshot, from the end of the account stream,
+    ///   and from the client's report that it [`Lost`](AccountConnection::Lost) the connection.
     ///
     /// What `Healthy` does not say:
-    /// - **That the connection never dropped.** A client that restores its own connection keeps its
-    ///   stream open meanwhile, and nothing here shows it. All the library's live clients do: see
+    /// - **That the connection is up this instant.** A client finds a silent connection only by a
+    ///   missed heartbeat. Which clients report their connection is in
     ///   [`rustrade_execution::client`].
     /// - **That the state matches the venue's.** A snapshot corrects no position. The `Engine`
     ///   reports a difference as

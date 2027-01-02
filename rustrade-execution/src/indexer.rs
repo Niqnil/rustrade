@@ -136,6 +136,7 @@ impl AccountEventIndexer {
             AccountEventKind::StreamTerminated(reason) => {
                 AccountEventKind::StreamTerminated(reason)
             }
+            AccountEventKind::Connection(connection) => AccountEventKind::Connection(connection),
             // Venue-native names throughout, read by whoever restores the venue, not indexed.
             AccountEventKind::VenueCheckpoint(checkpoint) => {
                 AccountEventKind::VenueCheckpoint(checkpoint)
@@ -1345,6 +1346,24 @@ mod tests {
             matches!(indexed.kind, AccountEventKind::StreamTerminated(r) if r == reason),
             "expected StreamTerminated to pass through unchanged",
         );
+    }
+
+    #[test]
+    fn account_event_passes_a_connection_report_through_verbatim() {
+        use crate::AccountConnection;
+
+        let indexer = binance_indexer();
+        for report in [AccountConnection::Lost, AccountConnection::Restored] {
+            let indexed = indexer
+                .account_event(UnindexedAccountEvent::new(
+                    ExchangeId::BinanceSpot,
+                    AccountEventKind::Connection(report),
+                ))
+                .unwrap();
+
+            assert_eq!(indexed.exchange, indexer.map.exchange.key);
+            assert!(matches!(indexed.kind, AccountEventKind::Connection(r) if r == report));
+        }
     }
 
     /// A failed re-init never fails to index: its client error is indexed as

@@ -45,8 +45,10 @@ use rustrade::{
     risk::DefaultRiskManager,
     statistic::time::Daily,
     strategy::{
-        algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
     system::config::ExecutionConfig,
@@ -404,6 +406,7 @@ impl
             DefaultRiskManager<BacktestState>,
         >,
         _: ExchangeId,
+        _: Disconnect,
     ) -> Self::OnDisconnect {
     }
 }

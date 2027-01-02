@@ -53,7 +53,7 @@ use rustrade::{
         algo::AlgoStrategy,
         cash_flow_attribution::{CashFlowAttributionStrategy, route_to_base},
         close_positions::ClosePositionsStrategy,
-        on_disconnect::OnDisconnectStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
 };
@@ -2455,7 +2455,8 @@ impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRis
 {
     type OnDisconnect = ();
 
-    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId) -> Self::OnDisconnect {}
+    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId, _: Disconnect) -> Self::OnDisconnect {
+    }
 }
 
 impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
@@ -2524,7 +2525,8 @@ impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRis
 {
     type OnDisconnect = ();
 
-    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId) -> Self::OnDisconnect {}
+    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId, _: Disconnect) -> Self::OnDisconnect {
+    }
 }
 
 impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
@@ -2798,7 +2800,8 @@ impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRis
 {
     type OnDisconnect = ();
 
-    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId) -> Self::OnDisconnect {}
+    fn on_disconnect(_: &mut TestEngine<Self>, _: ExchangeId, _: Disconnect) -> Self::OnDisconnect {
+    }
 }
 
 impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
