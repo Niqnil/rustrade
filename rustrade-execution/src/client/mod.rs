@@ -14,6 +14,11 @@
 //! [`binance`](binance#account-stream-reconnection) and
 //! [`AlpacaClient`](alpaca::AlpacaClient)'s `account_stream`).
 //!
+//! Only the Binance clients report a dropped connection, and its return, as
+//! [`AccountEventKind::Connection`](crate::AccountEventKind::Connection) (see
+//! [`binance`](binance#account-stream-reconnection)). With the others an outage they recover from
+//! themselves is not shown, and the `rustrade` engine reads the account as healthy through it.
+//!
 //! "Ended-order Recovery" is whether a reconnect reports how an order the client held as live
 //! ended while the stream was down, and only those clients implement [`OrderStatusClient`]. The
 //! last column is when [`ExecutionClient::cancel_order`] answers `Ok`. Only for "cancelled" has the
@@ -110,6 +115,10 @@ pub mod unknown_outcome;
 // The account streams' reconnect budget. Gated on the clients that use it.
 #[cfg(any(feature = "alpaca", feature = "binance"))]
 pub(crate) mod reconnect_budget;
+
+// The reports of an account connection lost and restored. Gated on the clients that use it.
+#[cfg(feature = "binance")]
+pub(crate) mod connection_report;
 
 // An open order from a venue's order listing, with the terms the listing states. Gated on the
 // clients that use it.
@@ -656,7 +665,8 @@ where
     ///   is its instrument, whose span is its time, and whose reason is
     ///   [`FillRecoveryFailure::Processing`]. A fill dropped without a report is lost.
     /// - **Pass on the events it does not process**, the snapshot included. Without the snapshot,
-    ///   the engine reads the account as reconnecting for as long as this stream lasts.
+    ///   the engine reads the account as reconnecting for as long as this stream lasts. The same
+    ///   holds for an [`AccountEventKind::Connection`] that reports a lost connection restored.
     /// - The manager sets no time limit: a slow step delays every event behind it.
     ///
     /// # What the manager does around it
@@ -673,6 +683,7 @@ where
     ///
     /// [`FillRecoveryFailure::Processing`]: crate::fill_recovery::FillRecoveryFailure::Processing
     /// [`AccountEventKind::FillRecoveryGaveUp`]: crate::AccountEventKind::FillRecoveryGaveUp
+    /// [`AccountEventKind::Connection`]: crate::AccountEventKind::Connection
     /// [`AccountEventKind::Snapshot`]: crate::AccountEventKind::Snapshot
     /// [`AccountEventKind::StreamTerminated`]: crate::AccountEventKind::StreamTerminated
     /// [`AccountEventKind::ReinitFailed`]: crate::AccountEventKind::ReinitFailed

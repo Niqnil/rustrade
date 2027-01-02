@@ -415,7 +415,6 @@ impl UnrecoveredFills {
     }
 
     /// Whether no gap is left.
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

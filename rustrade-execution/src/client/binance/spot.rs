@@ -76,6 +76,7 @@ use crate::{
     balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate, is_requested},
     client::{
         ExecutionClient, OrderStatusClient,
+        connection_report::ConnectionReporter,
         order_recovery::{
             KnownLiveOrders, Listed, OpenListing, OrderLookup, SharedKnownLiveOrders,
             UncheckedOrders, fetch_ended_by_key, recover_ended_orders,
@@ -2620,6 +2621,7 @@ async fn connection_manager(
     let mut restatement = BalanceRestatement::default();
     // The venue's clock and the latest balance time, from the events the stream delivers.
     let clock = StreamClock::shared(rate_limiter.signing_clock());
+    let mut report = ConnectionReporter::new(ExchangeId::BinanceSpot, tx.clone());
     let mut current_ws = initial_ws;
 
     loop {
@@ -2819,6 +2821,11 @@ async fn connection_manager(
                         read_spot_restatement(&rest, &rate_limiter, &assets, &clock, floor)
                     })
                     .await;
+                    // After the restatement's first read, but not held back by one that failed: it
+                    // is retried without end.
+                    if unrecovered.is_empty() && unchecked.is_empty() {
+                        report.restored();
+                    }
                     let next_check = unchecked.next_due(&unrecovered);
                     match unrecovered
                         .next_due()
@@ -2901,6 +2908,7 @@ async fn connection_manager(
                 HostMoment::now(),
                 disconnect_lookback(heartbeat_timed_out),
             ));
+            report.lost();
         }
 
         // --- Cleanup current connection ---
@@ -3622,6 +3630,7 @@ fn place_enums(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::AccountConnection;
     use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::*;
     use crate::client::dedup::{DedupEventKind, DedupKey};
@@ -7892,10 +7901,17 @@ mod tests {
             .rate_limiter
             .on_rate_limited(Some(Duration::from_secs(60)));
 
-        let event = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("the stream ends rate-limited within the timeout")
-            .expect("it reports why before it ends");
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("the stream ends rate-limited within the timeout")
+        };
+        let lost = next().await.expect("it reports the drop");
+        assert_eq!(
+            lost.kind,
+            AccountEventKind::Connection(AccountConnection::Lost)
+        );
+        let event = next().await.expect("it reports why before it ends");
 
         match event.kind {
             AccountEventKind::StreamTerminated(StreamTerminationReason::RateLimited {
@@ -7906,7 +7922,7 @@ mod tests {
             ),
             other => panic!("expected a rate-limited termination, got {other:?}"),
         }
-        assert!(stream.next().await.is_none(), "the stream has ended");
+        assert!(next().await.is_none(), "the stream has ended");
         assert_eq!(subscribes.load(Ordering::SeqCst), 1);
     }
 
@@ -7994,7 +8010,8 @@ mod tests {
     }
 
     /// After its connection drops and the stream reconnects by itself, it reads the account's
-    /// balances and delivers each one it was opened for as a balance snapshot.
+    /// balances and delivers each one it was opened for as a balance snapshot, between its reports
+    /// that the connection was lost and is restored.
     #[tokio::test]
     async fn a_reconnect_restates_the_balances() {
         fn dropped_once(n: usize) -> test_ws_api::Lifetime {
@@ -8023,16 +8040,27 @@ mod tests {
             .await
             .unwrap();
 
-        let restated = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let event = futures::StreamExt::next(&mut stream).await.unwrap();
-                if let AccountEventKind::BalanceSnapshot(balance) = event.kind {
-                    break balance.0;
-                }
-            }
-        })
+        let events = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures::StreamExt::collect::<Vec<_>>(futures::StreamExt::take(&mut stream, 3)),
+        )
         .await
-        .expect("the balances are restated after the reconnect");
+        .expect("the connection is restored");
+        let [lost, restated, restored] = &events[..] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            lost.kind,
+            AccountEventKind::Connection(AccountConnection::Lost)
+        );
+        assert_eq!(
+            restored.kind,
+            AccountEventKind::Connection(AccountConnection::Restored)
+        );
+        let AccountEventKind::BalanceSnapshot(restated) = &restated.kind else {
+            panic!("{restated:?}")
+        };
+        let restated = &restated.0;
         assert_eq!(restated.asset, btc);
         assert_eq!(restated.balance, Balance::new(Decimal::ONE, Decimal::ONE));
     }

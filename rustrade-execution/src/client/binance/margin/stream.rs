@@ -32,6 +32,7 @@ use crate::{
     AccountEventKind, InstrumentBalanceUpdate, UnindexedAccountEvent,
     balance::{AssetBalanceUpdate, BalanceUpdate, MarginDetails},
     client::{
+        connection_report::ConnectionReporter,
         order_recovery::{KnownLiveOrders, SharedKnownLiveOrders, UncheckedOrders},
         reconnect_budget::{BackoffLimits, ReconnectBudget},
     },
@@ -1034,6 +1035,7 @@ impl<K: ListenKeys> MarginStream<K> {
         let mut unchecked = UncheckedOrders::default();
         // The balances a reconnect has yet to restate, read once its fills have been recovered.
         let mut restatement = BalanceRestatement::default();
+        let mut report = ConnectionReporter::new(ExchangeId::BinanceMargin, self.tx.clone());
         let mut current = Some(initial);
 
         loop {
@@ -1088,6 +1090,7 @@ impl<K: ListenKeys> MarginStream<K> {
                     &mut unrecovered,
                     &mut unchecked,
                     &mut restatement,
+                    &mut report,
                 )
                 .await;
 
@@ -1100,6 +1103,7 @@ impl<K: ListenKeys> MarginStream<K> {
                 HostMoment::now(),
                 lookback,
             ));
+            report.lost();
             if self.tx.is_closed() {
                 debug!("BinanceMargin connection manager exiting");
                 return;
@@ -1122,6 +1126,7 @@ impl<K: ListenKeys> MarginStream<K> {
         unrecovered: &mut UnrecoveredFills,
         unchecked: &mut UncheckedOrders,
         restatement: &mut BalanceRestatement,
+        report: &mut ConnectionReporter,
     ) -> SessionEnd {
         let Session {
             listen_key,
@@ -1183,6 +1188,11 @@ impl<K: ListenKeys> MarginStream<K> {
                     )
                 })
                 .await;
+                // After the restatement's first read, but not held back by one that failed: it is
+                // retried without end.
+                if unrecovered.is_empty() && unchecked.is_empty() {
+                    report.restored();
+                }
                 let next_check = unchecked.next_due(unrecovered);
                 match unrecovered
                     .next_due()
@@ -1380,6 +1390,7 @@ async fn close(ws: &mut WebSocket) {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::AccountConnection;
     use crate::{
         client::{binance::shared::SIGNAL_RECOVERY_LOOKBACK_MS, dedup::new_dedup_cache},
         order::{
@@ -3220,8 +3231,18 @@ mod tests {
             vec![call, restored],
             After::Answer,
         );
-        let received = async { (rx.recv().await.unwrap(), rx.recv().await.unwrap()) };
-        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+        // The reports of the connection lost and restored arrive between them.
+        let received = async {
+            let mut notices = Vec::new();
+            while notices.len() < 2 {
+                let event = rx.recv().await.unwrap();
+                if !matches!(event.kind, AccountEventKind::Connection(_)) {
+                    notices.push(notice_kind(&event));
+                }
+            }
+            notices
+        };
+        let notices = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {
                 () = server => panic!("the server stopped before both notices arrived"),
                 received = received => received,
@@ -3229,8 +3250,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(notice_kind(&first), NoticeKind::MarginCall);
-        assert_eq!(notice_kind(&second), NoticeKind::MarginRestored);
+        assert_eq!(
+            notices,
+            [NoticeKind::MarginCall, NoticeKind::MarginRestored]
+        );
         assert_eq!(*keys.issued.lock().unwrap(), 2);
 
         drop(rx);
@@ -3536,6 +3559,140 @@ mod tests {
             drop(rx);
             task.abort();
         }
+    }
+
+    /// A cross stream on BTCUSDT whose venue answers a fills read with `trades`, and a balance
+    /// read with one BTC balance. The returned server has to outlive the stream.
+    async fn recovering_stream(
+        url: String,
+        trades: wiremock::ResponseTemplate,
+    ) -> (
+        wiremock::MockServer,
+        MarginStream<Arc<FakeKeys>>,
+        mpsc::UnboundedReceiver<UnindexedAccountEvent>,
+    ) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let venue = MockServer::start().await;
+        let account = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "userAssets": [{
+                "asset": "BTC", "free": "1", "locked": "0", "borrowed": "0", "interest": "0",
+                "netAsset": "1",
+            }],
+        }));
+        for (read, answer) in [
+            ("/sapi/v1/margin/myTrades", trades),
+            ("/sapi/v1/margin/account", account),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(read))
+                .respond_with(answer)
+                .mount(&venue)
+                .await;
+        }
+        let keys = Arc::new(FakeKeys::default());
+        let (mut stream, rx) = margin_stream(&keys, url, StreamAccount::Cross);
+        stream.rest = Arc::new(MarginTradingRestApi::from_config(
+            ConfigurationRestApi::builder()
+                .api_key("key")
+                .api_secret("secret")
+                .base_path(venue.uri())
+                .build()
+                .unwrap(),
+        ));
+        stream.instruments = vec![btcusdt()];
+        stream.assets = vec![AssetNameExchange::new("BTC")];
+        (venue, stream, rx)
+    }
+
+    /// The next event within ten seconds, as the name of its kind or its connection report.
+    async fn next_name(rx: &mut mpsc::UnboundedReceiver<UnindexedAccountEvent>) -> &'static str {
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        match event.unwrap().unwrap().kind {
+            AccountEventKind::Connection(AccountConnection::Lost) => "lost",
+            AccountEventKind::Connection(AccountConnection::Restored) => "restored",
+            AccountEventKind::Trade(_) => "fill",
+            AccountEventKind::BalanceSnapshot(_) => "balance",
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// A dropped connection is reported at once, before any attempt to reconnect, and only once
+    /// though the first attempt fails. Its return is reported after the missed fill.
+    #[tokio::test]
+    async fn an_outage_is_reported_lost_at_once_and_restored_after_what_it_missed() {
+        let (listener, url) = listen().await;
+        let fill = serde_json::json!([{
+            "commission": "0.1", "commissionAsset": "USDT", "id": 7, "isBestMatch": true,
+            "isBuyer": true, "isMaker": false, "orderId": 70, "price": "100", "qty": "1",
+            "symbol": "BTCUSDT", "isIsolated": false, "time": Timestamp::now().as_millisecond(),
+        }]);
+        let trades = wiremock::ResponseTemplate::new(200).set_body_json(fill);
+        let (_venue, stream, mut rx) = recovering_stream(url, trades).await;
+        let task = tokio::spawn(async move {
+            let session = stream.open().await.unwrap();
+            stream.run(session).await;
+        });
+
+        let expired = push(
+            serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
+        );
+        serve(&listener, "key-1", vec![], vec![expired], After::Answer).await;
+        assert_eq!(next_name(&mut rx).await, "lost");
+
+        // The first attempt is refused, and takes a key of its own.
+        drop(listener.accept().await.unwrap());
+        assert!(rx.try_recv().is_err(), "nothing until it is back");
+
+        let received = async {
+            [
+                next_name(&mut rx).await,
+                next_name(&mut rx).await,
+                next_name(&mut rx).await,
+            ]
+        };
+        tokio::select! {
+            () = serve(&listener, "key-3", vec![], vec![], After::Answer) => {
+                panic!("the server stopped before the connection was restored")
+            }
+            received = received => assert_eq!(received, ["fill", "balance", "restored"]),
+        }
+        task.abort();
+    }
+
+    /// While a read of the missed fills has yet to succeed, the connection is not reported
+    /// restored, though it is up and the balances are restated.
+    #[tokio::test]
+    async fn a_connection_is_not_reported_restored_while_its_fills_are_unread() {
+        let (listener, url) = listen().await;
+        let refused = wiremock::ResponseTemplate::new(400)
+            .set_body_json(serde_json::json!({ "code": -1100, "msg": "Illegal characters." }));
+        let (_venue, stream, mut rx) = recovering_stream(url, refused).await;
+        let task = tokio::spawn(async move {
+            let session = stream.open().await.unwrap();
+            stream.run(session).await;
+        });
+
+        let expired = push(
+            serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
+        );
+        serve(&listener, "key-1", vec![], vec![expired], After::Answer).await;
+        assert_eq!(next_name(&mut rx).await, "lost");
+
+        let received = async {
+            assert_eq!(next_name(&mut rx).await, "balance");
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+        };
+        tokio::select! {
+            () = serve(&listener, "key-2", vec![], vec![], After::Answer) => {
+                panic!("the server stopped before the balances were restated")
+            }
+            received = received => assert!(received.is_err(), "{received:?}"),
+        }
+        task.abort();
     }
 
     /// A balance event the stream delivered sets the floor of the restatement after the next
@@ -3981,6 +4138,7 @@ mod tests {
         let task = tokio::spawn(stream.run(session.unwrap()));
         ws.close(None).await.unwrap();
 
+        assert_eq!(next_name(&mut rx).await, "lost");
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("the stream ends rate-limited within the timeout")
@@ -4028,6 +4186,7 @@ mod tests {
         let task = tokio::spawn(stream.run(session.unwrap()));
         ws.close(None).await.unwrap();
 
+        assert_eq!(next_name(&mut rx).await, "lost");
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("the stream ends rate-limited within the timeout")

@@ -7,16 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: `OnDisconnectStrategy::on_disconnect` takes a third argument, `Disconnect`**
+  (`rustrade`, #1465), which says what was lost: `MarketStream`, `AccountStream`, or
+  `AccountConnection`, a connection the client is restoring itself. The last is new, and is often
+  short: Binance closes each connection once a day. A strategy that cancels its orders or stops
+  trading on a disconnect may want to leave it out. To keep the behaviour from before, do nothing
+  for `AccountConnection`.
+
 ### Fixed
 
+- **An account no longer reads as healthy while a Binance client restores its own connection**
+  (`rustrade-execution`, `rustrade`, #1465). The client keeps its account stream open through an
+  outage, so the engine was not told. It now sends the new `AccountEventKind::Connection`: `Lost` as
+  soon as it finds the connection down, and `Restored` once it is back and the missed fills and
+  ended orders are recovered or given up on. The engine sets the account's `Health` from both, and a
+  recording marks the outage. A read of the missed fills that fails is retried after a minute or
+  more, and the account stays `Reconnecting` until then. Alpaca, IBKR and Hyperliquid do not report
+  it yet.
 - **An order's answer no longer marks a venue's account as healthy while its account stream is
   down** (`rustrade`, #1451). The answer to any order request set the account's `Health` to
   `Healthy`, even a cancel that failed because the venue could not be reached. The health stayed
   wrong until the stream was back, so a strategy or monitor reading it, or
   `ConnectivityStates::global()`, saw a healthy venue while fills were not arriving. Now only an
   account `Snapshot` sets it. Every stream the `ExecutionManager` opens delivers one, and so does
-  every simulated venue at the start. A connection that a client restores itself, without ending
-  its stream, is still not shown.
+  every simulated venue at the start.
   - **Breaking** if you pass account events to an `Engine` or an `EngineState` yourself: pass an
     `AccountEventKind::Snapshot` at the start and after each `Reconnecting`, or the account is never
     `Healthy`. The same goes for a backtest whose auxiliary events hold a `Reconnecting`.
