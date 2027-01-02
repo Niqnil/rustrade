@@ -352,16 +352,18 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    One that needs what this release adds to another of them (as `rustrade-chart` needs
    `rustrade::recording`) can only follow it: push the release tag, and the run fails at the new
    crate, with those it depends on already out. Publish the new crate by hand from the tag, add its
-   trusted publisher, and re-run the failed job as below, which skips the crates already there and
-   creates the GitHub Release. By hand, lift the 7-day minimum publish age (`.cargo/config.toml`)
-   for that one command, since the crates it depends on are minutes old, and skip the local build,
-   since the run's validate job has built and tested that commit. `publish.yml` does both:
+   trusted publisher, and re-run the failed job as below, which skips the crates already there,
+   publishes any that are left and creates the GitHub Release. By hand, lift the 7-day minimum
+   publish age (`.cargo/config.toml`) for that one command, since the crates it depends on are
+   minutes old. Also skip the local build, so that no build script or proc macro runs while your
+   token is set; the run's validate job has built and tested that commit. The publish workflow does
+   both:
 
    ```bash
    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate> --no-verify
    ```
 
-   **A failed publish does not need a version bump.** Before publishing a crate, the script looks
+   **A failed publish seldom needs a version bump.** Before publishing a crate, the script looks
    up its exact version in the crates.io sparse index, so crates already there are skipped and a
    re-run resumes where it stopped. If the tagged commit is right and the cause lies outside it (a
    new crate, a missing trusted publisher, a slow index), re-run the failed job. It gets a fresh
@@ -371,13 +373,15 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    gh run rerun <run-id> --failed --repo Niqnil/rustrade
    ```
 
-   A re-run uses the same commit. If the fix changes a file, delete the tag and push it again on the
-   fixed commit. A crate already published is skipped there too, so it keeps the content it has:
+   A re-run uses the same commit. If the fix changes a crate that is already published, release a
+   new version: the old one keeps the content it has, and the crates published after it would
+   depend on that. If the fix changes anything else, bring it to `main` first (steps 3 and 4), then
+   delete the tag and push it again on the new merge commit:
 
    ```bash
    git push origin :refs/tags/vx.y.z
    git tag -d vx.y.z
-   # fix the cause, then re-tag and re-push as in step 5
+   # then re-tag and re-push as in step 5
    ```
 
 ## Scope: Library or Downstream
