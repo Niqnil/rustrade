@@ -50,18 +50,28 @@ use thiserror::Error;
 /// restored, both skip a split delivered again, settle an adjusted option at its adjusted strike,
 /// and can undo the last split on the same terms as before the checkpoint.
 ///
-/// A split does not reach the engine through the venue's account stream, so one given to the two
-/// around a checkpoint can be in one half alone. Deliver such a split to both again after the
-/// restore: the one that has it skips it, and the other applies it. But where only the venue has it
-/// and adjusted open orders for it
-/// ([`SplitAction::Adjust`](rustrade_execution::client::mock::SplitAction::Adjust), not the
-/// default), the engine takes those orders up as adjusted and then rescales them a second time. It
-/// holds the wrong price and quantity for them until the venue next reports them.
+/// The venue puts a split on its account stream as it applies it, in order with the checkpoint, so
+/// one from before the checkpoint is in both halves and one from after it in neither. Apply the
+/// latter to the venue again after the restore, before trading on: until then the venue holds the
+/// old scale.
+///
+/// If the stream lost a split before the checkpoint, the venue's half alone has it. Call the venue
+/// for it again then, with the same arguments, once the engine has the restored venue's first
+/// account snapshot and before trading on: the venue announces the split again, with a report of
+/// each open order it concerns. That brings the engine level with the venue only if neither the
+/// instrument nor an option the split adjusted has traded since. Otherwise the engine rescales the
+/// fills of them it was told of since with the rest, and the venue refuses to undo the split.
+///
+/// If the stream lost the undoing of a split, call the venue for the undoing again in the same way.
+/// An engine told of a fill of the instrument, or of an option the split adjusted, since the
+/// undoing refuses it and keeps the split. See
+/// [`PaperVenue::apply_corporate_action`](crate::execution::paper::PaperVenue::apply_corporate_action).
 ///
 /// A checkpoint written before [`corporate_actions`](Self::corporate_actions) existed (0.27.0 and
 /// earlier) reads with none, though its venue half holds the venue's. If it was taken after a
-/// split, build the engine with each adjusted option at its adjusted strike, and do not deliver
-/// that split again: the engine would apply it a second time. It cannot be undone.
+/// split, build the engine with each adjusted option at its adjusted strike, and give that split
+/// neither to the engine nor to the venue again: the venue would announce it, and the engine would
+/// apply it a second time. It cannot be undone.
 ///
 /// # Saving and reading it back
 /// Serialise it whole. It carries one format [`version`](Self::version) for both halves, which
