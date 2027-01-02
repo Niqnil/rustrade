@@ -145,10 +145,18 @@
   const draw = (data, asset) => {
     let clock = 0;
     const times = data.t.map((delta) => (clock += delta) / 1000);
-    const line = (values) => {
-      const points = [];
-      values.forEach((value, slot) => { if (value !== null) points.push({ time: times[slot], value }); });
-      return points;
+    // Gives `series` the values it has at `slots`. Zoomed out, the library merges a series' points by their number,
+    // as if there were one on every bar, so a line of few would lose points far apart on the screen. This has it
+    // wait until even the widest gap between two of them is thinner than a pixel.
+    const plot = (series, slots, values) => {
+      const widest = slots.reduce((most, slot, at) => (at ? Math.max(most, slot - slots[at - 1]) : most), 1);
+      series.applyOptions({ conflationThresholdFactor: 1 / widest });
+      series.setData(slots.map((slot, at) => ({ time: times[slot], value: values[at] })));
+    };
+    // The same, of a value or null for every slot.
+    const line = (series, values) => {
+      const slots = [...values.keys()].filter((slot) => values[slot] !== null);
+      plot(series, slots, slots.map((slot) => values[slot]));
     };
     const style = getComputedStyle(document.body);
     const colour = (name) => style.getPropertyValue(name).trim();
@@ -198,7 +206,7 @@
           const volume = chart.addSeries(L.HistogramSeries, {
             ...plain, lastValueVisible: false, priceScaleId: 'volume', priceFormat: { type: 'volume' }, color: '#8a93a055',
           }, pane);
-          volume.setData(line(read(data.c.v)));
+          line(volume, read(data.c.v));
           chart.priceScale('volume', pane).applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
           priced.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.18 } });
         }
@@ -206,7 +214,7 @@
         const values = read(data.x);
         prices = format(values, PRICE, data.x.s);
         priced = chart.addSeries(L.LineSeries, { ...plain, color: LINES[0], title: 'Price', priceFormat: prices }, pane);
-        priced.setData(line(values));
+        line(priced, values);
       }
     }
 
@@ -219,19 +227,17 @@
         color: (indicator.colour !== null && rgb(indicator.colour)) || LINES[(number + 1) % LINES.length],
       };
       let slot = 0;
-      chart.addSeries(L.LineSeries, options, over ? 0 : panels.get(indicator.panel))
-        .setData(indicator.s.map((step, point) => ({ time: times[slot += step], value: indicator.v[point] })));
+      plot(chart.addSeries(L.LineSeries, options, over ? 0 : panels.get(indicator.panel)), indicator.s.map((step) => (slot += step)), indicator.v);
     });
     if (data.q) {
       const values = read(data.q);
-      chart.addSeries(L.HistogramSeries, { ...plain, title: 'Position', color: '#5c85d6', priceFormat: format(values, PRICE, data.q.s) }, next(1))
-        .setData(line(values));
+      line(chart.addSeries(L.HistogramSeries, { ...plain, title: 'Position', color: '#5c85d6', priceFormat: format(values, PRICE, data.q.s) }, next(1)), values);
     }
     if (data.p || data.a) {
       next(1.6);
       const made = (column, options) => {
         const values = read(column);
-        chart.addSeries(L.LineSeries, { ...plain, ...options, priceFormat: format(values, MONEY, column.s) }, pane).setData(line(values));
+        line(chart.addSeries(L.LineSeries, { ...plain, ...options, priceFormat: format(values, MONEY, column.s) }, pane), values);
       };
       if (data.a) made(data.a, { lineWidth: 1, color: LINES[1], title: `Total PnL, ${asset}` });
       if (data.p) made(data.p, { lineWidth: 2, color: LINES[0], title: `PnL, ${asset}` });
@@ -285,7 +291,7 @@
           ...plain, lastValueVisible: false, lineVisible: false, pointMarkersVisible: true, color: colour('--soft'),
           priceFormat: prices,
         }, 0);
-        points.setData(outside.map(([slot, fills]) => ({ time: times[slot], value: Number(fills.at(-1).p) })));
+        plot(points, outside.map(([slot]) => slot), outside.map(([, fills]) => Number(fills.at(-1).p)));
         mark(points, shown.filter(({ fill }) => bare(fill.s)));
       }
     }

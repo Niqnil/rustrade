@@ -144,7 +144,9 @@
 //!
 //! When there are more candles than pixels, the browser merges neighbours to draw them, and shows
 //! them all again when zoomed in. Merged candles and drawdowns keep their extremes. A merged line,
-//! such as the PnL, shows one value for each merged group, the one furthest from where it ends.
+//! such as the PnL, shows one value for each merged group, the one furthest from where it ends. A
+//! line with a value on only some of the bars is merged once even the widest gap between two of its
+//! values is thinner than a pixel, so none that can be told from the next is lost.
 //!
 //! # Data licences
 //!
