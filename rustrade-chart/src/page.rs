@@ -28,7 +28,7 @@ pub(crate) fn html(title: &str, views: Vec<Entry>) -> Result<String, ChartError>
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{title}</title>\n<style>\n{STYLE}</style>\n</head>\n<body>\n\
          <header><h1>{title}</h1><label>Show <select id=\"view\"></select></label>\
-         <dl id=\"figures\"></dl></header>\n\
+         <dl id=\"figures\"></dl><ul id=\"key\"></ul></header>\n\
          <main id=\"chart\"></main><div id=\"tip\" hidden></div>\n\
          <footer>Times are UTC. Charts by {notice}</footer>\n\
          <script id=\"index\" type=\"application/json\">{index}</script>\n"

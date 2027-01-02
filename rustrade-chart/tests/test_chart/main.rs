@@ -55,6 +55,7 @@ use rustrade_integration::collection::one_or_many::OneOrMany;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod doubt;
 mod image;
 
 const EXCHANGE: ExchangeId = ExchangeId::Simulated;

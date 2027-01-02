@@ -73,9 +73,39 @@
 //! than the interval, the position, PnL and drawdown therefore change once an interval, some
 //! candles after the fill that changed them.
 //!
-//! An instrument's view runs from its first candle, fill or sample to its last. Without candles,
-//! the points of its indicators count too. What the total PnL did before and after is only in the
-//! view of the quote asset.
+//! An instrument's view runs from its first candle, fill, sample or mark to its last. Without
+//! candles, the points of its indicators count too. What the total PnL did before and after is only
+//! in the view of the quote asset.
+//!
+//! # Where a run may be wrong or incomplete
+//!
+//! A live or paper run's streams can go down, and its recording says when:
+//! [`Recording::marks`](rustrade::recording::Recording::marks). The chart shows that behind the
+//! candles and in every panel, with a legend, and in the HTML file with the details where the
+//! pointer is.
+//! - **Market data down:** a band with a solid edge at its top. No prices came, so an open position
+//!   kept its last one, and a flat PnL says nothing of the market. Candles given from a history may
+//!   show what the run missed.
+//! - **Account stream down, or fills may be missing:** a band with a solid edge at its bottom. The
+//!   position and the PnL are of the fills the run knew of. It is also over a span of fills that
+//!   recovery gave up reading.
+//! - **Position differed from the venue's:** a diamond at the top, where the two were compared.
+//!   They may have differed for longer.
+//! - **A mark this version cannot read:** a grey diamond, a row lower, in every view. Usually a
+//!   later version of the library recorded it. A damaged one looks the same.
+//!
+//! An instrument's view has the marks that concern that instrument. The total PnL drawn in it is of
+//! every instrument quoted in the asset, and what concerns only the others is not marked there. The
+//! total's own view has the marks of them all.
+//!
+//! A part with no mark is not known to be complete: see the
+//! [limits of a recording](rustrade::recording#limits).
+//!
+//! A view without candles has a place only for each instant recorded, so an outage in which nothing
+//! was recorded is two bars wide there, however long it lasted.
+//!
+//! Each view holds the text of its own marks, so a file of many instruments grows with the number
+//! of instruments times the number of marks.
 //!
 //! # Images
 //!
@@ -94,7 +124,8 @@
 //! }
 //! ```
 //!
-//! It has the panels the HTML file has, with a legend in place of the text shown at the pointer.
+//! It has the panels and the marks the HTML file has, with a legend in place of the text shown at
+//! the pointer.
 //!
 //! An image has room for a few hundred bars, so in a longer view neighbours are merged, and the
 //! image says how many. A merged candle has the first one's open, the last one's close, the highest
@@ -121,6 +152,9 @@
 //! read them out of it. Some data providers let you share a chart but not the data behind it. If
 //! yours forbids passing its data on, sharing the file may be a breach: check the terms first.
 //!
+//! Where fills were given up, the HTML file also holds the reason as it was recorded, which can be
+//! the text of an error from the venue or from its client. An image does not.
+//!
 //! An image holds what it shows and no more. In an SVG that is the place of each candle drawn, from
 //! which its prices can be worked out nearly exactly when the image is of few bars. A PNG gives them
 //! only as finely as its pixels.
@@ -133,11 +167,12 @@
 //! where the chart is shown, and for a copy of the licence. The file has all three, so leave them
 //! in if you change it. The images are drawn without it.
 
-// Silence unused_crate_dependencies for a dev-dependency used only by the example and `tests/`.
+// Silence unused_crate_dependencies for dev-dependencies used only by the examples and `tests/`.
 #[cfg(test)]
-use rustrade_integration as _;
+use {rustrade_integration as _, tokio as _};
 
 mod chart;
+mod doubt;
 mod encode;
 mod image;
 mod page;

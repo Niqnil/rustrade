@@ -1,7 +1,7 @@
 //! What each view of a run holds: its series, all on one time axis.
 
 use crate::{
-    Chart, ChartError, Indicator, View,
+    Chart, ChartError, Indicator, View, doubt,
     encode::TooLarge,
     slots::{Drawdown, Slots, millis},
 };
@@ -41,6 +41,8 @@ pub(crate) struct Series<'a> {
     pub(crate) drawdown: Vec<Option<Drawdown>>,
     pub(crate) fills: Vec<Fill<'a>>,
     pub(crate) indicators: Vec<Line<'a>>,
+    /// What may be wrong or missing in these.
+    pub(crate) doubts: Vec<doubt::Placed>,
 }
 
 /// A fill and the slot it is in.
@@ -168,9 +170,11 @@ impl<'a> Series<'a> {
     ) -> Result<Self, ChartError> {
         let total = activity.totals.get(&asset);
         let samples = total.map_or(&[][..], |total| &total.samples);
+        let doubts = doubts(chart.recording, View::Total(asset), !samples.is_empty());
         let asset = asset_name(chart.recording, asset)?;
         let name = format!("Total PnL in {asset}");
-        let slots = Slots::of(samples.iter().map(|sample| millis(sample.time)));
+        let sampled = samples.iter().map(|sample| millis(sample.time));
+        let slots = Slots::of(sampled.chain(doubt::instants(&doubts)));
         check_length(&name, &slots, limit)?;
         Ok(Self {
             asset,
@@ -183,6 +187,7 @@ impl<'a> Series<'a> {
             drawdown: drawdowns(&name, samples, &slots)?,
             fills: vec![],
             indicators: vec![],
+            doubts: doubt::place(doubts, &slots),
             name,
             slots,
         })
@@ -234,11 +239,20 @@ impl<'a> Series<'a> {
             .chain(samples.iter().map(|sample| sample.time))
             .chain(points.flat_map(|indicator| indicator.points.iter().map(|(time, _)| *time)))
             .map(millis);
-        let slots = Slots::new(candles, events).map_err(|time| ChartError::CandlesOutOfOrder {
-            instrument,
-            name: name.clone(),
-            time,
-        })?;
+        let mut events = events.peekable();
+        let doubts = doubts(
+            recording,
+            View::Instrument(instrument),
+            !candles.is_empty() || events.peek().is_some(),
+        );
+        let slots =
+            Slots::new(candles, events.chain(doubt::instants(&doubts))).map_err(|time| {
+                ChartError::CandlesOutOfOrder {
+                    instrument,
+                    name: name.clone(),
+                    time,
+                }
+            })?;
         check_length(&name, &slots, limit)?;
         let last = samples.iter().max_by_key(|sample| sample.time);
         let closed = activity.exits.get(&instrument).copied().unwrap_or(0);
@@ -287,9 +301,20 @@ impl<'a> Series<'a> {
                 .iter()
                 .map(|indicator| line(indicator, instrument, &name, &slots))
                 .collect::<Result<_, _>>()?,
+            doubts: doubt::place(doubts, &slots),
             name,
             slots,
         })
+    }
+}
+
+/// What may be wrong in `view`, or nothing if nothing else is in it, since there is then nothing to
+/// doubt.
+fn doubts(recording: &Recording, view: View, any: bool) -> Vec<doubt::Doubt> {
+    if any {
+        doubt::of(recording, view)
+    } else {
+        vec![]
     }
 }
 

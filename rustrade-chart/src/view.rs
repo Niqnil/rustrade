@@ -2,6 +2,7 @@
 
 use crate::{
     Chart, ChartError, Panel,
+    doubt::{self, Cause, Form},
     encode::{Column, TooLarge, deltas, pack},
     series::{self, Action, Activity, Series},
     slots::{Drawdown, Slots},
@@ -53,6 +54,42 @@ struct Data {
     fills: Vec<Fill>,
     #[serde(rename = "i")]
     indicators: Vec<Line>,
+    /// What may be wrong or missing, if anything.
+    #[serde(rename = "w", skip_serializing_if = "Option::is_none")]
+    doubts: Option<Doubts>,
+}
+
+/// What may be wrong or missing in a view.
+#[derive(Debug, Serialize)]
+struct Doubts {
+    /// What is drawn for each cause there is, in the order of a legend.
+    #[serde(rename = "k")]
+    causes: Vec<Doubted>,
+    /// Each on its own, for the pointer.
+    #[serde(rename = "n")]
+    notes: Vec<Note>,
+}
+
+/// Where the view is in doubt for one cause.
+#[derive(Debug, Serialize)]
+struct Doubted {
+    name: &'static str,
+    /// Its colour goes by this.
+    cause: Cause,
+    form: Form,
+    /// The first and the last slot of each stretch.
+    #[serde(rename = "s")]
+    slots: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Serialize)]
+struct Note {
+    #[serde(rename = "s")]
+    first: usize,
+    #[serde(rename = "e")]
+    last: usize,
+    #[serde(rename = "t")]
+    text: String,
 }
 
 /// Open, high and low as their distance from the close, which is small.
@@ -147,12 +184,36 @@ fn entry(series: Series<'_>) -> Result<Entry, ChartError> {
             .map_err(|large| large.within(view, "drawdown"))?,
         fills: series.fills.iter().map(fill).collect(),
         indicators: series.indicators.iter().map(line).collect(),
+        doubts: doubts(series.doubts),
     };
     Ok(Entry {
         packed: pack(&data)?,
         name: series.name,
         asset: series.asset,
         figures: series.figures,
+    })
+}
+
+fn doubts(placed: Vec<doubt::Placed>) -> Option<Doubts> {
+    let causes = Cause::ALL.into_iter().filter_map(|cause| {
+        let slots = doubt::bands(&placed, cause);
+        let doubted = Doubted {
+            name: cause.name(),
+            cause,
+            form: cause.form(),
+            slots,
+        };
+        (!doubted.slots.is_empty()).then_some(doubted)
+    });
+    let causes: Vec<_> = causes.collect();
+    let notes = placed.into_iter().map(|placed| Note {
+        first: placed.first,
+        last: placed.last,
+        text: placed.doubt.text,
+    });
+    (!causes.is_empty()).then(|| Doubts {
+        causes,
+        notes: notes.collect(),
     })
 }
 
