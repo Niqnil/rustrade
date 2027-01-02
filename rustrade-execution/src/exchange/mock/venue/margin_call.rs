@@ -705,12 +705,12 @@ impl SimulatedVenue {
 /// Exact while every quantity above one that ends it does too. A fee charged only from some order
 /// size breaks that, and the quantity found may then be more than the least.
 ///
-/// So does what the trade's size costs, where `sized`: past some quantity, closing one more loses
-/// the account more than it frees. The search then looks first for the one that ends it or is past
-/// that point, from one step up, as half of a large position could be past it already. What is left
-/// can fall again further on, once a price band bounds the price or the account's equity is below
-/// what an initial requirement counts, so where that one ends nothing it looks as it does without
-/// the cost.
+/// What the trade's size costs, where `sized`, breaks it too: past some quantity, closing one more
+/// loses the account more than it frees. The search then looks first for a quantity that ends it or
+/// is past that point, from one step up, as half of a large position could be past it already. What
+/// is left can fall again further on, once a price band bounds the price or the account's equity is
+/// below what an initial requirement counts, so where that one ends nothing it looks as it does
+/// without the cost. Where two ranges of quantities end it, the one found may be in the later.
 fn least_ending(
     position: Decimal,
     step: Decimal,
