@@ -121,8 +121,8 @@ use thiserror::Error;
 /// - **The venue's own closing trades** (a liquidation, a margin call, the sale of an option before
 ///   expiry) pay the impact of their size, but are not held to `max_share`: a venue that must close
 ///   a position does so at what it costs. A liquidation is sized before the impact is known, so a
-///   sale may be a little larger than the size it pays for, and a purchase may leave a little of
-///   what it could spend for the next pass. Where the window is
+///   sale may be larger than the size it pays for, by about as much as the impact moves its price,
+///   and a purchase may leave some of what it could spend for the next pass. Where the window is
 ///   not full they pay none, and the venue warns.
 ///
 /// # What it does not model

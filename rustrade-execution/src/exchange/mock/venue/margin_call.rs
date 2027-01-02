@@ -703,10 +703,14 @@ impl SimulatedVenue {
 /// ended.
 ///
 /// Exact while every quantity above one that ends it does too. A fee charged only from some order
-/// size breaks that, and the quantity found may then be more than the least. So does what the
-/// trade's size costs, where `sized`: past some quantity, closing one more loses the account more
-/// than it frees. The search then looks for the first that ends it or is past that point, from one
-/// step up, as half of a large position could be past it already.
+/// size breaks that, and the quantity found may then be more than the least.
+///
+/// So does what the trade's size costs, where `sized`: past some quantity, closing one more loses
+/// the account more than it frees. The search then looks first for the one that ends it or is past
+/// that point, from one step up, as half of a large position could be past it already. What is left
+/// can fall again further on, once a price band bounds the price or the account's equity is below
+/// what an initial requirement counts, so where that one ends nothing it looks as it does without
+/// the cost.
 fn least_ending(
     position: Decimal,
     step: Decimal,
@@ -728,10 +732,11 @@ fn least_ending(
         most = (most * Decimal::TWO).min(all);
     }
     let first = first_step(most, stops);
-    match ends(first) {
-        true => (first * step).min(position),
-        false => position,
-    }
+    let least = match ends(first) {
+        true => first,
+        false => first_step(all, ends),
+    };
+    (least * step).min(position)
 }
 
 /// The first number of steps that `holds`, or `most` if none below it does, where every number
@@ -810,7 +815,10 @@ mod tests {
             least(&|q| valley(q.min(d("20"))) - (q - d("20")).max(Decimal::ZERO) / d("10")),
             d("9")
         );
-        // None does at the least that is left, so all of it goes.
+        // Not at the least of the valley, but where what is left falls again after it.
+        let falls_again = |q| (valley(q) + d("11")).min(d("100") - q);
+        assert_eq!(least(&falls_again), d("100"));
+        // Nowhere, so all of it goes.
         assert_eq!(least(&|q| valley(q) + d("11")), d("300"));
     }
 }
