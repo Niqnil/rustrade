@@ -3155,11 +3155,6 @@ mod tests {
         );
     }
 
-    /// The venue's opening account state must reach the `Engine` before any market data.
-    ///
-    /// Besides seeding balances and instruments it is what marks the venue's account connection
-    /// healthy — `ConnectivityStates::update_from_account_event` flips on *any* account event — and
-    /// an `Engine` that never sees one waits on it forever.
     /// A request the venue's index cannot translate would otherwise be dropped unanswered, so it
     /// stops the run, naming the key.
     #[tokio::test]
@@ -3198,6 +3193,11 @@ mod tests {
         assert!(debug.contains("pending"), "{debug}");
     }
 
+    /// The venue's opening account state must reach the `Engine` before any market data.
+    ///
+    /// Besides seeding balances and instruments it is what marks the venue's account connection
+    /// healthy, as no other account event does, and an `Engine` that never sees one waits on it
+    /// forever.
     #[tokio::test]
     async fn venue_snapshots_are_emitted_before_any_source_event() {
         let mut harness = Harness::new(0, vec![market(10, dec!(100))]);

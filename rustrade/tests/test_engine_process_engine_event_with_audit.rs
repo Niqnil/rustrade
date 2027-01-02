@@ -10877,23 +10877,35 @@ fn test_order_deadline_awaiting_ack_is_dropped_by_a_drain() {
     ));
 }
 
-/// A deadline comes from the driver's own timer, so it is not evidence the account link is up.
+/// A deadline comes from the driver's own timer, an order's answer does not travel on the account
+/// stream, and missed fills are read before it is back in step. None shows that the stream is up,
+/// and neither does a balance. Only a snapshot does.
 #[test]
-fn test_order_deadline_does_not_mark_the_account_link_healthy() {
-    let (execution_tx, _execution_rx) = mpsc_unbounded();
-    let mut engine = build_engine(TradingState::Disabled, execution_tx);
-    let account = |engine: &TestEngine| {
-        engine
-            .state
-            .connectivity
-            .connectivity(&ExchangeId::BinanceSpot)
-            .account()
-    };
-    assert_eq!(account(&engine), Health::Reconnecting);
+fn test_only_a_snapshot_marks_the_account_link_healthy() {
+    for event in [
+        order_deadline_event(gen_cid(0), 1),
+        account_event_order_response(0, 1, Side::Buy, 1.0, 0.0),
+        account_event_trade(0, 1, Side::Buy, 100.0, 1.0),
+        account_event_balance(0, 1, 10.0, 10.0),
+    ] {
+        let (execution_tx, _execution_rx) = mpsc_unbounded();
+        let mut engine = build_engine(TradingState::Disabled, execution_tx);
+        let account = |engine: &TestEngine| {
+            engine
+                .state
+                .connectivity
+                .connectivity(&ExchangeId::BinanceSpot)
+                .account()
+        };
+        assert_eq!(account(&engine), Health::Reconnecting);
 
-    process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 1));
+        process_with_audit(&mut engine, event.clone());
+        assert_eq!(account(&engine), Health::Reconnecting, "{event:?}");
 
-    assert_eq!(account(&engine), Health::Reconnecting);
+        let snapshot = account_event_snapshot(&engine.state.assets);
+        process_with_audit(&mut engine, snapshot);
+        assert_eq!(account(&engine), Health::Healthy);
+    }
 }
 
 /// A deadline on an order with an amend in flight cancels it at once, by the id the venue last

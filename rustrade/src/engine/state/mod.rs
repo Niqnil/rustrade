@@ -548,10 +548,13 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     ///
     /// This method:
     /// - Sets the account [`ConnectivityState`](connectivity::ConnectivityState) to
-    ///   [`Health::Healthy`](connectivity::Health::Healthy) if it was not previously, unless the
-    ///   event is [`ReinitFailed`](AccountEventKind::ReinitFailed) or
-    ///   [`StreamTerminated`](AccountEventKind::StreamTerminated), which report on the account link
-    ///   without showing it is up.
+    ///   [`Health::Healthy`](connectivity::Health::Healthy) if it was not previously, and the event
+    ///   is an account [`Snapshot`](AccountEventKind::Snapshot). Every stream the
+    ///   [`ExecutionManager`](crate::execution::manager::ExecutionManager) opens delivers one. No
+    ///   other event shows that the stream is up: the answer to an order request, for one, does
+    ///   not travel on it. A caller that passes events itself passes a snapshot each time its
+    ///   stream opens, or the account is never healthy, and none while the stream is down, since
+    ///   any snapshot counts.
     /// - Updates the `GlobalData` with the `AccountEvent`.
     /// - Updates the associated `AssetStates` and `InstrumentStates` with the `AccountEvent`.
     pub fn update_from_account(&mut self, event: &AccountEvent) -> AccountEventApplied<AssetIndex>
@@ -584,16 +587,12 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
         GlobalData: for<'a> Processor<&'a AccountEvent>,
         InstrumentData: InstrumentDataState,
     {
-        // Set exchange account connectivity to Healthy if it was Reconnecting. A failed re-init
-        // or an ended stream reports on the link without showing it is up, so neither counts, and
-        // an order deadline comes from the driver's own timer, not the venue.
-        if !matches!(
-            event.kind,
-            AccountEventKind::ReinitFailed(_)
-                | AccountEventKind::StreamTerminated(_)
-                | AccountEventKind::OrderDeadline(_)
-        ) {
-            self.connectivity.update_from_account_event(&event.exchange);
+        // Set exchange account connectivity to Healthy if it was Reconnecting. Only a snapshot
+        // counts: a stream opened again delivers one, while the answers to order requests arrive
+        // as account events too, and do not travel on the stream.
+        if matches!(event.kind, AccountEventKind::Snapshot(_)) {
+            self.connectivity
+                .update_from_account_snapshot(&event.exchange);
         }
 
         let output = match &event.kind {
@@ -1015,21 +1014,27 @@ mod tests {
         assert_eq!(state.trading, before.trading);
     }
 
-    /// A failed re-init and an ended stream report on the account link without showing it is
-    /// up, so neither marks it Healthy or changes account state. The next event from a live
-    /// stream marks it Healthy.
+    /// Only an account snapshot shows that the account stream is up. Every other account event
+    /// leaves a venue that is down as it is: a report on the stream itself, the answer to an order
+    /// request, which does not travel on the stream, and what was missed, read before the snapshot.
+    /// None of those here changes account state.
     #[test]
-    fn only_events_from_a_live_account_stream_mark_the_account_healthy() {
+    fn only_an_account_snapshot_marks_the_account_healthy() {
         use crate::engine::state::{
             connectivity::Health, global::DefaultGlobalData,
             instrument::data::DefaultInstrumentMarketData,
         };
         use jiff::Timestamp;
         use rustrade_execution::{
-            FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
+            AccountSnapshot, FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
             error::{
                 AccountReinitFailure, AccountStreamInitError, ClientError, ConnectivityError,
-                StreamTerminationReason,
+                OrderError, StreamTerminationReason,
+            },
+            order::{
+                OrderKey,
+                id::{ClientOrderId, StrategyId},
+                request::OrderResponseCancel,
             },
         };
 
@@ -1042,37 +1047,29 @@ mod tests {
         let exchange = ExchangeIndex::new(0);
         let account_health =
             |state: &EngineState<_, _>| state.connectivity.connectivity_index(&exchange).account();
-        assert_eq!(account_health(&state), Health::Reconnecting);
-        let before = state.clone();
-
-        let reinit_failed = AccountEvent::new(
+        let snapshot = AccountEvent::new(
             exchange,
+            AccountEventKind::Snapshot(AccountSnapshot::new(exchange, vec![], vec![])),
+        );
+        let others = [
             AccountEventKind::ReinitFailed(AccountReinitFailure::new(
                 1,
                 AccountStreamInitError::Client(ClientError::Connectivity(
                     ConnectivityError::Timeout,
                 )),
             )),
-        );
-        let terminated = AccountEvent::new(
-            exchange,
             AccountEventKind::StreamTerminated(StreamTerminationReason::Error(
                 "socket closed".to_owned(),
             )),
-        );
-        for event in [&reinit_failed, &terminated] {
-            assert_eq!(
-                state.update_from_account(event),
-                AccountEventApplied::default()
-            );
-            assert_eq!(account_health(&state), Health::Reconnecting, "{event:?}");
-        }
-        assert_eq!(state.assets, before.assets);
-        assert_eq!(state.instruments, before.instruments);
-        assert_eq!(state.trading, before.trading);
-
-        let from_live_stream = AccountEvent::new(
-            exchange,
+            AccountEventKind::OrderCancelled(OrderResponseCancel {
+                key: OrderKey {
+                    exchange,
+                    instrument: InstrumentIndex::new(0),
+                    strategy: StrategyId::new("strategy"),
+                    cid: ClientOrderId::new("cid"),
+                },
+                state: Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+            }),
             AccountEventKind::FillRecoveryGaveUp(FillRecoveryGap::new(
                 FillRecoveryScope::AllInstruments,
                 Timestamp::MIN,
@@ -1080,12 +1077,34 @@ mod tests {
                 1,
                 FillRecoveryFailure::TimedOut { timeout_secs: 30 },
             )),
-        );
-        assert_eq!(
-            state.update_from_account(&from_live_stream),
-            AccountEventApplied::default()
-        );
-        assert_eq!(account_health(&state), Health::Healthy);
+        ]
+        .map(|kind| AccountEvent::new(exchange, kind));
+
+        // Before the first stream opens, then after a disconnect.
+        for disconnect in [false, true] {
+            if disconnect {
+                state.update_from_account_reconnecting(&EXECUTION).unwrap();
+            }
+            let before = state.clone();
+            for event in &others {
+                assert_eq!(
+                    state.update_from_account(event),
+                    AccountEventApplied::default()
+                );
+                assert_eq!(account_health(&state), Health::Reconnecting, "{event:?}");
+            }
+            assert_eq!(state.assets, before.assets);
+            assert_eq!(state.instruments, before.instruments);
+            assert_eq!(state.trading, before.trading);
+
+            state.update_from_account(&snapshot);
+            assert_eq!(account_health(&state), Health::Healthy);
+            // A later event leaves a stream that is up as it is.
+            for event in &others {
+                state.update_from_account(event);
+                assert_eq!(account_health(&state), Health::Healthy, "{event:?}");
+            }
+        }
     }
 
     /// A trade amendment is reported, not acted on: no position exits and the account state is
