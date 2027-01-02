@@ -655,7 +655,8 @@ where
     ///   To give up on a fill, report it as an [`AccountEventKind::FillRecoveryGaveUp`] whose scope
     ///   is its instrument, whose span is its time, and whose reason is
     ///   [`FillRecoveryFailure::Processing`]. A fill dropped without a report is lost.
-    /// - **Pass on the events it does not process**, the snapshot included.
+    /// - **Pass on the events it does not process**, the snapshot included. Without the snapshot,
+    ///   the engine reads the account as reconnecting for as long as this stream lasts.
     /// - The manager sets no time limit: a slow step delays every event behind it.
     ///
     /// # What the manager does around it

@@ -147,13 +147,12 @@ impl ConnectivityStates {
         Ok(ExchangeIndex(index))
     }
 
-    /// Updates from an exchange AccountStream event, setting the `ConnectivityState` account
-    /// connection to [`Health::Healthy`] if it was not previously.
+    /// Updates from an exchange account
+    /// [`Snapshot`](rustrade_execution::AccountEventKind::Snapshot), setting the
+    /// `ConnectivityState` account connection to [`Health::Healthy`] if it was not previously.
     ///
-    /// Call it only for an event that shows the stream is up.
-    /// [`EngineState::update_from_account`] does so for an account
-    /// [`Snapshot`](rustrade_execution::AccountEventKind::Snapshot) alone, since the answers to
-    /// order requests are account events too and can arrive while the stream is down.
+    /// Don't call it for any other account event. The answers to order requests are account events
+    /// too, and can arrive while the stream is down. [`EngineState::update_from_account`] calls it.
     ///
     /// # Panics
     /// Panics if no `ConnectivityState` is associated with the `ExchangeIndex`, on every call, as
@@ -162,14 +161,14 @@ impl ConnectivityStates {
     /// bug.
     ///
     /// [`EngineState::update_from_account`]: crate::engine::state::EngineState::update_from_account
-    pub fn update_from_account_event(&mut self, exchange: &ExchangeIndex) {
+    pub fn update_from_account_snapshot(&mut self, exchange: &ExchangeIndex) {
         if self.connectivity_index(exchange).account == Health::Healthy {
             return;
         }
 
         info!(
             %exchange,
-            "EngineState received AccountStream event - setting connection to Healthy"
+            "EngineState received an account snapshot - setting account connection to Healthy"
         );
         let previous = self.global();
         self.connectivity_index_mut(exchange).account = Health::Healthy;
@@ -562,9 +561,19 @@ impl ConnectivityState {
         self.market_data
     }
 
-    /// Status of the account stream. After a disconnect it is [`Health::Healthy`] again once the
-    /// reopened stream's account snapshot is applied, so the state is then back in step with the
-    /// venue. Whether order requests get through is not part of it.
+    /// Status of the account stream: [`Health::Healthy`] from an account snapshot until the stream
+    /// ends, and [`Health::Reconnecting`] before the first snapshot and from then until the next.
+    ///
+    /// What `Healthy` does not say:
+    /// - **That the connection never dropped.** A client that restores its own connection keeps its
+    ///   stream open meanwhile, and nothing here shows it. Most of the library's live clients do:
+    ///   see [`rustrade_execution::client`].
+    /// - **That the state matches the venue's.** A snapshot corrects no position; the `Engine`
+    ///   reports a difference as
+    ///   [`EngineOutput::PositionDrift`](crate::engine::EngineOutput::PositionDrift). Fills that
+    ///   could not be recovered are reported as
+    ///   [`FillRecoveryGaveUp`](rustrade_execution::AccountEventKind::FillRecoveryGaveUp).
+    /// - **That order requests get through.**
     ///
     /// Only meaningful when [`Self::role()`] says this venue holds an account — see
     /// [`Self::market_data()`] for the mirror case.
@@ -923,7 +932,7 @@ mod tests {
             Health::Reconnecting,
             "the execution venue's account has not reported yet"
         );
-        states.update_from_account_event(&execution_index);
+        states.update_from_account_snapshot(&execution_index);
 
         assert_eq!(states.global(), Health::Healthy);
         assert_eq!(
@@ -1023,9 +1032,9 @@ mod tests {
                     Health::Reconnecting,
                     "the execution venue has not reported yet"
                 );
-                states.update_from_account_event(&execution);
+                states.update_from_account_snapshot(&execution);
             } else {
-                states.update_from_account_event(&execution);
+                states.update_from_account_snapshot(&execution);
                 assert_eq!(
                     states.global(),
                     Health::Reconnecting,
@@ -1049,7 +1058,7 @@ mod tests {
 
         let execution = instruments.find_exchange_index(EXECUTION).unwrap();
         states.update_from_market_event(&EXECUTION).unwrap();
-        states.update_from_account_event(&execution);
+        states.update_from_account_snapshot(&execution);
         assert_eq!(states.global(), Health::Healthy);
 
         let error = states.update_from_market_event(&DATA).unwrap_err();
@@ -1076,7 +1085,7 @@ mod tests {
 
         let execution = instruments.find_exchange_index(EXECUTION).unwrap();
         states.update_from_market_event(&EXECUTION).unwrap();
-        states.update_from_account_event(&execution);
+        states.update_from_account_snapshot(&execution);
         assert_eq!(states.global(), Health::Healthy);
 
         assert_eq!(
@@ -1098,7 +1107,7 @@ mod tests {
 
         let execution = instruments.find_exchange_index(EXECUTION).unwrap();
         states.update_from_market_event(&EXECUTION).unwrap();
-        states.update_from_account_event(&execution);
+        states.update_from_account_snapshot(&execution);
         assert_eq!(states.global(), Health::Healthy);
 
         states.update_from_market_reconnecting(&EXECUTION).unwrap();
@@ -1120,7 +1129,7 @@ mod tests {
 
         let execution = instruments.find_exchange_index(EXECUTION).unwrap();
         states.update_from_market_event(&EXECUTION).unwrap();
-        states.update_from_account_event(&execution);
+        states.update_from_account_snapshot(&execution);
         assert_eq!(states.global(), Health::Healthy);
 
         states.update_from_account_reconnecting(&EXECUTION).unwrap();
@@ -1141,9 +1150,9 @@ mod tests {
     fn a_disconnect_on_a_dimension_a_venues_role_does_not_own_leaves_global_healthy() {
         // The wedge this guards: `global` used to be written `Reconnecting` by ANY tracked
         // exchange's disconnect, role notwithstanding -- and nothing could then restore it.
-        // `update_from_account_event` and `update_from_market_event` each return early once their
-        // own dimension is already `Healthy`, so neither re-runs the convergence check, and no
-        // event can ever arrive for a dimension the venue does not provide. A strategy gated on
+        // `update_from_account_snapshot` and `update_from_market_event` each return early once
+        // their own dimension is already `Healthy`, so neither re-runs the convergence check, and
+        // no event can ever arrive for a dimension the venue does not provide. A strategy gated on
         // `global` stayed halted for the remainder of the session after a single `warn!` line.
         for dimension in [
             ConnectivityDimension::Account,
@@ -1158,7 +1167,7 @@ mod tests {
 
             // Converge: each split venue reports the one dimension it actually provides.
             states.update_from_market_event(&DATA).unwrap();
-            states.update_from_account_event(&execution_index);
+            states.update_from_account_snapshot(&execution_index);
             assert_eq!(states.global(), Health::Healthy);
 
             // Both venues are TRACKED, so neither disconnect is an `UntrackedExchange` -- that
@@ -1194,7 +1203,7 @@ mod tests {
             Some(&FnvHashSet::from_iter([EXECUTION])),
         );
         states.update_from_market_event(&DATA).unwrap();
-        states.update_from_account_event(&execution_index);
+        states.update_from_account_snapshot(&execution_index);
         assert_eq!(states.global(), Health::Healthy);
 
         states.update_from_market_reconnecting(&DATA).unwrap();
@@ -1456,7 +1465,7 @@ mod tests {
 
         states.update_from_market_event(&DATA).unwrap();
         let execution_index = ExchangeIndex(states.exchanges.get_index_of(&EXECUTION).unwrap());
-        states.update_from_account_event(&execution_index);
+        states.update_from_account_snapshot(&execution_index);
         assert_eq!(states.global(), Health::Healthy);
 
         states.update_from_market_event(&EXECUTION).unwrap();

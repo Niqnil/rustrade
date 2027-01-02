@@ -552,7 +552,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     ///   is an account [`Snapshot`](AccountEventKind::Snapshot). Every stream the
     ///   [`ExecutionManager`](crate::execution::manager::ExecutionManager) opens delivers one. No
     ///   other event shows that the stream is up: the answer to an order request, for one, does
-    ///   not travel on it. So a caller that passes no snapshot never sees the account healthy.
+    ///   not travel on it. A caller that passes events itself passes a snapshot each time its
+    ///   stream opens, or the account is never healthy, and none while the stream is down, since
+    ///   any snapshot counts.
     /// - Updates the `GlobalData` with the `AccountEvent`.
     /// - Updates the associated `AssetStates` and `InstrumentStates` with the `AccountEvent`.
     pub fn update_from_account(&mut self, event: &AccountEvent) -> AccountEventApplied<AssetIndex>
@@ -589,7 +591,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
         // counts: a stream opened again delivers one, while the answers to order requests arrive
         // as account events too, and do not travel on the stream.
         if matches!(event.kind, AccountEventKind::Snapshot(_)) {
-            self.connectivity.update_from_account_event(&event.exchange);
+            self.connectivity
+                .update_from_account_snapshot(&event.exchange);
         }
 
         let output = match &event.kind {
