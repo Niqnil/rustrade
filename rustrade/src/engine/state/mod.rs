@@ -587,12 +587,17 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
         GlobalData: for<'a> Processor<&'a AccountEvent>,
         InstrumentData: InstrumentDataState,
     {
-        // Set exchange account connectivity to Healthy if it was Reconnecting. Only a snapshot
-        // counts: a stream opened again delivers one, while the answers to order requests arrive
-        // as account events too, and do not travel on the stream.
-        if matches!(event.kind, AccountEventKind::Snapshot(_)) {
-            self.connectivity
-                .update_from_account_snapshot(&event.exchange);
+        // Only a snapshot, or the client's own report, says the account connection is up. A stream
+        // opened again delivers a snapshot, while the answers to order requests arrive as account
+        // events too, and do not travel on the stream.
+        match &event.kind {
+            AccountEventKind::Snapshot(_) => self
+                .connectivity
+                .update_from_account_snapshot(&event.exchange),
+            AccountEventKind::Connection(connection) => self
+                .connectivity
+                .update_from_account_connection(&event.exchange, *connection),
+            _ => {}
         }
 
         let output = match &event.kind {
@@ -687,6 +692,9 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 applied.fee_conversion = conversion;
                 applied
             }
+            // Its health was set above. The client recovers what it missed by itself, and no
+            // snapshot follows, so no order is marked for one to retire.
+            AccountEventKind::Connection(_) => AccountEventApplied::default(),
             AccountEventKind::StreamTerminated(reason) => {
                 // Observe stream death rather than silently dropping it. The engine does not own
                 // recovery policy (reconnect/re-sync/halt is consumer-specific), but a terminated
@@ -1026,7 +1034,8 @@ mod tests {
         };
         use jiff::Timestamp;
         use rustrade_execution::{
-            AccountSnapshot, FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
+            AccountConnection, AccountSnapshot, FillRecoveryFailure, FillRecoveryGap,
+            FillRecoveryScope,
             error::{
                 AccountReinitFailure, AccountStreamInitError, ClientError, ConnectivityError,
                 OrderError, StreamTerminationReason,
@@ -1096,6 +1105,18 @@ mod tests {
             assert_eq!(state.assets, before.assets);
             assert_eq!(state.instruments, before.instruments);
             assert_eq!(state.trading, before.trading);
+
+            // The client's own reports move the health, and nothing else.
+            for (connection, health) in [
+                (AccountConnection::Restored, Health::Healthy),
+                (AccountConnection::Lost, Health::Reconnecting),
+            ] {
+                let kind = AccountEventKind::Connection(connection);
+                state.update_from_account(&AccountEvent::new(exchange, kind));
+                assert_eq!(account_health(&state), health, "{connection:?}");
+                assert_eq!(state.assets, before.assets);
+                assert_eq!(state.instruments, before.instruments);
+            }
 
             state.update_from_account(&snapshot);
             assert_eq!(account_health(&state), Health::Healthy);

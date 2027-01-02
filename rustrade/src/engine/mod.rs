@@ -41,8 +41,10 @@ use crate::{
     shutdown::{Shutdown, SyncShutdown},
     statistic::summary::TradingSummaryGenerator,
     strategy::{
-        algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
 };
@@ -51,7 +53,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
-    AccountEvent, AccountEventKind,
+    AccountConnection, AccountEvent, AccountEventKind,
     corporate_action::VenueCorporateAction,
     order::{Order, id::ClientOrderId},
     trade::{AssetFees, Trade, TradeId, TradeOrigin},
@@ -533,7 +535,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// Update the [`Engine`] from an [`AccountStreamEvent`].
     ///
     /// If the input `AccountStreamEvent` indicates the exchange execution link has disconnected,
-    /// the `Engine` will call the configured [`OnDisconnectStrategy`] strategy logic.
+    /// the `Engine` will call the configured [`OnDisconnectStrategy`] strategy logic: when the
+    /// account stream ended, and when the client reports its connection
+    /// [`Lost`](AccountConnection::Lost) with the stream still open.
     ///
     /// A cash flow returns [`UpdateFromAccountOutput::Applied`] with
     /// [`AccountEventApplied::cash_flow`] set: the instrument it went to and what applying it to
@@ -566,7 +570,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 // unaffected by one it never tracked.
                 match self.state.update_from_account_reconnecting(exchange) {
                     Ok(()) => UpdateFromAccountOutput::OnDisconnect(Strategy::on_disconnect(
-                        self, *exchange,
+                        self,
+                        *exchange,
+                        Disconnect::AccountStream,
                     )),
                     Err(untracked) => UpdateFromAccountOutput::UntrackedExchange(untracked),
                 }
@@ -584,6 +590,14 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                 }
                 if let AccountEventKind::CorporateAction(action) = &event.kind {
                     return UpdateFromAccountOutput::CorporateAction(action.clone());
+                }
+                if let AccountEventKind::Connection(AccountConnection::Lost) = &event.kind {
+                    let exchange = self.state.connectivity.exchange_id(event.exchange);
+                    return UpdateFromAccountOutput::OnDisconnect(Strategy::on_disconnect(
+                        self,
+                        exchange,
+                        Disconnect::AccountConnection,
+                    ));
                 }
                 let AccountEventKind::Snapshot(snapshot) = &event.kind else {
                     return if applied.is_empty() {
@@ -634,7 +648,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                     .update_from_market_reconnecting(exchange)
                 {
                     Ok(()) => UpdateFromMarketOutput::OnDisconnect(Strategy::on_disconnect(
-                        self, *exchange,
+                        self,
+                        *exchange,
+                        Disconnect::MarketStream,
                     )),
                     Err(untracked) => UpdateFromMarketOutput::UntrackedExchange(untracked),
                 }

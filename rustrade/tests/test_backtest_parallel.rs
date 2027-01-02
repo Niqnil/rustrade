@@ -31,8 +31,11 @@ use rustrade::{
     risk::DefaultRiskManager,
     statistic::time::Daily,
     strategy::{
-        DefaultStrategy, algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        DefaultStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
     system::config::SystemConfig,
@@ -279,7 +282,7 @@ impl CashFlowAttributionStrategy for BuyThenSell {
 
 impl<Clock, Txs, Risk> OnDisconnectStrategy<Clock, State, Txs, Risk> for BuyThenSell {
     type OnDisconnect = ();
-    fn on_disconnect(_: &mut Engine<Clock, State, Txs, Self, Risk>, _: ExchangeId) {}
+    fn on_disconnect(_: &mut Engine<Clock, State, Txs, Self, Risk>, _: ExchangeId, _: Disconnect) {}
 }
 
 impl<Clock, Txs, Risk> OnTradingDisabled<Clock, State, Txs, Risk> for BuyThenSell {

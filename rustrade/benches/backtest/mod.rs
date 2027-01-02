@@ -37,7 +37,7 @@ use rustrade::{
         algo::AlgoStrategy,
         cash_flow_attribution::CashFlowAttributionStrategy,
         close_positions::{ClosePositionsStrategy, close_open_positions_with_market_orders},
-        on_disconnect::OnDisconnectStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
     system::{
@@ -690,6 +690,7 @@ impl
             DefaultRiskManager<SeamState>,
         >,
         _: ExchangeId,
+        _: Disconnect,
     ) -> Self::OnDisconnect {
     }
 }
@@ -1037,6 +1038,7 @@ impl
             DefaultRiskManager<EngineState<DefaultGlobalData, LoseMoneyInstrumentData>>,
         >,
         _: ExchangeId,
+        _: Disconnect,
     ) -> Self::OnDisconnect {
     }
 }

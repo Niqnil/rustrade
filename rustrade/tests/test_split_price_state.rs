@@ -42,8 +42,11 @@ use rustrade::{
     risk::DefaultRiskManager,
     split_event_instant,
     strategy::{
-        DefaultStrategy, algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        DefaultStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::ClosePositionsStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
 };
@@ -375,7 +378,7 @@ impl CashFlowAttributionStrategy for SellOnBar {
 
 impl<Clock, State, Txs, Risk> OnDisconnectStrategy<Clock, State, Txs, Risk> for SellOnBar {
     type OnDisconnect = ();
-    fn on_disconnect(_: &mut Engine<Clock, State, Txs, Self, Risk>, _: ExchangeId) {}
+    fn on_disconnect(_: &mut Engine<Clock, State, Txs, Self, Risk>, _: ExchangeId, _: Disconnect) {}
 }
 
 impl<Clock, State, Txs, Risk> OnTradingDisabled<Clock, State, Txs, Risk> for SellOnBar {

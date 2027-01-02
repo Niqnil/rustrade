@@ -19,7 +19,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 use rustrade_execution::{
-    AccountEvent, AccountEventKind,
+    AccountConnection, AccountEvent, AccountEventKind,
     client::venue_clock::{HostMoment, VenueClock},
     error::UnindexedClientError,
     fill_recovery::{FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope},
@@ -149,8 +149,9 @@ impl Watermark {
     ///
     /// A [`StreamTerminated`](AccountEventKind::StreamTerminated) is not a sign of sync but the
     /// end of it: the stream can have lost events before it says so, as on a lagged buffer, so it
-    /// leaves the watermark where the last event before it put it. A loss the stream delivers
-    /// further events after, without ending, is not seen here.
+    /// leaves the watermark where the last event before it put it. A client that reports its
+    /// connection [`Lost`](AccountConnection::Lost) is in the same position, so that leaves it too.
+    /// Other events lost while the stream stays open are not seen here.
     ///
     /// A fill's time is the only one taken for the venue's clock, as some clients stamp other
     /// events with this host's time. A fill whose [`time_source`](Trade::time_source) is
@@ -173,7 +174,8 @@ impl Watermark {
         config: &FillRecoveryConfig,
     ) {
         match &event.kind {
-            AccountEventKind::StreamTerminated(_) => return,
+            AccountEventKind::StreamTerminated(_)
+            | AccountEventKind::Connection(AccountConnection::Lost) => return,
             AccountEventKind::Trade(trade) if trade.time_source == TimeSource::Venue => {
                 let recent = to_delta(config.max_span)
                     .is_none_or(|span| now.duration_since(trade.time_exchange) < span);
@@ -831,6 +833,27 @@ mod tests {
 
         assert_eq!(watermark.last, HostMoment::new(at(0), base));
         assert_eq!(watermark.venue, VenueClock::new());
+    }
+
+    /// The client found the loss some time after its last event, so a read after the stream ends
+    /// starts at that event. Once the connection is restored, what came before is recovered.
+    #[test]
+    fn a_lost_connection_leaves_the_watermark_and_a_restored_one_moves_it() {
+        let config = FillRecoveryConfig::default();
+        let base = Instant::now();
+        let mut watermark = Watermark::opened(at(0), base);
+        let report = |connection| AccountEvent {
+            exchange: 0usize,
+            kind: AccountEventKind::<usize, usize, usize>::Connection(connection),
+        };
+
+        let lost = report(AccountConnection::Lost);
+        watermark.delivered(at(100), base + secs(1), &lost, &config);
+        assert_eq!(watermark.last, HostMoment::new(at(0), base));
+
+        let restored = report(AccountConnection::Restored);
+        watermark.delivered(at(200), base + secs(2), &restored, &config);
+        assert_eq!(watermark.last, HostMoment::new(at(200), base + secs(2)));
     }
 
     #[test]

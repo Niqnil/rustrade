@@ -75,6 +75,12 @@
 //! stamped during the outage, and one stepped back before the reconnect does not end it early.
 //! Before the stream's first event the span starts from this host's time.
 //!
+//! - **Reports.** The stream reports a dropped connection as
+//!   [`AccountConnection::Lost`](crate::AccountConnection::Lost), once per outage, and
+//!   [`AccountConnection::Restored`](crate::AccountConnection::Restored) once a new connection is
+//!   up and the missed fills and ended orders are recovered or given up on. The [restated
+//!   balances](#balance-restatement-after-a-reconnect) come before it, unless their first read
+//!   fails or has to wait.
 //! - **Attempts.** A dropped connection, and each reconnect that fails after it, spends one
 //!   attempt: a wait, then a reconnect. A reconnect fails when its connect, its user-data
 //!   subscribe, or for [`BinanceMargin`] its listen-key request fails. The waits double from 1 s

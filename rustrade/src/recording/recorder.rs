@@ -30,7 +30,7 @@ use crate::{
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::streams::consumer::MarketStreamEvent;
-use rustrade_execution::{AccountEvent, AccountEventKind, balance::Balance};
+use rustrade_execution::{AccountConnection, AccountEvent, AccountEventKind, balance::Balance};
 use rustrade_instrument::{
     asset::AssetIndex,
     exchange::{ExchangeId, ExchangeIndex},
@@ -669,19 +669,30 @@ where
                 self.dirty_instruments.add(event.instrument.index());
             }
             EngineEvent::Account(AccountStreamEvent::Item(event)) => {
-                // A stream opened again starts with a snapshot. No other event shows that it is up:
-                // a failed attempt to open it is one, and so is the answer to an order request,
-                // which does not travel on it.
-                if matches!(event.kind, AccountEventKind::Snapshot(_)) {
-                    self.mark_up(ConnectivityDimension::Account, event.exchange);
+                // A stream opened again starts with a snapshot, and a client that restored its own
+                // connection says so. No other event shows that it is up: a failed attempt to open
+                // it is one, and so is the answer to an order request, which does not travel on it.
+                match event.kind {
+                    AccountEventKind::Snapshot(_)
+                    | AccountEventKind::Connection(AccountConnection::Restored) => {
+                        self.mark_up(ConnectivityDimension::Account, event.exchange);
+                    }
+                    AccountEventKind::Connection(AccountConnection::Lost) => {
+                        self.mark_down(ConnectivityDimension::Account, event.exchange);
+                    }
+                    _ => {}
                 }
                 self.observe_account(event);
             }
             EngineEvent::Market(MarketStreamEvent::Reconnecting(exchange)) => {
-                self.mark_down(ConnectivityDimension::MarketData, *exchange);
+                if let Some(exchange) = self.exchange_index(*exchange) {
+                    self.mark_down(ConnectivityDimension::MarketData, exchange);
+                }
             }
             EngineEvent::Account(AccountStreamEvent::Reconnecting(exchange)) => {
-                self.mark_down(ConnectivityDimension::Account, *exchange);
+                if let Some(exchange) = self.exchange_index(*exchange) {
+                    self.mark_down(ConnectivityDimension::Account, exchange);
+                }
             }
             EngineEvent::ContractExpiry(key) => self.dirty_instruments.add(key.index()),
             // A split changes the options on the instrument too.
@@ -737,12 +748,8 @@ where
         index.map(ExchangeIndex)
     }
 
-    /// Mark the `stream` of `exchange` as down, unless it already is or the engine does not track
-    /// that exchange.
-    fn mark_down(&mut self, stream: ConnectivityDimension, exchange: ExchangeId) {
-        let Some(exchange) = self.exchange_index(exchange) else {
-            return;
-        };
+    /// Mark the `stream` of `exchange` as down, unless it already is.
+    fn mark_down(&mut self, stream: ConnectivityDimension, exchange: ExchangeIndex) {
         if !self.down.contains(&(exchange, stream)) {
             self.down.push((exchange, stream));
             self.mark(RecordedMarkKind::StreamDown { exchange, stream });

@@ -44,7 +44,7 @@ use rustrade_data::{
     subscription::trade::PublicTrade,
 };
 use rustrade_execution::{
-    AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
+    AccountConnection, AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
     balance::{AssetBalance, Balance},
     cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, VenueLatency},
@@ -462,6 +462,46 @@ fn a_balance_changed_while_the_clock_is_behind_is_written_once() {
             .map(|sample| (sample.time, sample.balance.total))
             .collect::<Vec<_>>(),
         [(at(2), dec!(30)), (at(3), dec!(40))]
+    );
+}
+
+/// A connection the client restores itself is an outage in the recording too, marked once.
+#[test]
+fn a_connection_the_client_restores_is_marked_down_and_up() {
+    // States no position, so that none differs from the engine's.
+    let snapshot = || {
+        EngineEvent::Account(account(AccountEventKind::Snapshot(AccountSnapshot {
+            exchange: ExchangeIndex(0),
+            balances: vec![],
+            instruments: vec![],
+        })))
+    };
+    let report =
+        |connection| EngineEvent::Account(account(AccountEventKind::Connection(connection)));
+    let recording = recorded(
+        dec!(1),
+        RecordingOptions::default(),
+        [
+            (1, snapshot()),
+            (2, report(AccountConnection::Lost)),
+            (3, EngineEvent::Account(usdt_balance(dec!(800)))),
+            (4, report(AccountConnection::Restored)),
+            (5, report(AccountConnection::Lost)),
+            (
+                6,
+                EngineEvent::Account(AccountStreamEvent::Reconnecting(EXCHANGE)),
+            ),
+            (7, snapshot()),
+        ],
+    );
+    assert_eq!(
+        marks(&recording),
+        [
+            (at(2), down(Account)),
+            (at(4), up(Account)),
+            (at(5), down(Account)),
+            (at(7), up(Account)),
+        ]
     );
 }
 

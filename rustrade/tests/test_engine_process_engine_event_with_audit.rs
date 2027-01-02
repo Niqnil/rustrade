@@ -43,7 +43,7 @@ use rustrade::{
         algo::AlgoStrategy,
         cash_flow_attribution::CashFlowAttributionStrategy,
         close_positions::{ClosePositionsStrategy, close_open_positions_with_market_orders},
-        on_disconnect::OnDisconnectStrategy,
+        on_disconnect::{Disconnect, OnDisconnectStrategy},
         on_trading_disabled::OnTradingDisabled,
     },
 };
@@ -53,8 +53,8 @@ use rustrade_data::{
     subscription::trade::PublicTrade,
 };
 use rustrade_execution::{
-    AccountEvent, AccountEventKind, AccountSnapshot, FeeModelConfig, InstrumentAccountSnapshot,
-    MarketSnapshot, PerContractFeeModel,
+    AccountConnection, AccountEvent, AccountEventKind, AccountSnapshot, FeeModelConfig,
+    InstrumentAccountSnapshot, MarketSnapshot, PerContractFeeModel,
     balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate},
     cash_flow::CashFlow,
     corporate_action::VenueCorporateAction,
@@ -541,7 +541,10 @@ fn test_engine_process_engine_event_with_audit() {
     assert_eq!(audit.context.sequence, Sequence(20));
     assert_eq!(
         audit.event,
-        EngineAudit::process_with_output(event, EngineOutput::MarketDisconnect(OnDisconnectOutput))
+        EngineAudit::process_with_output(
+            event,
+            EngineOutput::MarketDisconnect(OnDisconnectOutput(Disconnect::MarketStream))
+        )
     );
     assert_eq!(engine.state.connectivity.global(), Health::Reconnecting);
     assert_eq!(
@@ -1078,7 +1081,7 @@ impl CashFlowAttributionStrategy for TestBuyAndHoldStrategy {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct OnDisconnectOutput;
+struct OnDisconnectOutput(Disconnect);
 impl<Clock>
     OnDisconnectStrategy<
         Clock,
@@ -1098,8 +1101,9 @@ impl<Clock>
             DefaultRiskManager<EngineState<DefaultGlobalData, DefaultInstrumentMarketData>>,
         >,
         _: ExchangeId,
+        disconnect: Disconnect,
     ) -> Self::OnDisconnect {
-        OnDisconnectOutput
+        OnDisconnectOutput(disconnect)
     }
 }
 
@@ -8913,6 +8917,79 @@ fn test_untracked_exchange_replica_parity_across_all_three_paths() {
         engine.state.connectivity, connectivity_before,
         "and none of the three may have mutated anything at all"
     );
+}
+
+/// A client that loses its account connection and restores it, with the account stream open: the
+/// strategy is told once, of which connection it was, and the health follows the two reports and
+/// nothing between them.
+#[test]
+fn a_connection_the_client_restores_is_shown_by_the_health_and_told_to_the_strategy() {
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_engine(TradingState::Disabled, execution_tx);
+    let exchange = ExchangeIndex(0);
+    let event = |kind| {
+        EngineEvent::<DataKind>::Account(AccountStreamEvent::Item(AccountEvent::new(
+            exchange, kind,
+        )))
+    };
+    let snapshot = || {
+        event(AccountEventKind::Snapshot(AccountSnapshot {
+            exchange,
+            balances: vec![],
+            instruments: vec![],
+        }))
+    };
+    let balance = || {
+        event(AccountEventKind::BalanceSnapshot(Snapshot(AssetBalance {
+            asset: AssetIndex(0),
+            balance: Balance::new(dec!(1), dec!(1)),
+            time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
+        })))
+    };
+    let lost = || event(AccountEventKind::Connection(AccountConnection::Lost));
+    let restored = || event(AccountEventKind::Connection(AccountConnection::Restored));
+    let stream_ended =
+        || EngineEvent::Account(AccountStreamEvent::Reconnecting(ExchangeId::BinanceSpot));
+
+    use Health::{Healthy, Reconnecting};
+    for (step, (event, told, health)) in [
+        (snapshot(), None, Healthy),
+        (lost(), Some(Disconnect::AccountConnection), Reconnecting),
+        (balance(), None, Reconnecting),
+        (restored(), None, Healthy),
+        // The client gives up on the second one.
+        (lost(), Some(Disconnect::AccountConnection), Reconnecting),
+        (
+            stream_ended(),
+            Some(Disconnect::AccountStream),
+            Reconnecting,
+        ),
+        (snapshot(), None, Healthy),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let audit = process_with_audit(&mut engine, event);
+        let EngineAudit::Process(process) = audit.event else {
+            panic!("step {step}: the feed did not end");
+        };
+        let disconnects = process
+            .outputs
+            .iter()
+            .filter_map(|output| match output {
+                EngineOutput::AccountDisconnect(OnDisconnectOutput(disconnect)) => {
+                    Some(*disconnect)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(disconnects, Vec::from_iter(told), "step {step}");
+        let state = engine
+            .state
+            .connectivity
+            .connectivity(&ExchangeId::BinanceSpot);
+        assert_eq!(state.account(), health, "step {step}");
+    }
 }
 
 /// A `Reconnecting` event for an exchange the engine was never built against is **reported**, and

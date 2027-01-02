@@ -942,7 +942,7 @@ impl UncheckedOrders {
     }
 
     /// Whether no instrument is left to check.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "binance"))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
