@@ -341,7 +341,8 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    workflow must agree: removing or editing the entry, or renaming `publish.yml`, the environment
    or the repository, breaks publishing. The `release` environment (**Settings → Environments**)
    only deploys from tags matching `v*`. A crate missing that publisher fails the release when its
-   turn comes, after the crates before it in the publish order are already out; add it and re-run.
+   turn comes, after the crates before it in the publish order are already out; add it and re-run
+   the failed job, as below.
 
    **A new crate** cannot publish this way until it exists on crates.io. Publish its first version
    by hand with a short-lived API token scoped to `publish-new`, revoke the token, then add the
@@ -351,23 +352,37 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    One that needs what this release adds to another of them (as `rustrade-chart` needs
    `rustrade::recording`) can only follow it: push the release tag, and the run fails at the new
    crate, with those it depends on already out. Publish the new crate by hand from the tag, add its
-   trusted publisher, and re-push the tag as below, which skips the crates already there. By hand,
-   lift the 7-day minimum publish age (`.cargo/config.toml`) for that one command, as `publish.yml`
-   does, since the crates it depends on are minutes old:
+   trusted publisher, and re-run the failed job as below, which skips the crates already there,
+   publishes any that are left and creates the GitHub Release. By hand, lift the 7-day minimum
+   publish age (`.cargo/config.toml`) for that one command, since the crates it depends on are
+   minutes old. Also skip the local build, so that no build script or proc macro runs while your
+   token is set; the run's validate job has built and tested that commit. The publish workflow lifts
+   the age and skips the build in the same way:
 
    ```bash
-   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate>
+   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate> --no-verify
    ```
 
-   **A failed publish does not need a version bump.** Before publishing a crate, the script looks
+   **A failed publish seldom needs a version bump.** Before publishing a crate, the script looks
    up its exact version in the crates.io sparse index, so crates already there are skipped and a
-   re-run resumes where it stopped. `publish.yml` has no `workflow_dispatch` trigger, so a retry
-   means deleting and re-pushing the same tag:
+   re-run resumes where it stopped. If the tagged commit is right and the cause lies outside it (a
+   new crate, a missing trusted publisher, a slow index), re-run the failed job. It gets a fresh
+   crates.io token, and the tag stays as it is:
+
+   ```bash
+   gh run rerun <run-id> --failed --repo Niqnil/rustrade
+   ```
+
+   A re-run uses the same commit. If the fix changes a file, bring it to `main` first (a PR into
+   `develop`, then step 4). Then check `git diff vx.y.z origin/main`, since all of it would ship as
+   x.y.z. Release a new version instead if the diff changes a crate that is already published, which
+   keeps the content it has, or holds work that does not belong in x.y.z. Otherwise delete the tag
+   and push it again on the new merge commit:
 
    ```bash
    git push origin :refs/tags/vx.y.z
    git tag -d vx.y.z
-   # fix the cause, then re-tag and re-push as in step 5
+   # then re-tag and re-push as in step 5
    ```
 
 ## Scope: Library or Downstream
