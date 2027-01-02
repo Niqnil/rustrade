@@ -73,9 +73,29 @@
 //! than the interval, the position, PnL and drawdown therefore change once an interval, some
 //! candles after the fill that changed them.
 //!
-//! An instrument's view runs from its first candle, fill or sample to its last. Without candles,
-//! the points of its indicators count too. What the total PnL did before and after is only in the
-//! view of the quote asset.
+//! An instrument's view runs from its first candle, fill, sample or outage to its last. Without
+//! candles, the points of its indicators count too. What the total PnL did before and after is only
+//! in the view of the quote asset.
+//!
+//! # Where a run may be wrong or incomplete
+//!
+//! A live or paper run's streams can go down, and its recording says when:
+//! [`Recording::marks`](rustrade::recording::Recording::marks). The chart shows that behind the
+//! candles and in every panel, with a legend, and in the HTML file with the details where the
+//! pointer is. A view has the marks of what its figures come from, and no others.
+//! - **Market data down:** a band with a solid edge at its top. No prices came, so an open position
+//!   kept its last one, and a flat PnL says nothing of the market. Candles given from a history may
+//!   show what the run missed.
+//! - **Account stream down, or fills may be missing:** a band with a solid edge at its bottom. The
+//!   position and the PnL are of the fills the run knew of. It is also over a span of fills that
+//!   recovery gave up reading.
+//! - **Position differed from the venue's:** a diamond at the top, where the two were compared.
+//!   They may have differed for longer.
+//! - **A mark this version cannot read:** a grey diamond, in every view. A later version of the
+//!   library recorded it.
+//!
+//! A view without candles has a place only for each instant recorded, so an outage in which nothing
+//! was recorded is two bars wide there, however long it lasted.
 //!
 //! # Images
 //!
@@ -94,7 +114,8 @@
 //! }
 //! ```
 //!
-//! It has the panels the HTML file has, with a legend in place of the text shown at the pointer.
+//! It has the panels and the marks the HTML file has, with a legend in place of the text shown at
+//! the pointer.
 //!
 //! An image has room for a few hundred bars, so in a longer view neighbours are merged, and the
 //! image says how many. A merged candle has the first one's open, the last one's close, the highest
@@ -133,11 +154,12 @@
 //! where the chart is shown, and for a copy of the licence. The file has all three, so leave them
 //! in if you change it. The images are drawn without it.
 
-// Silence unused_crate_dependencies for a dev-dependency used only by the example and `tests/`.
+// Silence unused_crate_dependencies for dev-dependencies used only by the examples and `tests/`.
 #[cfg(test)]
-use rustrade_integration as _;
+use {rustrade_integration as _, tokio as _};
 
 mod chart;
+mod doubt;
 mod encode;
 mod image;
 mod page;

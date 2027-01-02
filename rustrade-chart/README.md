@@ -13,6 +13,8 @@ it forbids itself any request. TradingView's logo on the chart is a link to thei
   in each quote asset.
 - **Fills on the candles.** Arrows for entries, circles for exits. Point at one for its time, price,
   size, fee and the position it left.
+- **Outages.** Where a live or paper run's market data or account stream was down, or fills may be
+  missing, every panel is shaded. Point at the shading for what happened and when.
 - **Your own indicators.** Any named series, over the price or in a panel of its own. The crate
   computes none, so what is drawn is what the strategy used.
 - **Nothing thinned out.** The file holds every candle given. A view above the limit
@@ -50,10 +52,15 @@ For an image instead:
 let svg = chart.to_svg(View::Instrument(btc), &ImageOptions::default())?;
 ```
 
-For a complete run on made-up prices, in a file of any of the three kinds:
+Three complete programs on made-up prices, from this repository:
 
 ```sh
-cargo run -p rustrade-chart --example chart_a_run --features png -- run.html
+# An ordinary backtest
+cargo run -p rustrade-chart --example chart_a_backtest -- backtest.html
+# A loop of your own, with indicators, in a file of any of the three kinds
+cargo run -p rustrade-chart --example chart_a_run --features png -- run.png
+# A run whose streams went down
+cargo run -p rustrade-chart --example chart_an_outage -- outage.html
 ```
 
 ## Before you share a file

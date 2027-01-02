@@ -6,9 +6,10 @@
   const tip = document.getElementById('tip');
   const picker = document.getElementById('view');
   const figures = document.getElementById('figures');
+  const key = document.getElementById('key');
   const dark = window.matchMedia('(prefers-color-scheme: dark)');
   const UP = '#26a69a', DOWN = '#ef5350', FLIP = '#ab47bc', FALL = '#e57373', LINES = ['#2962ff', '#ff9800', '#9c27b0', '#009688', '#795548'];
-  const MOST_IN_TIP = 12, REACH = 6, MOST_PLACES = 15;
+  const MOST_IN_TIP = 12, REACH = 6, MOST_PLACES = 15, TINT = 0.16, EDGE = 3;
   let chart = null, asked = 0;
 
   // The JSON of a view's data.
@@ -54,12 +55,60 @@
     return `rgba(${red}, ${green}, ${blue}, ${(opacity / 255).toFixed(3)})`;
   };
 
-  // Shows the fills nearest to the pointer. Apart from `draw`, so that what the page keeps for it does
-  // not hold the view's unpacked data.
-  const explain = (chart, bySlot) => {
+  // Draws where the view is in doubt, behind everything in each pane: a tint where prices or fills may be
+  // missing, with a solid edge at its top for prices and at its bottom for fills, and a diamond at the top
+  // of the first pane for what is of one instant. Apart from `draw` for the same reason as `explain`.
+  const shade = (chart, doubted, colour) => {
+    const scale = chart.timeScale();
+    const colours = { prices: colour('--prices'), fills: colour('--fills'), position: colour('--text'), unread: colour('--soft') };
+    const paint = (first) => (target) => target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio: across, verticalPixelRatio: down }) => {
+      const half = scale.options().barSpacing / 2;
+      for (const { cause, s: stretches } of doubted) {
+        const lasts = cause === 'prices' || cause === 'fills';
+        if (!lasts && !first) continue;
+        context.fillStyle = colours[cause];
+        // Zoomed out, several can be on one pixel. They come in order, so each starts where the last ended.
+        let done = -Infinity;
+        for (const [from, to] of stretches) {
+          // The library places whole slots only.
+          const left = scale.logicalToCoordinate(from) - half, right = scale.logicalToCoordinate(to) + half;
+          if (lasts) {
+            const start = Math.max(Math.round(left * across), done, 0);
+            const end = Math.min(Math.max(Math.round(right * across), Math.round(left * across) + Math.ceil(across)), bitmapSize.width);
+            if (end <= start) continue;
+            done = end;
+            context.globalAlpha = TINT;
+            context.fillRect(start, 0, end - start, bitmapSize.height);
+            context.globalAlpha = 1;
+            const edge = Math.round(EDGE * down);
+            context.fillRect(start, cause === 'prices' ? 0 : bitmapSize.height - edge, end - start, edge);
+          } else {
+            const middle = Math.round((left + right) / 2 * across), wing = 4 * across, top = 4 * down;
+            if (middle <= done || middle < -wing || middle > bitmapSize.width + wing) continue;
+            done = middle;
+            context.beginPath();
+            context.moveTo(middle, top);
+            context.lineTo(middle + wing, top + 4 * down);
+            context.lineTo(middle, top + 8 * down);
+            context.lineTo(middle - wing, top + 4 * down);
+            context.fill();
+          }
+        }
+      }
+    });
+    chart.panes().forEach((pane, number) => {
+      const view = { zOrder: () => 'bottom', renderer: () => ({ draw: paint(number === 0) }) };
+      pane.attachPrimitive({ paneViews: () => [view] });
+    });
+  };
+
+  // Tells of the fills nearest to the pointer, and of what is in doubt where it is. Apart from `draw`, so
+  // that what the page keeps for it does not hold the view's unpacked data.
+  const explain = (chart, bySlot, notes) => {
     const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
     // The bar with fills nearest to the pointer, if within a few pixels: zoomed out, a bar is thinner than one.
     const filled = [...bySlot.keys()].sort((one, other) => one - other);
+    const reach = () => Math.max(0.5, REACH / chart.timeScale().options().barSpacing);
     const nearest = (logical) => {
       let from = 0, to = filled.length;
       while (from < to) {
@@ -68,18 +117,22 @@
       }
       const away = (slot) => (slot === undefined ? Infinity : Math.abs(slot - logical));
       const slot = away(filled[from - 1]) < away(filled[from]) ? filled[from - 1] : filled[from];
-      return away(slot) <= Math.max(0.5, REACH / chart.timeScale().options().barSpacing) ? slot : undefined;
+      return away(slot) <= reach() ? slot : undefined;
     };
     chart.subscribeCrosshairMove((move) => {
-      const here = move.point && move.logical !== undefined ? bySlot.get(nearest(move.logical)) : undefined;
-      tip.hidden = !here;
-      if (!here) return;
+      const over = Boolean(move.point) && move.logical !== undefined;
+      const here = (over && bySlot.get(nearest(move.logical))) || [];
+      const doubts = over ? notes.filter((note) => note.s - reach() <= move.logical && move.logical <= note.e + reach()) : [];
+      tip.hidden = !here.length && !doubts.length;
+      if (tip.hidden) return;
       const rows = here.slice(0, MOST_IN_TIP).map((fill) =>
         `${fill.t}  ${fill.b ? 'buy' : 'sell'} ${fill.q} @ ${fill.p}  fee ${fill.f}  ${told[fill.k]}, position ${fill.a}${fill.o ? `  (${fill.o})` : ''}`);
       if (here.length > MOST_IN_TIP) rows.push(`and ${here.length - MOST_IN_TIP} more`);
+      rows.push(...doubts.slice(0, MOST_IN_TIP).map((note) => note.t));
+      if (doubts.length > MOST_IN_TIP) rows.push(`and ${doubts.length - MOST_IN_TIP} more that may be wrong or missing`);
       tip.textContent = rows.join('\n');
-      const area = box.getBoundingClientRect(), over = move.paneIndex ? chart.panes().slice(0, move.paneIndex) : [];
-      const top = area.top + move.point.y + over.reduce((sum, each) => sum + each.getHeight() + 1, 0);
+      const area = box.getBoundingClientRect(), higher = move.paneIndex ? chart.panes().slice(0, move.paneIndex) : [];
+      const top = area.top + move.point.y + higher.reduce((sum, each) => sum + each.getHeight() + 1, 0);
       tip.style.left = `${Math.max(4, Math.min(area.left + move.point.x + 16, window.innerWidth - tip.offsetWidth - 4))}px`;
       tip.style.top = `${Math.max(4, Math.min(top + 16, window.innerHeight - tip.offsetHeight - 4))}px`;
     });
@@ -227,7 +280,14 @@
       }
     }
 
-    explain(chart, bySlot);
+    if (data.w) shade(chart, data.w.k, colour);
+    key.replaceChildren(...(data.w ? data.w.k : []).map(({ name, cause }) => {
+      const item = document.createElement('li');
+      item.className = cause;
+      item.textContent = name;
+      return item;
+    }));
+    explain(chart, bySlot, data.w ? data.w.n : []);
     chart.timeScale().fitContent();
   };
 
@@ -236,6 +296,7 @@
     tip.hidden = true;
     if (chart) { chart.remove(); chart = null; }
     box.textContent = '';
+    key.replaceChildren();
     figures.replaceChildren(...views[number].figures.map(([name, value]) => {
       const row = document.createElement('div'), term = document.createElement('dt'), said = document.createElement('dd');
       term.textContent = name;

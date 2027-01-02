@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above 250,000 bars is an error unless `Chart::with_max_bars` raises the limit. Anyone who has the
   file can read the candles and fill prices out of it, so check a data provider's terms before
   sharing one. It embeds TradingView's Lightweight Charts™ (Apache-2.0).
+  - **It shows where a live or paper run may be wrong** (#1456), in the page and in images: shading
+    where market data or an account stream was down or fills may be missing, and a marker where the
+    position differed from the venue's. Without it an outage would look like a quiet market.
 - **Images of a recorded run** (`rustrade-chart`, #1389). `Chart::to_svg(view, &options)` draws one
   instrument, or a quote asset's total, as an SVG image, and `Chart::to_png` as a PNG with the new
   `png` feature, which adds `resvg`. `ImageOptions` sets the size, the theme and the time range. With

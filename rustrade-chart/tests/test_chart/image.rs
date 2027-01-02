@@ -29,7 +29,7 @@ fn texts(svg: &str) -> Vec<&str> {
         .collect()
 }
 
-fn says(svg: &str, text: &str) -> bool {
+pub(crate) fn says(svg: &str, text: &str) -> bool {
     texts(svg).contains(&text)
 }
 
@@ -40,7 +40,7 @@ fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The paths whose `attribute` is `colour`, each as its element.
-fn paths<'a>(svg: &'a str, of: &str, colour: &str) -> Vec<&'a str> {
+pub(crate) fn paths<'a>(svg: &'a str, of: &str, colour: &str) -> Vec<&'a str> {
     let elements = svg.split("<path").skip(1);
     elements
         .map(|element| element.split_once("/>").unwrap().0)
@@ -56,7 +56,7 @@ fn boxes(svg: &str, colour: &str) -> Vec<[f64; 4]> {
     boxes_of(path)
 }
 
-fn boxes_of(path: &str) -> Vec<[f64; 4]> {
+pub(crate) fn boxes_of(path: &str) -> Vec<[f64; 4]> {
     let boxes = attribute(path, "d").unwrap().split('M').skip(1);
     boxes
         .map(|each| {
@@ -71,7 +71,7 @@ fn boxes_of(path: &str) -> Vec<[f64; 4]> {
 }
 
 /// The lines across the panels, a path for each panel: its bottom, and how far right it goes.
-fn panels(svg: &str) -> Vec<(f64, f64)> {
+pub(crate) fn panels(svg: &str) -> Vec<(f64, f64)> {
     let across = |path: &&str| attribute(path, "d").unwrap().starts_with("M12 ");
     paths(svg, "stroke", "#e3e6ea")
         .into_iter()
@@ -107,7 +107,7 @@ fn line(svg: &str, colour: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn near(one: f64, other: f64) -> bool {
+pub(crate) fn near(one: f64, other: f64) -> bool {
     // Places are written to a tenth, and heights are the difference of two.
     (one - other).abs() < 0.25
 }
@@ -970,7 +970,21 @@ fn the_images_are_the_ones_last_looked_at() {
         )
         .unwrap();
 
+    // One of each thing that may be wrong, one of them within a single bar, in dark colours.
+    let doubtful = super::doubt::doubtful(run(ROUND_TRIP));
+    let doubtful = Chart::new(&doubtful)
+        .with_title("What may be wrong")
+        .with_candles(AAA, waves(12))
+        .to_svg(
+            View::Instrument(AAA),
+            &ImageOptions::default()
+                .with_size(900, 600)
+                .with_theme(Theme::Dark),
+        )
+        .unwrap();
+
     for (name, svg) in [
+        ("doubtful", doubtful),
         ("ranged", ranged),
         ("few", whole),
         ("total", total),

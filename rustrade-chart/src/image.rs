@@ -5,6 +5,7 @@
 use crate::{
     Chart, ChartError, ImageOptions, Panel, Theme, View,
     chart::IMAGE_SIDES,
+    doubt::{self, Cause},
     series::{Action, Activity, Fill, Series},
     slots::millis,
 };
@@ -43,6 +44,8 @@ const THIN: f64 = 1.3;
 const CRISP: &str = " shape-rendering=\"crispEdges\"";
 /// How far apart two markers of one bar are.
 const MARK: f64 = 9.0;
+/// How high the solid edge of a band is.
+const EDGE: f64 = 3.0;
 
 /// The colours of a theme.
 struct Palette {
@@ -50,6 +53,9 @@ struct Palette {
     text: &'static str,
     soft: &'static str,
     line: &'static str,
+    /// Where prices may be missing, and where fills may be.
+    prices: &'static str,
+    fills: &'static str,
 }
 
 impl Palette {
@@ -60,13 +66,26 @@ impl Palette {
                 text: "#1c2026",
                 soft: "#69707d",
                 line: "#e3e6ea",
+                prices: "#eda100",
+                fills: "#4a3aa7",
             },
             Theme::Dark => Self {
                 back: "#14171c",
                 text: "#dfe3e8",
                 soft: "#949ba7",
                 line: "#2a2f37",
+                prices: "#c98500",
+                fills: "#9085e9",
             },
+        }
+    }
+
+    fn of_cause(&self, cause: Cause) -> &'static str {
+        match cause {
+            Cause::Prices => self.prices,
+            Cause::Fills => self.fills,
+            Cause::Position => self.text,
+            Cause::Unread => self.soft,
         }
     }
 }
@@ -91,8 +110,20 @@ pub(crate) fn svg(
         return Err(ChartError::NothingToDraw { view: series.name });
     }
     let shown = shown(&series, options)?;
-    let panels = panels(&series, &shown, knows);
-    Ok(Drawing::new(chart, &series, options, shown, &panels)?.draw(&panels))
+    let mut panels = panels(&series, &shown, knows);
+    let doubts = doubts(&series, &shown);
+    if let Some(first) = panels.first_mut() {
+        let palette = Palette::of(options.theme);
+        for (cause, _) in &doubts {
+            let sign = if cause.lasts() {
+                Sign::Square
+            } else {
+                Sign::Diamond
+            };
+            first.key(sign, palette.of_cause(*cause), cause.name());
+        }
+    }
+    Ok(Drawing::new(chart, &series, options, shown, doubts, &panels)?.draw(&panels))
 }
 
 /// The slots of `series` in the range asked for.
@@ -111,6 +142,24 @@ fn shown(series: &Series<'_>, options: &ImageOptions) -> Result<Range<usize>, Ch
         });
     }
     Ok(first..end)
+}
+
+/// Where a view is in doubt, for each cause there is: the first and the last place of each stretch.
+type Doubts = Vec<(Cause, Vec<(usize, usize)>)>;
+
+/// What is in doubt among the slots `shown`.
+fn doubts(series: &Series<'_>, shown: &Range<usize>) -> Doubts {
+    let of_cause = |cause| {
+        let bands = doubt::bands(&series.doubts, cause).into_iter();
+        let bands = bands.filter(|(first, last)| *first < shown.end && *last >= shown.start);
+        let places = bands.map(|(first, last)| {
+            let first = first.max(shown.start) - shown.start;
+            (first, last.min(shown.end - 1) - shown.start)
+        });
+        (cause, places.collect::<Vec<_>>())
+    };
+    let doubts = Cause::ALL.into_iter().map(of_cause);
+    doubts.filter(|(_, places)| !places.is_empty()).collect()
 }
 
 /// One of the image's panels, above one another on one time axis.
@@ -170,6 +219,7 @@ enum Sign {
     Down,
     Circle,
     Square,
+    Diamond,
 }
 
 impl<'a> Pane<'a> {
@@ -463,6 +513,7 @@ struct Drawing<'a> {
     size: (u32, u32),
     title: &'a str,
     header: Vec<(String, u32)>,
+    doubts: Doubts,
     /// The slots drawn, and how many of them share one place across the image.
     shown: Range<usize>,
     merged: usize,
@@ -482,6 +533,7 @@ impl<'a> Drawing<'a> {
         series: &'a Series<'a>,
         options: &ImageOptions,
         shown: Range<usize>,
+        doubts: Doubts,
         panels: &[Pane<'_>],
     ) -> Result<Self, ChartError> {
         let (width, height) = options.size;
@@ -542,6 +594,7 @@ impl<'a> Drawing<'a> {
             size: options.size,
             title: &chart.title,
             header,
+            doubts,
             shown,
             merged,
             frames,
@@ -587,6 +640,7 @@ impl<'a> Drawing<'a> {
             )?;
             y += 5;
         }
+        self.bands()?;
         self.times()?;
         let frames = std::mem::take(&mut self.frames);
         for (panel, frame) in panels.iter().zip(&frames) {
@@ -596,8 +650,59 @@ impl<'a> Drawing<'a> {
                 self.layer(layer, frame, panel)?;
             }
         }
+        self.diamonds(&frames)?;
         self.notes()?;
         self.out += "</svg>\n";
+        Ok(())
+    }
+
+    /// Behind everything else, where prices or fills may be missing: a tint over every panel, with
+    /// a solid edge at its top for prices and at its bottom for fills, so that no colour has to be
+    /// told from another, nor a narrow one from the back.
+    fn bands(&mut self) -> std::fmt::Result {
+        let doubts = std::mem::take(&mut self.doubts);
+        for (cause, places) in doubts.iter().filter(|(cause, _)| cause.lasts()) {
+            let [mut tint, mut edge] = [String::new(), String::new()];
+            for (first, last) in places {
+                let half = self.step / 2.0;
+                let (left, right) = (self.x(*first) - half, self.x(*last) + half);
+                let wide = (right - left).max(1.0);
+                for frame in &self.frames {
+                    let (top, tall) = (frame.plot, frame.height);
+                    write!(tint, "M{left:.2} {top:.1}h{wide:.2}v{tall:.1}h-{wide:.2}z")?;
+                    let top = match cause {
+                        Cause::Prices => top,
+                        _ => top + tall - EDGE,
+                    };
+                    write!(edge, "M{left:.2} {top:.1}h{wide:.2}v{EDGE}h-{wide:.2}z")?;
+                }
+            }
+            let colour = self.palette.of_cause(*cause);
+            self.filled(&tint, colour, &format!(" fill-opacity=\"0.16\"{CRISP}"))?;
+            self.filled(&edge, colour, CRISP)?;
+        }
+        self.doubts = doubts;
+        Ok(())
+    }
+
+    /// What is in doubt at one instant, at the top of the first panel.
+    fn diamonds(&mut self, frames: &[Frame]) -> std::fmt::Result {
+        let Some(first) = frames.first() else {
+            return Ok(());
+        };
+        let doubts = std::mem::take(&mut self.doubts);
+        for (cause, places) in doubts.iter().filter(|(cause, _)| !cause.lasts()) {
+            let colour = self.palette.of_cause(*cause);
+            let mut drawn = None;
+            for (place, _) in places {
+                let across = place / self.merged;
+                if drawn != Some(across) {
+                    self.shape(Sign::Diamond, (self.x(*place), first.plot + 7.0), colour)?;
+                    drawn = Some(across);
+                }
+            }
+        }
+        self.doubts = doubts;
         Ok(())
     }
 
@@ -668,6 +773,7 @@ impl<'a> Drawing<'a> {
             Sign::Up => format!("M{x:.1} {:.1}l4 7h-8z", y - 3.5),
             Sign::Down => format!("M{x:.1} {:.1}l4 -7h-8z", y + 3.5),
             Sign::Square => format!("M{:.1} {:.1}h7v7h-7z", x - 3.5, y - 3.5),
+            Sign::Diamond => format!("M{x:.1} {:.1}l4 4l-4 4l-4 -4z", y - 4.0),
             Sign::Circle => {
                 let left = x - 3.5;
                 format!("M{left:.1} {y:.1}a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z")

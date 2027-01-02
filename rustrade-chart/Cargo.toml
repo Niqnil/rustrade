@@ -48,3 +48,5 @@ thiserror = { workspace = true }
 rustrade-instrument = { workspace = true, features = ["test-utils"] }
 rustrade-integration = { workspace = true }
 rust_decimal_macros = { workspace = true }
+# Runs the backtest of an example.
+tokio = { workspace = true }

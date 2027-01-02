@@ -87,10 +87,11 @@ impl<'a> Chart<'a> {
     /// The most bars one view of the HTML file may hold. [`DEFAULT_MAX_BARS`] unless set. An image
     /// has no limit.
     ///
-    /// A bar is a candle, or an instant outside the candles at which the run filled an order or its
-    /// position was sampled. In a view without candles, every such instant is one, and so is every
-    /// point of an indicator. The total PnL's view never has candles: it has a bar for each instant
-    /// the PnL was sampled at.
+    /// A bar is a candle, or an instant outside the candles at which the run filled an order, its
+    /// position was sampled, or an [outage](crate#where-a-run-may-be-wrong-or-incomplete) began or
+    /// ended. In a view without candles, every such instant is one, and so is every point of an
+    /// indicator. The total PnL's view never has candles: it has a bar for each instant the PnL was
+    /// sampled at, or an outage began or ended.
     ///
     /// Above the limit, [`to_html`](Self::to_html) returns [`ChartError::TooManyBars`]. Either
     /// raise it, for a machine with memory to spare, or draw fewer bars:
