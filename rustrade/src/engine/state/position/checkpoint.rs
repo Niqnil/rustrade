@@ -52,16 +52,22 @@ use thiserror::Error;
 ///
 /// The venue puts a split on its account stream as it applies it, in order with the checkpoint, so
 /// one from before the checkpoint is in both halves and one from after it in neither. Apply the
-/// latter to the venue again after the restore. If the stream lost a split before the checkpoint,
-/// the venue's half alone has it. Make the same call again then, once the engine has the restored
-/// venue's first account snapshot: the venue announces the split again, with a report of each open
-/// order it concerns. See
+/// latter to the venue again after the restore, before trading on: until then the venue holds the
+/// old scale.
+///
+/// If the stream lost a split before the checkpoint, the venue's half alone has it. Make the same
+/// call again then, once the engine has the restored venue's first account snapshot and before
+/// trading on: the venue announces the split again, with a report of each open order it concerns.
+/// That brings the engine level only if neither the instrument nor an option on it has traded since
+/// the split. An engine rescales the fills it was told of since with the rest, and refuses to undo
+/// a split it has seen traded. See
 /// [`PaperVenue::apply_corporate_action`](crate::execution::paper::PaperVenue::apply_corporate_action).
 ///
 /// A checkpoint written before [`corporate_actions`](Self::corporate_actions) existed (0.27.0 and
 /// earlier) reads with none, though its venue half holds the venue's. If it was taken after a
-/// split, build the engine with each adjusted option at its adjusted strike, and do not deliver
-/// that split again: the engine would apply it a second time. It cannot be undone.
+/// split, build the engine with each adjusted option at its adjusted strike, and give that split
+/// neither to the engine nor to the venue again: the venue would announce it, and the engine would
+/// apply it a second time. It cannot be undone.
 ///
 /// # Saving and reading it back
 /// Serialise it whole. It carries one format [`version`](Self::version) for both halves, which
