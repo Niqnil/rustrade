@@ -71,10 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of that volume at a volatility of 2% costs 0.067%. It fills no more than the share given, and the
   rest ends or rests as where a book shows too little. Splitting an order does not make it cheaper.
   The window, the 0.5 and the power are settable.
-  - **An order that takes is rejected until the window is full,** with the reason, so begin the data
-    a window before the first trade. A day of trading time is about 3.7 regular sessions of US
-    stocks. A venue restored from a snapshot takes up the window where it was. A night or a weekend
-    fills none of it, and the price's move across one counts towards the volatility.
+  - **An order that takes is rejected until the window is full,** with the reason. A day of trading
+    time is about 3.7 regular sessions of US stocks. A venue restored from a snapshot takes up the
+    window where it was. A night or a weekend fills none of it, and the price's move across one
+    counts towards the volatility.
+  - **To trade from the first instant, give the venue what traded before it:**
+    `SimVenueOptions::with_market_history` takes a `MarketHistory` of past bars or trades, in a
+    backtest, a `SimStepper` and paper trading alike. It fills the window and nothing else. A
+    history that goes on past the start is refused, and trading it shares with the first live bars
+    counts once. A driver of its own calls `SimulatedVenue::with_market_history` and
+    `check_market_history`.
   - It needs each bar's period and volume, or each trade's size, in the unit orders are sized in.
     Where the feed gives a book's size, that still decides the fill, at no impact.
   - Liquidations pay it, and are not held to the largest share.

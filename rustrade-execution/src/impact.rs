@@ -73,9 +73,11 @@ use thiserror::Error;
 ///
 /// **An order that would take is rejected until the window is full,** with the reason, and so is
 /// one where a full window holds no volume. A limit order that only rests is not. To trade from the
-/// first instant of a run, begin its data a window earlier. An order already held for a later
-/// market, as under [`StaleMarketPolicy::Wait`](crate::fill::StaleMarketPolicy::Wait), is rejected
-/// when it is released.
+/// first instant of a run, give the venue what traded before it, with
+/// [`with_market_history`](crate::exchange::mock::SimulatedVenue::with_market_history), or begin
+/// its data a window earlier. An order already held for a later market, as under
+/// [`StaleMarketPolicy::Wait`](crate::fill::StaleMarketPolicy::Wait), is rejected when it is
+/// released.
 ///
 /// - **It needs a market feed.** A venue made by
 ///   [`SimulatedVenue::new`](crate::exchange::mock::SimulatedVenue::new) has none, so it rejects

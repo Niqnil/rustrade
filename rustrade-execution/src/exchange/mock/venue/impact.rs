@@ -1,8 +1,9 @@
 //! What a taker pays for its share of recent volume, and the most of it that fills: the
 //! measurements behind [`MarketImpactConfig`], and the price and quantity they give.
 
-use super::{SimulatedVenue, Throttled, same_timeframe};
+use super::{SimulatedVenue, Throttled, same_timeframe, session};
 use crate::{
+    fill::MarketOrderTiming,
     impact::MarketImpactConfig,
     market::{MarketBar, MarketObservation},
     slippage::RATE_DECIMAL_PLACES,
@@ -16,6 +17,7 @@ use rust_decimal::{
 use rustrade_instrument::{Side, instrument::name::InstrumentNameExchange};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, fmt, time::Duration};
+use thiserror::Error;
 use tracing::warn;
 
 /// How many steps a window moves in. Enough that the volatility of a full window is good to about
@@ -56,6 +58,54 @@ pub(super) struct Impact {
     /// How many of the venue's own trades paid no impact because their window was not full. What
     /// its warning is rate-limited by. Not part of a snapshot.
     unmeasured: Throttled,
+    /// Where the history counted ends. Not part of a snapshot.
+    history: HistoryEnd,
+}
+
+/// The latest of each kind a venue was given of what traded before its session.
+#[derive(Debug, Clone, Default)]
+struct HistoryEnd {
+    /// The latest bar to end.
+    bar: Option<(Timestamp, InstrumentNameExchange)>,
+    trade: Option<(Timestamp, InstrumentNameExchange)>,
+}
+
+/// Why a [`SimulatedVenue`] refused the market history it was given: see
+/// [`SimulatedVenue::with_market_history`].
+///
+/// `#[non_exhaustive]`: a later check adds a variant without a breaking change.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Error)]
+#[non_exhaustive]
+pub enum MarketHistoryError {
+    /// The venue keeps no window for the history to fill.
+    #[error(
+        "market history is counted only by a venue whose MockExecutionConfig::market_impact is set"
+    )]
+    NoMarketImpact,
+    /// The venue does not list the instrument.
+    #[error("market history of {0}, which the venue does not list")]
+    UnknownInstrument(InstrumentNameExchange),
+    /// An instrument's history is not in order of time.
+    #[error(
+        "the market history of {instrument} must be ascending by time, but what is stamped {time} \
+         follows what is stamped {previous}"
+    )]
+    NotAscending {
+        instrument: InstrumentNameExchange,
+        time: Timestamp,
+        previous: Timestamp,
+    },
+    /// The history reaches into the session, so the venue would price orders by what had not
+    /// traded yet: see [`SimulatedVenue::check_market_history`].
+    #[error(
+        "the market history of {instrument} reaches {time}, into the session that starts at \
+         {start}: a bar must have ended by the start, and a trade must be from before it"
+    )]
+    IntoSession {
+        instrument: InstrumentNameExchange,
+        time: Timestamp,
+        start: Timestamp,
+    },
 }
 
 /// What a bar or a trade lacks that the window needs.
@@ -157,6 +207,7 @@ impl Impact {
             uncounted: FnvHashMap::default(),
             warned_few: FnvHashSet::default(),
             unmeasured: Throttled::default(),
+            history: HistoryEnd::default(),
         }
     }
 
@@ -862,6 +913,128 @@ impl SimulatedVenue {
     pub(super) fn mark_bar_volume(&mut self, instrument: &InstrumentNameExchange) {
         if let Some(impact) = &mut self.impact {
             impact.mark_bar(instrument);
+        }
+    }
+
+    /// This venue, counting `history`, what traded before its session, towards the window its
+    /// [`MarketImpactConfig`] measures volume and volatility over, so that an order can take from
+    /// the first instant.
+    ///
+    /// Each item is a bar that ended, or a trade that happened, at its instant, in an observation
+    /// of an instrument this venue lists: of it, only [`bar`](MarketObservation::bar) and
+    /// [`trade`](MarketObservation::trade) are read, as
+    /// [`apply_market`](Self::apply_market) reads them for the window. Each instrument's items are
+    /// ascending by time. Different instruments' may come in any order.
+    ///
+    /// - **It fills the window and nothing else.** It sets no price, matches no order and moves no
+    ///   clock, so the venue still has no market for an instrument until it observes one.
+    /// - **Trading in both the history and the first observations counts once,** as trading in two
+    ///   feeds of one instrument does.
+    /// - **Too short a history is no error.** The window then holds what there is, and an order
+    ///   that takes is rejected, with the reason, until the market observed has filled the rest.
+    /// - **On a venue restored from a snapshot** it adds what came after the window's last trading,
+    ///   such as the time the venue was down, and nothing from before that.
+    ///
+    /// # Caller obligations
+    /// - Call it after [`with_session_calendar`](Self::with_session_calendar), if that is called:
+    ///   what trades in a closed session is not counted, and a daily bar covers its session.
+    /// - Give prices and volumes on the scale the instrument trades at when the session starts:
+    ///   restated for every split by then, and for none this venue is still to be told of.
+    /// - Once the session's start is known, have
+    ///   [`check_market_history`](Self::check_market_history) say that the history ends before it.
+    ///
+    /// # Errors
+    /// Every [`MarketHistoryError`] but [`IntoSession`](MarketHistoryError::IntoSession).
+    pub fn with_market_history<'a, History>(
+        mut self,
+        history: History,
+    ) -> Result<Self, MarketHistoryError>
+    where
+        History: IntoIterator<Item = (&'a InstrumentNameExchange, Timestamp, MarketObservation)>,
+    {
+        if self.impact.is_none() {
+            return Err(MarketHistoryError::NoMarketImpact);
+        }
+        let mut latest = FnvHashMap::<&InstrumentNameExchange, Timestamp>::default();
+        for (instrument, time, observation) in history {
+            if !self.instruments.contains_key(instrument) {
+                return Err(MarketHistoryError::UnknownInstrument(instrument.clone()));
+            }
+            if let Some(previous) = latest.insert(instrument, time)
+                && time < previous
+            {
+                return Err(MarketHistoryError::NotAscending {
+                    instrument: instrument.clone(),
+                    time,
+                    previous,
+                });
+            }
+            self.count_history(instrument, time, observation);
+        }
+        // An order a restored venue already holds for its next bar is priced on all before that
+        // bar.
+        if matches!(self.market_order_timing, MarketOrderTiming::NextBar(_)) {
+            for instrument in latest.into_keys() {
+                self.mark_bar_volume(instrument);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Counts one bar or trade of `instrument`'s history, as of `time`.
+    fn count_history(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        time: Timestamp,
+        observation: MarketObservation,
+    ) {
+        let observation = self.as_applied(instrument, observation);
+        let bar = observation.bar;
+        let closed = self.session_gates(instrument, time, bar.as_ref());
+        let labelled = bar.and_then(|bar| session::labelled_start(&bar, time));
+        let began = labelled.map(|labelled| {
+            self.first_session_open(instrument, time, Some(labelled))
+                .map_or(labelled, |open| labelled.max(open))
+        });
+        self.observe_volume(instrument, &observation, began, time, closed);
+
+        let Some(impact) = &mut self.impact else {
+            return;
+        };
+        let latest = match (bar, observation.trade) {
+            (Some(_), _) => &mut impact.history.bar,
+            (None, Some(_)) => &mut impact.history.trade,
+            (None, None) => return,
+        };
+        if latest.as_ref().is_none_or(|(latest, _)| *latest < time) {
+            *latest = Some((time, instrument.clone()));
+        }
+    }
+
+    /// Checks that the history given to [`with_market_history`](Self::with_market_history) is from
+    /// before a session that starts at `start`: each bar ended by then, and each trade happened
+    /// before, as one at the start is part of a bar that begins there.
+    ///
+    /// For a driver to call once it knows when its session starts. The ones in `rustrade` do.
+    ///
+    /// # Errors
+    /// [`MarketHistoryError::IntoSession`] with the latest bar or trade that is not.
+    pub fn check_market_history(&self, start: Timestamp) -> Result<(), MarketHistoryError> {
+        let Some(impact) = &self.impact else {
+            return Ok(());
+        };
+        let HistoryEnd { bar, trade } = &impact.history;
+        let late = bar
+            .as_ref()
+            .filter(|(ended, _)| *ended > start)
+            .max(trade.as_ref().filter(|(traded, _)| *traded >= start));
+        match late {
+            None => Ok(()),
+            Some((time, instrument)) => Err(MarketHistoryError::IntoSession {
+                instrument: instrument.clone(),
+                time: *time,
+                start,
+            }),
         }
     }
 

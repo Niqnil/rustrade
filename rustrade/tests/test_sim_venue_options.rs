@@ -44,11 +44,12 @@ use rustrade::{
             trading::TradingState,
         },
     },
+    error::RustradeError,
     execution::{
         request::ExecutionRequest,
         sim::{
-            SimEngine, SimExecutionBuild, SimExecutionBuilder, SimStart, SimStepper,
-            SimVenueOptions, StartBalance,
+            MarketHistory, SimEngine, SimExecutionBuild, SimExecutionBuilder, SimStart,
+            SimStepError, SimStepper, SimVenueOptions, StartBalance,
         },
     },
     risk::DefaultRiskManager,
@@ -71,6 +72,7 @@ use rustrade_execution::{
     cash_flow::CashFlow,
     client::mock::{ClosedSessionPolicy, MockExecutionConfig},
     expiry::{ExpiryAnchor, ExpirySellOut},
+    impact::MarketImpactConfig,
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, StrategyId},
@@ -620,6 +622,66 @@ async fn a_backtest_sell_out_before_the_close_takes_its_calendar_from_the_venue_
         dec!(10_000) - dec!(150) + dec!(1_000)
     );
     assert_eq!(balance_end(&result, "spy").total, Decimal::ZERO);
+}
+
+/// Market history that goes on into the run would price orders by what had not traded yet: the
+/// backtest returns an error, and a stepper is not built.
+#[tokio::test]
+async fn market_history_that_goes_on_into_the_run_is_refused() {
+    let instruments = instruments(OptionSettlement::Cash);
+    let spy = key(&instruments, "SPY");
+    let start = "2025-03-24T22:00:00Z";
+    let config =
+        mock_config(vec![]).with_market_impact(MarketImpactConfig::new(dec!(0.1)).unwrap());
+    let options = |traded: &str| {
+        let MarketStreamEvent::Item(traded) = trade(traded, spy, dec!(100)) else {
+            panic!("a trade is an event");
+        };
+        let history = MarketHistory::new([traded]);
+        SimVenueOptions::default().with_market_history(history)
+    };
+
+    let run = |options| {
+        let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            DefaultInstrumentMarketData::default()
+        })
+        .time_engine_start(ts(start))
+        .build();
+        let constant = BacktestArgsConstant::new(
+            instruments.clone(),
+            vec![ExecutionConfig::Mock(config.clone())],
+            MarketDataInMemory::new(Arc::new(vec![trade(start, spy, dec!(100))])),
+            Daily,
+            state,
+        )
+        .with_venue_options(FnvHashMap::from_iter([(EXCHANGE, options)]));
+        backtest(
+            Arc::new(constant),
+            BacktestArgsDynamic {
+                id: "history".into(),
+                risk_free_return: Decimal::ZERO,
+                strategy: BuyOneOption::default(),
+                risk: DefaultRiskManager::default(),
+            },
+        )
+    };
+    assert!(run(options("2025-03-24T21:59:59Z")).await.is_ok());
+    let error = run(options(start)).await.map(drop).unwrap_err().to_string();
+    assert!(error.contains("into the session that starts at"), "{error}");
+
+    let venues = SimExecutionBuilder::new(&instruments)
+        .add_venue_with_options(config, options(start))
+        .unwrap()
+        .build()
+        .venues;
+    let error = SimStepper::<DataKind>::new(venues, HistoricalClock::new(ts(start)))
+        .map(drop)
+        .unwrap_err();
+    assert!(
+        matches!(&error, RustradeError::SimStep(SimStepError::Misconfigured(reason))
+            if reason.contains("into the session that starts at")),
+        "{error}"
+    );
 }
 
 /// Settled in cash, the same call pays its intrinsic value, 10 × 100, and the run ends flat.

@@ -241,6 +241,8 @@ impl<'a> ExecutionBuilder<'a> {
     ///   or one [`SimulatedVenue::from_snapshot`](rustrade_execution::exchange::mock::SimulatedVenue::from_snapshot)
     ///   refuses.
     /// - a latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
+    /// - `options` carry a [`MarketHistory`](crate::execution::sim::MarketHistory) that goes on
+    ///   past `clock`'s instant, as one with the bar still under way does.
     ///
     /// Any of [`add_mock`](Self::add_mock)'s and
     /// [`SimExecutionBuilder::add_venue_with_options`]'s errors apply too, among them
@@ -348,6 +350,9 @@ impl<'a> ExecutionBuilder<'a> {
             }
         };
         let venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
+        venue.check_market_history(venue_clock()).map_err(|error| {
+            RustradeError::ExecutionBuilder(format!("paper venue {exchange}: {error}"))
+        })?;
         let market = paper_market(listed, feed, booked);
         let mock_exchange = MockExchange::new_market_driven(
             venue,
@@ -1523,6 +1528,45 @@ mod tests {
             &paper_feed(),
         ));
         assert!(message.contains("account_stream_capacity"), "{message}");
+    }
+
+    /// What traded before the venue starts fills its market impact window. The bar still under way
+    /// then, whose end is ahead of the clock, is refused.
+    #[test]
+    fn add_paper_takes_market_history_up_to_its_clock() {
+        use crate::execution::sim::{MarketHistory, SimVenueOptions};
+        use rustrade_data::{
+            event::{DataKind, MarketEvent},
+            subscription::candle::Candle,
+        };
+
+        let instruments = instruments(InstrumentKind::Spot);
+        let start = at("2025-03-24T22:00:00Z");
+        let config = mock_config().with_market_impact(
+            rustrade_execution::impact::MarketImpactConfig::new(dec!(0.1)).unwrap(),
+        );
+        let added = |ended: Timestamp| {
+            let candle = Candle::new(ended, dec!(1), dec!(1), dec!(1), dec!(1))
+                .with_volume(Some(dec!(1)))
+                .with_period(Some(Duration::from_secs(60)));
+            let history = MarketHistory::new([MarketEvent {
+                time_exchange: ended,
+                time_received: ended,
+                exchange: EXCHANGE,
+                instrument: instruments.instruments()[0].key,
+                kind: DataKind::Candle(candle),
+            }]);
+            ExecutionBuilder::new(&instruments).add_paper(
+                config.clone(),
+                PaperOptions::default()
+                    .with_venue(SimVenueOptions::default().with_market_history(history)),
+                HistoricalClock::new(start),
+                &paper_feed(),
+            )
+        };
+        assert!(added(start).is_ok());
+        let message = builder_error(added(start + SignedDuration::from_secs(1)));
+        assert!(message.contains("into the session"), "{message}");
     }
 
     /// The venue is built as the backtest builds it, refusals included.

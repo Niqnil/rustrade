@@ -446,6 +446,9 @@ where
 /// case there is no result: orders matched against part of the feed cannot be told from orders
 /// matched against all of it.
 ///
+/// Returns [`RustradeError::ExecutionBuilder`] when a simulated venue cannot be built, and when its
+/// [market history](SimVenueOptions::with_market_history) goes on past the run's first event.
+///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are
 /// asserted at the `Engine::process_with_audit` seam (see the `test_corporate_action_*` tests). The
@@ -709,6 +712,17 @@ where
             },
         )?
         .build();
+    // A returned error here, where the runner would panic: it depends on the data's start.
+    for slot in venues.values() {
+        slot.venue
+            .check_market_history(clock_start)
+            .map_err(|error| {
+                RustradeError::ExecutionBuilder(format!(
+                    "simulated venue {}: {error}",
+                    slot.venue.exchange
+                ))
+            })?;
+    }
 
     // The same derivation `SystemBuilder` performs when it builds the state itself. Read before
     // `execution_tx_map` is moved into the Engine below.

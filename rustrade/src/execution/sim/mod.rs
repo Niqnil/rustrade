@@ -60,6 +60,7 @@ use venue_feed::VenueFeedLog;
 
 /// Builds the execution half of a deterministic simulation.
 pub mod builder;
+mod history;
 pub mod market;
 /// One starting state for a simulated venue and the `Engine` trading on it.
 pub mod start;
@@ -68,6 +69,7 @@ pub mod stepper;
 mod venue_feed;
 
 pub use builder::{SimExecutionBuild, SimExecutionBuilder, SimVenueOptions};
+pub use history::MarketHistory;
 pub use market::VenueMarketUpdate;
 pub use start::{SimStart, SimStartError, StartBalance};
 pub use stepper::{SimEngine, SimStepError, SimStepper, StepAudit};
@@ -598,7 +600,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   cannot tell what it repeats, and could fill an order from a price that traded before it
 ///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
 /// - **The session is the source's.** An event before the session start is left out, and none is
-///   drawn after the source's last event, so adding a feed moves neither end of the run.
+///   drawn after the source's last event, so adding a feed moves neither end of the run. Give a
+///   venue what traded before the start as a [`MarketHistory`].
 /// - **Quotes are not trading.** Nor is a trade on an instrument with a book, from either feed,
 ///   unless the venue models the queue
 ///   ([`QueueModel::Displayed`](rustrade_execution::fill::QueueModel::Displayed)). Where the venue
@@ -825,7 +828,8 @@ where
     ///
     /// # Panics
     /// Panics if a venue's initial snapshot references an asset or instrument absent from that
-    /// venue's own index — see the type-level `# Panics`.
+    /// venue's own index — see the type-level `# Panics` — and if a venue's [`MarketHistory`] goes
+    /// on past `clock`'s instant.
     pub fn new(
         venues: FnvIndexMap<ExchangeIndex, SimVenue>,
         source: Source,
@@ -1277,6 +1281,17 @@ where
         feedback_limit: usize,
     ) -> Result<Self, SimFault> {
         let time_engine_start = clock.time();
+
+        for slot in venues.values() {
+            slot.venue
+                .check_market_history(time_engine_start)
+                .map_err(|error| {
+                    SimFault(format!(
+                        "cannot start venue {}: {error}",
+                        slot.venue.exchange
+                    ))
+                })?;
+        }
 
         let seeding = venues
             .values()
@@ -2811,6 +2826,14 @@ mod tests {
             config: MockExecutionConfig,
             source: Vec<Timed<EngineEvent<DataKind>>>,
         ) -> Self {
+            Self::with_options(config, SimVenueOptions::default(), source)
+        }
+
+        fn with_options(
+            config: MockExecutionConfig,
+            options: SimVenueOptions,
+            source: Vec<Timed<EngineEvent<DataKind>>>,
+        ) -> Self {
             let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
             assert_eq!(
                 instruments.instruments()[0].key,
@@ -2822,7 +2845,7 @@ mod tests {
                 execution_tx_map,
                 venues,
             } = SimExecutionBuilder::new(&instruments)
-                .add_venue(config)
+                .add_venue_with_options(config, options)
                 .unwrap()
                 .build();
 
@@ -6502,6 +6525,168 @@ mod tests {
             .collect();
         // Of the 0.01 asked for, a five-hundredth of the 3 that traded, at a volatility of 2%.
         assert_eq!(fills, [(dec!(0.006), dec!(102.0304))]);
+    }
+
+    /// The events of `items`, as a caller holds them.
+    fn past(items: Vec<Timed<EngineEvent<DataKind>>>) -> Vec<MarketEvent<InstrumentIndex>> {
+        let items = feed_items(items).into_iter();
+        items
+            .map(|item| match item {
+                Ok(MarketStreamEvent::Item(event)) => event,
+                other => panic!("not an event: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A configuration whose takers pay for their size over three seconds of trading.
+    fn impact_config() -> MockExecutionConfig {
+        let impact = MarketImpactConfig::new(dec!(0.5))
+            .and_then(|impact| impact.with_window(std::time::Duration::from_secs(3)))
+            .unwrap();
+        config(0).with_market_impact(impact)
+    }
+
+    /// Three seconds of bars ending at the session's start, with a move of 2%.
+    fn before_the_start() -> Vec<Timed<EngineEvent<DataKind>>> {
+        vec![
+            second(-2, FLAT),
+            second(-1, [100, 102, 100, 102]),
+            second(0, [102, 102, 102, 102]),
+        ]
+    }
+
+    /// With what traded before the start, an order sent at the first bar is filled, and pays for
+    /// its size. Without it, the venue refuses it. The `Engine` is shown none of it.
+    #[tokio::test]
+    async fn market_history_lets_an_order_take_at_the_first_bar() {
+        let history = MarketHistory::new(past(before_the_start()));
+        for (options, expected) in [
+            (SimVenueOptions::default(), vec![]),
+            (
+                SimVenueOptions::default().with_market_history(history),
+                // 0.01 of the 3 that traded before the first bar, in the window with it.
+                vec![(dec!(102.0393), 60)],
+            ),
+        ] {
+            let source = vec![second(60, [102, 102, 102, 102]), minute(120, FLAT)];
+            let mut harness = Harness::with_options(impact_config(), options, source);
+            harness.open_session().await;
+            harness.send_market(dec!(102), TimeInForce::ImmediateOrCancel);
+            let events = harness.rest_events().await;
+            let fills: Vec<_> = trades(&events)
+                .into_iter()
+                .map(|(price, at)| (price.round_dp(4), at))
+                .collect();
+            assert_eq!(fills, expected);
+            assert_eq!(harness.runner.error(), None);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "into the session that starts at")]
+    fn market_history_that_goes_on_past_the_start_panics() {
+        let history = MarketHistory::new(past(vec![second(1, FLAT)]));
+        let options = SimVenueOptions::default().with_market_history(history);
+        Harness::with_options(impact_config(), options, vec![]);
+    }
+
+    /// A venue counts what the history holds of its own instruments, and is refused one that holds
+    /// nothing of them, one of an instrument that is not indexed, and one it has no use for.
+    #[test]
+    fn a_venue_is_refused_market_history_that_fills_nothing() {
+        let instruments = IndexedInstruments::new([
+            instrument(EXCHANGE, "btc", "usdt"),
+            instrument(ExchangeId::Kraken, "btc", "usdt"),
+        ]);
+        let index_on = |exchange| {
+            let listed = instruments.instruments().iter();
+            let mut listed = listed.filter(|listed| listed.value.exchange.value == exchange);
+            listed.next().unwrap().key
+        };
+        let added = |config, instruments_of: &[InstrumentIndex]| {
+            let events = instruments_of.iter().flat_map(|index| {
+                let events = past(before_the_start()).into_iter();
+                events.map(|event| MarketEvent {
+                    instrument: *index,
+                    ..event
+                })
+            });
+            let history = MarketHistory::new(events);
+            let options = SimVenueOptions::default().with_market_history(history);
+            SimExecutionBuilder::new(&instruments)
+                .add_venue_with_options(config, options)
+                .map(drop)
+        };
+        let refused = |config, instruments_of: &[InstrumentIndex]| {
+            added(config, instruments_of).unwrap_err().to_string()
+        };
+        let (own, other) = (index_on(EXCHANGE), index_on(ExchangeId::Kraken));
+
+        assert!(added(impact_config(), &[other, own]).is_ok());
+        for none in [&[][..], &[other]] {
+            let reason = refused(impact_config(), none);
+            assert!(
+                reason.contains("no bar or trade of an instrument"),
+                "{reason}"
+            );
+        }
+        let reason = refused(impact_config(), &[own, InstrumentIndex::new(2)]);
+        assert!(reason.contains("names instrument 2, and 2 are"), "{reason}");
+        let reason = refused(config(0), &[own]);
+        assert!(reason.contains("market_impact"), "{reason}");
+    }
+
+    /// History in any order is read by time, and trading told twice counts once.
+    #[test]
+    fn market_history_is_read_in_order_of_time() {
+        let filled = |events| {
+            let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+            let history = MarketHistory::new(past(events));
+            let options = SimVenueOptions::default().with_market_history(history);
+            builder::market_driven_venue(&impact_config(), options, &instruments, None)
+                .unwrap()
+                .snapshot()
+        };
+        let mut backwards = before_the_start();
+        backwards.reverse();
+        backwards.extend(before_the_start());
+        assert_eq!(filled(backwards), filled(before_the_start()));
+    }
+
+    /// Of trades and quotes, only what traded is history.
+    #[test]
+    fn market_history_reads_trades_and_leaves_quotes_out() {
+        let event = |secs: i64, kind| MarketEvent {
+            time_exchange: at(secs * 1000),
+            time_received: at(secs * 1000),
+            exchange: EXCHANGE,
+            instrument: instrument_key(),
+            kind,
+        };
+        let trade = |price| {
+            DataKind::Trade(PublicTrade {
+                id: "1".into(),
+                price,
+                amount: dec!(2),
+                side: None,
+            })
+        };
+        let level = |price| Some(rustrade_data::books::Level::new(price, dec!(1)));
+        let quote = DataKind::OrderBookL1(rustrade_data::subscription::book::OrderBookL1 {
+            last_update_time: at(0),
+            best_bid: level(dec!(99)),
+            best_ask: level(dec!(101)),
+        });
+        let history = MarketHistory::new([
+            event(-2, trade(dec!(100))),
+            event(-1, quote),
+            event(-1, trade(dec!(101))),
+        ]);
+        assert_eq!(
+            format!("{history:?}").matches("Trade(MarketTrade").count(),
+            2
+        );
+        assert_eq!(format!("{history:?}").matches("PastTrading").count(), 2);
     }
 
     /// An order is matched against the venue feed at the feed's own instants, by bar or by trade,
