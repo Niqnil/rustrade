@@ -17,7 +17,7 @@ use rustrade::{
     engine::command::Command,
     recording::{Recorder, RecordingOptions},
 };
-use rustrade_chart::{Chart, ImageOptions, Indicator, Panel, View};
+use rustrade_chart::{Chart, Indicator, Panel};
 use rustrade_data::subscription::candle::Candle;
 use rustrade_instrument::{Side, instrument::InstrumentIndex};
 use rustrade_integration::collection::one_or_many::OneOrMany;
@@ -107,19 +107,8 @@ fn main() {
             )
             .with_candles(instrument, candles);
     }
-    let view = View::Instrument(InstrumentIndex::new(0));
-    let options = ImageOptions::default();
-    let kind = std::path::Path::new(&path).extension();
-    let content = match kind.and_then(|kind| kind.to_str()) {
-        Some("svg") => chart.to_svg(view, &options).unwrap().into_bytes(),
-        #[cfg(feature = "png")]
-        Some("png") => chart.to_png(view, &options).unwrap(),
-        #[cfg(not(feature = "png"))]
-        Some("png") => panic!("a PNG needs `--features png`"),
-        _ => chart.to_html().unwrap().into_bytes(),
-    };
-    std::fs::write(&path, content).unwrap();
-    println!("Wrote {path}: {} fills", recording.fills.len());
+    made_up::write(&chart, &path);
+    println!("{} fills", recording.fills.len());
 }
 
 /// The mean of the last `length` closes at each candle, once there are that many.

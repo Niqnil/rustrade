@@ -7,14 +7,13 @@ use rustrade::{
     recording::{RecordedMarkKind, Recording},
 };
 use rustrade_execution::fill_recovery::FillRecoveryScope;
-use rustrade_instrument::{
-    asset::AssetIndex,
-    exchange::ExchangeIndex,
-    instrument::{Instrument, InstrumentIndex},
-};
+use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
+use serde::Serialize;
+use std::collections::BTreeSet;
 
 /// What may have left part of a view wrong. Declared in the order a legend has them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Cause {
     /// Market data was down, so prices are missing.
     Prices,
@@ -24,6 +23,18 @@ pub(crate) enum Cause {
     Position,
     /// The recording says something this version cannot read.
     Unread,
+}
+
+/// How a [`Cause`] is drawn, so that it can be told from the others without its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Form {
+    /// It lasts: a band over every panel, with a solid edge at the top of each.
+    Top,
+    /// It lasts: a band over every panel, with a solid edge at the bottom of each.
+    Bottom,
+    /// It is of one instant: a diamond at the top of the first panel.
+    Diamond,
 }
 
 impl Cause {
@@ -39,9 +50,12 @@ impl Cause {
         }
     }
 
-    /// Whether it lasts, and so is a band, or is of one instant.
-    pub(crate) fn lasts(self) -> bool {
-        matches!(self, Self::Prices | Self::Fills)
+    pub(crate) fn form(self) -> Form {
+        match self {
+            Self::Prices => Form::Top,
+            Self::Fills => Form::Bottom,
+            Self::Position | Self::Unread => Form::Diamond,
+        }
     }
 }
 
@@ -66,7 +80,7 @@ pub(crate) struct Placed {
 
 /// What `recording` says may be wrong in `view`, by when it began.
 pub(crate) fn of(recording: &Recording, view: View) -> Vec<Doubt> {
-    let shown = Shown { recording, view };
+    let shown = Shown::new(recording, view);
     let mut doubts = Vec::new();
     let mut down: Vec<(ConnectivityDimension, ExchangeIndex, Timestamp)> = Vec::new();
     for mark in &recording.marks {
@@ -157,14 +171,27 @@ impl Doubt {
 struct Shown<'a> {
     recording: &'a Recording,
     view: View,
+    /// The exchanges that price any of them, and those that any of them is traded on. Worked out
+    /// once, since a run can have many instruments and many marks.
+    priced_by: BTreeSet<ExchangeIndex>,
+    traded_on: BTreeSet<ExchangeIndex>,
 }
 
-impl Shown<'_> {
-    fn instruments(&self) -> impl Iterator<Item = &Instrument<ExchangeIndex, AssetIndex>> {
-        let recorded = self.recording.instruments.iter().enumerate();
-        recorded
-            .filter(|(index, _)| self.has(InstrumentIndex::new(*index)))
-            .map(|(_, instrument)| instrument)
+impl<'a> Shown<'a> {
+    fn new(recording: &'a Recording, view: View) -> Self {
+        let mut shown = Self {
+            recording,
+            view,
+            priced_by: BTreeSet::new(),
+            traded_on: BTreeSet::new(),
+        };
+        for (index, instrument) in recording.instruments.iter().enumerate() {
+            if shown.has(InstrumentIndex::new(index)) {
+                shown.priced_by.insert(*instrument.data_exchange());
+                shown.traded_on.insert(instrument.exchange);
+            }
+        }
+        shown
     }
 
     fn has(&self, instrument: InstrumentIndex) -> bool {
@@ -179,10 +206,11 @@ impl Shown<'_> {
 
     /// Whether any of them is priced, or traded, by what this stream of `exchange` sends.
     fn hears(&self, stream: ConnectivityDimension, exchange: ExchangeIndex) -> bool {
-        self.instruments().any(|instrument| match stream {
-            ConnectivityDimension::MarketData => *instrument.data_exchange() == exchange,
-            ConnectivityDimension::Account => instrument.exchange == exchange,
-        })
+        let heard = match stream {
+            ConnectivityDimension::MarketData => &self.priced_by,
+            ConnectivityDimension::Account => &self.traded_on,
+        };
+        heard.contains(&exchange)
     }
 
     fn stream(&self, stream: ConnectivityDimension, exchange: ExchangeIndex) -> (Cause, String) {
@@ -231,16 +259,25 @@ pub(crate) fn place(doubts: Vec<Doubt>, slots: &Slots) -> Vec<Placed> {
 
 /// The slots `cause` is over, as their first and last, each slot in one of them only.
 pub(crate) fn bands(doubts: &[Placed], cause: Cause) -> Vec<(usize, usize)> {
-    let mut bands: Vec<(usize, usize)> = Vec::new();
+    let of_cause = doubts.iter().filter(|placed| placed.doubt.cause == cause);
     // By when they began, so by their first slot too.
-    for placed in doubts.iter().filter(|placed| placed.doubt.cause == cause) {
-        match bands.last_mut() {
-            Some((_, last)) if placed.first <= *last + 1 && cause.lasts() => {
-                *last = placed.last.max(*last);
-            }
-            Some((_, last)) if placed.first <= *last => {}
-            _ => bands.push((placed.first, placed.last)),
+    joined(of_cause.map(|placed| (placed.first, placed.last)), cause)
+}
+
+/// `stretches` of `cause`, each as its first and last place, with no place in two of them. Bands
+/// side by side are one, and diamonds side by side are not. They must be in the order of their
+/// first place.
+pub(crate) fn joined(
+    stretches: impl Iterator<Item = (usize, usize)>,
+    cause: Cause,
+) -> Vec<(usize, usize)> {
+    let reach = usize::from(cause.form() != Form::Diamond);
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in stretches {
+        match joined.last_mut() {
+            Some((_, end)) if first <= *end + reach => *end = last.max(*end),
+            _ => joined.push((first, last)),
         }
     }
-    bands
+    joined
 }

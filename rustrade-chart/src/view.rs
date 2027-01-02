@@ -2,7 +2,7 @@
 
 use crate::{
     Chart, ChartError, Panel,
-    doubt::{self, Cause},
+    doubt::{self, Cause, Form},
     encode::{Column, TooLarge, deltas, pack},
     series::{self, Action, Activity, Series},
     slots::{Drawdown, Slots},
@@ -74,7 +74,9 @@ struct Doubts {
 #[derive(Debug, Serialize)]
 struct Doubted {
     name: &'static str,
-    cause: &'static str,
+    /// Its colour goes by this.
+    cause: Cause,
+    form: Form,
     /// The first and the last slot of each stretch.
     #[serde(rename = "s")]
     slots: Vec<(usize, usize)>,
@@ -197,13 +199,8 @@ fn doubts(placed: Vec<doubt::Placed>) -> Option<Doubts> {
         let slots = doubt::bands(&placed, cause);
         let doubted = Doubted {
             name: cause.name(),
-            // The page draws by these.
-            cause: match cause {
-                Cause::Prices => "prices",
-                Cause::Fills => "fills",
-                Cause::Position => "position",
-                Cause::Unread => "unread",
-            },
+            cause,
+            form: cause.form(),
             slots,
         };
         (!doubted.slots.is_empty()).then_some(doubted)

@@ -206,6 +206,59 @@ fn a_view_has_only_the_marks_that_concern_it() {
     let (causes, notes) = doubts(&chart(&recording), "aaausd (simulated)");
     assert_eq!(causes, json!([["prices", [[0, 1]]]]));
     assert!(notes[0].1.contains("market data of binance_spot down"));
+    // So the prices of the exchange it is traded on are not its own.
+    let traded = marked(
+        recording,
+        &[(1, down(0, "MarketData")), (2, up(0, "MarketData"))],
+    );
+    assert_eq!(
+        data(&chart(&traded), "aaausd (simulated)")["w"],
+        Value::Null
+    );
+}
+
+/// Two exchanges down at once are two outages, each from when its own stream went down.
+#[test]
+fn an_outage_is_of_one_exchange() {
+    let mut recording = marked(
+        run(ROUND_TRIP),
+        &[
+            (1, down(0, "MarketData")),
+            (2, down(OTHER, "MarketData")),
+            (3, up(0, "MarketData")),
+            (4, up(OTHER, "MarketData")),
+        ],
+    );
+    recording.exchanges.push(ExchangeId::BinanceSpot);
+    let priced = DataVenue::new_same_name(ExchangeIndex::new(OTHER));
+    recording.instruments[1] = recording.instruments[1].clone().with_data_venue(priced);
+    let html = Chart::new(&recording).to_html().unwrap();
+    let (_, notes) = doubts(&html, "Total PnL in usd (simulated)");
+    let notes: Vec<_> = notes.into_iter().map(|(_, text)| text).collect();
+    let [one, two, three, four] = [1, 2, 3, 4].map(at);
+    let expected = [
+        format!("{one} to {three}  market data of simulated down"),
+        format!("{two} to {four}  market data of binance_spot down"),
+    ];
+    assert_eq!(notes, expected);
+}
+
+/// Each cause can be told from the others without its colour, or is of one instant.
+#[test]
+fn a_page_is_told_how_to_draw_each_cause() {
+    let html = page(&doubtful(run(ROUND_TRIP)));
+    let causes = data(&html, "aaausd")["w"]["k"].as_array().unwrap().clone();
+    let drawn: Vec<_> = causes
+        .iter()
+        .map(|cause| [&cause["cause"], &cause["form"]])
+        .collect();
+    let expected = [
+        ["prices", "top"],
+        ["fills", "bottom"],
+        ["position", "diamond"],
+        ["unread", "diamond"],
+    ];
+    assert_eq!(drawn, expected);
 }
 
 /// Outside the candles an outage has places of its own, as a fill does. The total, which has no
@@ -254,11 +307,12 @@ pub(crate) fn doubtful(recording: Recording) -> Recording {
     recording
 }
 
-/// The solid edges of the bands of `colour`: left and right, one for each panel and band.
+/// The solid edges of the bands of `colour`: left and right, one for each panel and band. A
+/// legend's sign is drawn smooth, and is none of them.
 fn edges(svg: &str, colour: &str) -> Vec<(f64, f64)> {
     let paths = image::paths(svg, "fill", colour).into_iter();
     let boxes = paths
-        .filter(|path| path.contains('v'))
+        .filter(|path| path.contains("crispEdges"))
         .flat_map(image::boxes_of);
     let edges = boxes.filter(|[_, _, _, tall]| *tall == 3.0);
     edges
@@ -345,9 +399,16 @@ fn an_image_of_a_range_has_the_outages_in_it() {
     );
     assert!(image::near(right - left, (whole - 12.0) / 2.0));
     assert!(!image::says(&svg, DIFFERED));
+
+    // One that goes on past the range ends where the panels do.
+    let svg = image_of(&recording, &range(1, 2));
+    let (_, end) = image::panels(&svg)[0];
+    let (left, right) = bands(&svg, FILLS)[0];
+    assert!(image::near(left, 12.0), "{left}");
+    assert!(image::near(right, end), "{right} {end}");
 }
 
-/// An outage of one bar among thousands has an edge wider than the bars merged with it, to be seen.
+/// An outage of one bar among thousands is as wide as the bars merged with it, and so can be seen.
 #[test]
 fn a_short_outage_shows_however_many_bars_are_merged() {
     let marks = [(700, down(0, "MarketData")), (700, up(0, "MarketData"))];
@@ -358,7 +419,7 @@ fn a_short_outage_shows_however_many_bars_are_merged() {
         .to_svg(View::Instrument(AAA), &ImageOptions::default())
         .unwrap();
     let (left, right) = bands(&svg, PRICES)[0];
-    assert!(image::near(right - left, 4.0), "{left} to {right}");
+    assert!((3.0..6.0).contains(&(right - left)), "{left} to {right}");
     // Bar 700 of 5,000, over the width of a panel.
     let (_, end) = image::panels(&svg)[0];
     let middle = 12.0 + (end - 12.0) * 700.0 / 5_000.0;
@@ -366,6 +427,43 @@ fn a_short_outage_shows_however_many_bars_are_merged() {
         (left.midpoint(right) - middle).abs() < 4.0,
         "{left} to {right}"
     );
+}
+
+/// Outages between which an image has no place are one band, so an image of thousands stays small.
+#[test]
+fn outages_merged_into_one_place_share_a_band() {
+    let marks = (100..1_100).step_by(4).flat_map(|minute| {
+        [
+            (minute, down(0, "MarketData")),
+            (minute + 1, up(0, "MarketData")),
+        ]
+    });
+    let mut recording = marked(run(ROUND_TRIP), &marks.collect::<Vec<_>>());
+    recording.time_end = at(5_000);
+    let candles = (1..=5_000).map(|minute| bar(minute, dec!(100)));
+    let svg = Chart::new(&recording)
+        .with_candles(AAA, candles)
+        .to_svg(View::Instrument(AAA), &ImageOptions::default())
+        .unwrap();
+    assert_eq!(edges(&svg, PRICES).len(), image::panels(&svg).len());
+    let (_, end) = image::panels(&svg)[0];
+    let (left, right) = bands(&svg, PRICES)[0];
+    let share = (right - left) / (end - 12.0);
+    assert!((share - 0.2).abs() < 0.01, "{share}");
+}
+
+/// What this version cannot read never hides what it can.
+#[test]
+fn a_difference_is_drawn_over_an_unread_mark() {
+    let marks = [(2, drift(AAA)), (2, json!("Later"))];
+    let svg = image_of(&marked(run(ROUND_TRIP), &marks), &ImageOptions::default());
+    // The last of each colour, since its first is the legend's.
+    let [differed, unread] = ["#1c2026", "#69707d"].map(|colour| {
+        let diamond = format!("l4 4l-4 4l-4 -4z\" fill=\"{colour}\"");
+        assert_eq!(svg.matches(&diamond).count(), 2);
+        svg.rfind(&diamond).unwrap()
+    });
+    assert!(unread < differed);
 }
 
 /// Many differences found at one place of an image have one marker.

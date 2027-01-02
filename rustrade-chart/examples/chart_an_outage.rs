@@ -29,7 +29,7 @@ use rustrade::{
     execution::AccountStreamEvent,
     recording::{Recorder, RecordingOptions},
 };
-use rustrade_chart::{Chart, ImageOptions, View};
+use rustrade_chart::Chart;
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
@@ -93,14 +93,7 @@ fn main() {
     let chart = Chart::new(&recording)
         .with_title("A run whose streams went down, made-up prices")
         .with_candles(AAA, candles);
-    let content = if path.ends_with(".svg") {
-        let options = ImageOptions::default();
-        chart.to_svg(View::Instrument(AAA), &options).unwrap()
-    } else {
-        chart.to_html().unwrap()
-    };
-    std::fs::write(&path, content).unwrap();
-    println!("Wrote {path}");
+    made_up::write(&chart, &path);
 }
 
 /// What an account stream begins with when it is opened again: here, that nothing is held.

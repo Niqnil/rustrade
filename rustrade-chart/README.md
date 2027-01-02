@@ -14,7 +14,8 @@ it forbids itself any request. TradingView's logo on the chart is a link to thei
 - **Fills on the candles.** Arrows for entries, circles for exits. Point at one for its time, price,
   size, fee and the position it left.
 - **Outages.** Where a live or paper run's market data or account stream was down, or fills may be
-  missing, every panel is shaded. Point at the shading for what happened and when.
+  missing, every panel is shaded, and a diamond marks where the position differed from the venue's.
+  Point at either for what happened and when.
 - **Your own indicators.** Any named series, over the price or in a panel of its own. The crate
   computes none, so what is drawn is what the strategy used.
 - **Nothing thinned out.** The file holds every candle given. A view above the limit
@@ -57,17 +58,22 @@ Three complete programs on made-up prices, from this repository:
 ```sh
 # An ordinary backtest
 cargo run -p rustrade-chart --example chart_a_backtest -- backtest.html
-# A loop of your own, with indicators, in a file of any of the three kinds
-cargo run -p rustrade-chart --example chart_a_run --features png -- run.png
+# A loop of your own, with indicators
+cargo run -p rustrade-chart --example chart_a_run -- run.html
 # A run whose streams went down
 cargo run -p rustrade-chart --example chart_an_outage -- outage.html
 ```
+
+Each writes an image instead to a path that ends in `.svg`, or with `--features png` in `.png`.
 
 ## Before you share a file
 
 It holds the candles it draws and the run's fill prices, and anyone who has the file can read them
 out of it. Some data providers let you share a chart but not the data behind it, so check your
 provider's terms first.
+
+If the run gave up reading some fills, the HTML file also holds the reason as it was recorded, which
+can be the text of an error from the venue or from its client.
 
 An image holds only what it shows. From an SVG of few bars, though, their prices can be worked out
 nearly exactly.

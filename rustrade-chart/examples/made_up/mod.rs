@@ -1,4 +1,5 @@
-//! What the examples share: one venue, made-up prices, and the engine that trades them.
+//! What the examples share: one venue, made-up prices, the engine that trades them, and the file
+//! the chart is written to.
 
 // Each example uses part of this, and is compiled with all of it.
 #![allow(dead_code)]
@@ -23,6 +24,7 @@ use rustrade::{
     risk::DefaultRiskManager,
     strategy::DefaultStrategy,
 };
+use rustrade_chart::{Chart, ImageOptions, View};
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
@@ -48,6 +50,7 @@ use rustrade_instrument::{
 };
 
 pub const EXCHANGE: ExchangeId = ExchangeId::Simulated;
+pub const STRATEGY: &str = "made-up";
 
 pub type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 pub type MadeUpEngine = SimEngine<
@@ -136,7 +139,7 @@ pub fn market_order(instrument: InstrumentIndex, side: Side, id: String) -> Orde
         key: OrderKey {
             exchange: ExchangeIndex::new(0),
             instrument,
-            strategy: StrategyId::new("made-up"),
+            strategy: StrategyId::new(STRATEGY),
             cid: ClientOrderId::new(id),
         },
         state: RequestOpen::new(
@@ -147,6 +150,24 @@ pub fn market_order(instrument: InstrumentIndex, side: Side, id: String) -> Orde
             TimeInForce::ImmediateOrCancel,
         ),
     }
+}
+
+/// Writes `chart` to `path`: an image of its first instrument if that ends in `.svg` or `.png`, and
+/// HTML otherwise.
+pub fn write(chart: &Chart<'_>, path: &str) {
+    let view = View::Instrument(InstrumentIndex::new(0));
+    let options = ImageOptions::default();
+    let kind = std::path::Path::new(path).extension();
+    let content = match kind.and_then(|kind| kind.to_str()) {
+        Some("svg") => chart.to_svg(view, &options).unwrap().into_bytes(),
+        #[cfg(feature = "png")]
+        Some("png") => chart.to_png(view, &options).unwrap(),
+        #[cfg(not(feature = "png"))]
+        Some("png") => panic!("a PNG needs `--features png`"),
+        _ => chart.to_html().unwrap().into_bytes(),
+    };
+    std::fs::write(path, content).unwrap();
+    println!("Wrote {path}");
 }
 
 /// One-minute candles of a price that wanders in cents from `price`, the same for each `seed`.

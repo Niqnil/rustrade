@@ -13,12 +13,15 @@ dl div { display: flex; gap: 6px; }
 dt { color: var(--soft); }
 #key { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 0; padding: 0; list-style: none; }
 #key:empty { display: none; }
-#key li::before { content: ''; display: inline-block; width: 10px; height: 10px; margin-right: 6px; background: var(--is); }
+#key li::before { content: ''; display: inline-block; width: 11px; height: 11px; margin-right: 6px;
+  background: color-mix(in srgb, var(--is) 16%, transparent); }
+#key .top::before { border-top: 3px solid var(--is); }
+#key .bottom::before { border-bottom: 3px solid var(--is); }
+#key .diamond::before { width: 7px; height: 7px; background: var(--is); transform: rotate(45deg); }
 #key .prices { --is: var(--prices); }
 #key .fills { --is: var(--fills); }
 #key .position { --is: var(--text); }
 #key .unread { --is: var(--soft); }
-#key .position::before, #key .unread::before { width: 7px; height: 7px; transform: rotate(45deg); }
 dd { margin: 0; font-variant-numeric: tabular-nums; }
 main { flex: 1; min-height: 0; }
 footer { padding: 4px 12px; color: var(--soft); font-size: 12px; border-top: 1px solid var(--line); }

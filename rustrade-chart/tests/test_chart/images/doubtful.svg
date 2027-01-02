@@ -17,9 +17,11 @@
 <text x="26" y="97">Buy to enter</text>
 <path d="M132.5 93.0a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z" fill="#ef5350"/>
 <text x="145" y="97">Sell to exit</text>
-<path d="M239.5 89.5h7v7h-7z" fill="#c98500"/>
+<path d="M238.0 88.0h10v10h-10z" fill="#c98500" fill-opacity="0.16"/>
+<path d="M238.0 88.0h10v3h-10z" fill="#c98500"/>
 <text x="252" y="97">Market data down</text>
-<path d="M395.5 89.5h7v7h-7z" fill="#9085e9"/>
+<path d="M394.0 88.0h10v10h-10z" fill="#9085e9" fill-opacity="0.16"/>
+<path d="M394.0 95.0h10v3h-10z" fill="#9085e9"/>
 <text x="408" y="97">Account stream down, or fills may be missing</text>
 <path d="M17.0 106.0l4 4l-4 4l-4 -4z" fill="#dfe3e8"/>
 <text x="26" y="114">Position differed from the venue&#39;s</text>
@@ -49,7 +51,7 @@
 <text x="26" y="462">Drawdown of the total, usd</text>
 <path d="M151.00 471.0h69.50v40.2h-69.50z" fill="#e57373" shape-rendering="crispEdges"/>
 <text x="185.8" y="523.2" text-anchor="middle">worst -200</text>
-<path d="M463.8 122.0l4 4l-4 4l-4 -4z" fill="#dfe3e8"/>
 <path d="M602.8 122.0l4 4l-4 4l-4 -4z" fill="#949ba7"/>
+<path d="M463.8 122.0l4 4l-4 4l-4 -4z" fill="#dfe3e8"/>
 <text x="12" y="588" fill="#949ba7">Times are UTC.</text>
 </svg>

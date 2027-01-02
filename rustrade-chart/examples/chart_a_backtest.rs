@@ -1,10 +1,12 @@
 // Example code: panics are acceptable for demonstration.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Runs a [`backtest`] of a strategy over made-up prices, and writes its chart to an HTML file:
+//! Runs a [`backtest`] of a strategy over made-up prices, and writes its chart to an HTML file,
+//! or an image of it:
 //!
 //! ```text
 //! cargo run -p rustrade-chart --example chart_a_backtest -- backtest.html
+//! cargo run -p rustrade-chart --example chart_a_backtest -- backtest.svg
 //! ```
 //!
 //! Two steps turn a backtest into a chart: `BacktestArgsConstant::with_recording` keeps what the
@@ -13,7 +15,8 @@
 mod made_up;
 
 use made_up::State;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal_macros::dec;
 use rustrade::{
     backtest::{
         BacktestArgsConstant, BacktestArgsDynamic, backtest,
@@ -21,8 +24,6 @@ use rustrade::{
     },
     engine::{
         Engine,
-        clock::HistoricalClock,
-        execution_tx::MultiExchangeTxMap,
         state::{
             builder::EngineStateBuilder,
             global::DefaultGlobalData,
@@ -38,8 +39,10 @@ use rustrade::{
     risk::DefaultRiskManager,
     statistic::time::Daily,
     strategy::{
-        algo::AlgoStrategy, cash_flow_attribution::CashFlowAttributionStrategy,
-        close_positions::ClosePositionsStrategy, on_disconnect::OnDisconnectStrategy,
+        algo::AlgoStrategy,
+        cash_flow_attribution::CashFlowAttributionStrategy,
+        close_positions::{ClosePositionsStrategy, close_open_positions_with_market_orders},
+        on_disconnect::OnDisconnectStrategy,
         on_trading_disabled::OnTradingDisabled,
     },
     system::config::ExecutionConfig,
@@ -48,7 +51,10 @@ use rustrade_chart::{Chart, Indicator, Panel};
 use rustrade_execution::{
     balance::{AssetBalance, Balance},
     cash_flow::CashFlow,
-    order::request::{OrderRequestCancel, OrderRequestOpen},
+    order::{
+        id::{ClientOrderId, StrategyId},
+        request::{OrderRequestCancel, OrderRequestOpen},
+    },
 };
 use rustrade_instrument::{
     Side,
@@ -60,8 +66,8 @@ use std::sync::Arc;
 
 const AAA: InstrumentIndex = InstrumentIndex(0);
 /// Buys at or below the first, and sells at or above the second.
-const CHEAP: Decimal = Decimal::from_parts(99, 0, 0, false, 0);
-const DEAR: Decimal = Decimal::from_parts(101, 0, 0, false, 0);
+const CHEAP: Decimal = dec!(99);
+const DEAR: Decimal = dec!(101);
 
 #[tokio::main]
 async fn main() {
@@ -94,30 +100,33 @@ async fn main() {
     let dynamic = BacktestArgsDynamic {
         id: "chart-a-backtest".into(),
         risk_free_return: Decimal::ZERO,
-        strategy: BuyCheapSellDear,
+        strategy: BuyCheapSellDear {
+            id: StrategyId::new(made_up::STRATEGY),
+        },
         risk: DefaultRiskManager::default(),
     };
     let summary = backtest(Arc::new(constant), dynamic).await.unwrap().summary;
     let recording = summary.recording.expect("the run was recorded");
 
-    let level = |name, price| {
+    let level = |name, price: Decimal| {
+        let price = price.to_f64().unwrap();
         let line = candles.iter().map(|candle| (candle.close_time, price));
         Indicator::new(name, Panel::Price, line).with_colour("#69707d")
     };
-    let (cheap, dear) = (level("Cheap", 99.0), level("Dear", 101.0));
-    let html = Chart::new(&recording)
+    let (cheap, dear) = (level("Cheap", CHEAP), level("Dear", DEAR));
+    let chart = Chart::new(&recording)
         .with_title("Buy cheap, sell dear, made-up prices")
         .with_candles(AAA, candles)
         .with_indicator(AAA, cheap)
-        .with_indicator(AAA, dear)
-        .to_html()
-        .unwrap();
-    std::fs::write(&path, html).unwrap();
-    println!("Wrote {path}: {} fills", recording.fills.len());
+        .with_indicator(AAA, dear);
+    made_up::write(&chart, &path);
+    println!("{} fills", recording.fills.len());
 }
 
 /// Holds 100 from when the price is [`CHEAP`] until it is [`DEAR`].
-struct BuyCheapSellDear;
+struct BuyCheapSellDear {
+    id: StrategyId,
+}
 
 impl AlgoStrategy for BuyCheapSellDear {
     type State = State;
@@ -147,15 +156,15 @@ impl AlgoStrategy for BuyCheapSellDear {
     }
 }
 
-// What follows is what every strategy states, and this one has no use for.
+// What follows is what every strategy states, here as `DefaultStrategy` does.
 
 impl ClosePositionsStrategy for BuyCheapSellDear {
     type State = State;
 
     fn close_positions_requests<'a>(
         &'a self,
-        _: &'a State,
-        _: &'a InstrumentFilter,
+        state: &'a State,
+        filter: &'a InstrumentFilter,
     ) -> (
         impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>> + 'a,
         impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>> + 'a,
@@ -165,7 +174,9 @@ impl ClosePositionsStrategy for BuyCheapSellDear {
         AssetIndex: 'a,
         InstrumentIndex: 'a,
     {
-        (std::iter::empty(), std::iter::empty())
+        close_open_positions_with_market_orders(&self.id, state, filter, |_, _| {
+            ClientOrderId::random()
+        })
     }
 }
 
@@ -182,21 +193,18 @@ impl CashFlowAttributionStrategy for BuyCheapSellDear {
     }
 }
 
-type BacktestEngine =
-    Engine<HistoricalClock, State, MultiExchangeTxMap, BuyCheapSellDear, DefaultRiskManager<State>>;
-
-impl OnDisconnectStrategy<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
+impl<Clock, State, ExecutionTxs, Risk> OnDisconnectStrategy<Clock, State, ExecutionTxs, Risk>
     for BuyCheapSellDear
 {
     type OnDisconnect = ();
 
-    fn on_disconnect(_: &mut BacktestEngine, _: ExchangeId) {}
+    fn on_disconnect(_: &mut Engine<Clock, State, ExecutionTxs, Self, Risk>, _: ExchangeId) {}
 }
 
-impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskManager<State>>
+impl<Clock, State, ExecutionTxs, Risk> OnTradingDisabled<Clock, State, ExecutionTxs, Risk>
     for BuyCheapSellDear
 {
     type OnTradingDisabled = ();
 
-    fn on_trading_disabled(_: &mut BacktestEngine) {}
+    fn on_trading_disabled(_: &mut Engine<Clock, State, ExecutionTxs, Self, Risk>) {}
 }

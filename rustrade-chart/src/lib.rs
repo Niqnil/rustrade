@@ -73,7 +73,7 @@
 //! than the interval, the position, PnL and drawdown therefore change once an interval, some
 //! candles after the fill that changed them.
 //!
-//! An instrument's view runs from its first candle, fill, sample or outage to its last. Without
+//! An instrument's view runs from its first candle, fill, sample or mark to its last. Without
 //! candles, the points of its indicators count too. What the total PnL did before and after is only
 //! in the view of the quote asset.
 //!
@@ -82,7 +82,7 @@
 //! A live or paper run's streams can go down, and its recording says when:
 //! [`Recording::marks`](rustrade::recording::Recording::marks). The chart shows that behind the
 //! candles and in every panel, with a legend, and in the HTML file with the details where the
-//! pointer is. A view has the marks of what its figures come from, and no others.
+//! pointer is.
 //! - **Market data down:** a band with a solid edge at its top. No prices came, so an open position
 //!   kept its last one, and a flat PnL says nothing of the market. Candles given from a history may
 //!   show what the run missed.
@@ -91,11 +91,21 @@
 //!   recovery gave up reading.
 //! - **Position differed from the venue's:** a diamond at the top, where the two were compared.
 //!   They may have differed for longer.
-//! - **A mark this version cannot read:** a grey diamond, in every view. A later version of the
-//!   library recorded it.
+//! - **A mark this version cannot read:** a grey diamond, in every view. Usually a later version of
+//!   the library recorded it. A damaged one looks the same.
+//!
+//! An instrument's view has the marks that concern that instrument. The total PnL drawn in it is of
+//! every instrument quoted in the asset, and what may have left the others' part of it wrong is
+//! only in the total's own view.
+//!
+//! A part with no mark is not known to be complete: see the
+//! [limits of a recording](rustrade::recording#limits).
 //!
 //! A view without candles has a place only for each instant recorded, so an outage in which nothing
 //! was recorded is two bars wide there, however long it lasted.
+//!
+//! Each view holds the text of its own marks, so a file of many instruments grows with the number
+//! of instruments times the number of marks.
 //!
 //! # Images
 //!
@@ -141,6 +151,9 @@
 //! The file holds the candles it draws and the run's fill prices, and anyone who has the file can
 //! read them out of it. Some data providers let you share a chart but not the data behind it. If
 //! yours forbids passing its data on, sharing the file may be a breach: check the terms first.
+//!
+//! Where fills were given up, the HTML file also holds the reason as it was recorded, which can be
+//! the text of an error from the venue or from its client. An image does not.
 //!
 //! An image holds what it shows and no more. In an SVG that is the place of each candle drawn, from
 //! which its prices can be worked out nearly exactly when the image is of few bars. A PNG gives them

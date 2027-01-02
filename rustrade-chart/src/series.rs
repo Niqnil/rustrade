@@ -41,7 +41,7 @@ pub(crate) struct Series<'a> {
     pub(crate) drawdown: Vec<Option<Drawdown>>,
     pub(crate) fills: Vec<Fill<'a>>,
     pub(crate) indicators: Vec<Line<'a>>,
-    /// What may be wrong or missing in all of these.
+    /// What may be wrong or missing in these.
     pub(crate) doubts: Vec<doubt::Placed>,
 }
 
@@ -156,10 +156,8 @@ impl<'a> Series<'a> {
         limit: Option<usize>,
     ) -> Result<Self, ChartError> {
         match view {
-            View::Total(asset) => Self::total(chart, activity, view, asset, limit),
-            View::Instrument(instrument) => {
-                Self::instrument(chart, activity, view, instrument, limit)
-            }
+            View::Total(asset) => Self::total(chart, activity, asset, limit),
+            View::Instrument(instrument) => Self::instrument(chart, activity, instrument, limit),
         }
     }
 
@@ -167,15 +165,14 @@ impl<'a> Series<'a> {
     fn total(
         chart: &'a Chart<'_>,
         activity: &Activity<'a>,
-        view: View,
         asset: AssetIndex,
         limit: Option<usize>,
     ) -> Result<Self, ChartError> {
         let total = activity.totals.get(&asset);
         let samples = total.map_or(&[][..], |total| &total.samples);
+        let doubts = doubts(chart.recording, View::Total(asset), !samples.is_empty());
         let asset = asset_name(chart.recording, asset)?;
         let name = format!("Total PnL in {asset}");
-        let doubts = doubts(chart.recording, view, !samples.is_empty());
         let sampled = samples.iter().map(|sample| millis(sample.time));
         let slots = Slots::of(sampled.chain(doubt::instants(&doubts)));
         check_length(&name, &slots, limit)?;
@@ -199,7 +196,6 @@ impl<'a> Series<'a> {
     fn instrument(
         chart: &'a Chart<'_>,
         activity: &Activity<'a>,
-        view: View,
         instrument: InstrumentIndex,
         limit: Option<usize>,
     ) -> Result<Self, ChartError> {
@@ -246,7 +242,7 @@ impl<'a> Series<'a> {
         let mut events = events.peekable();
         let doubts = doubts(
             recording,
-            view,
+            View::Instrument(instrument),
             !candles.is_empty() || events.peek().is_some(),
         );
         let slots =

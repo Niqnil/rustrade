@@ -56,15 +56,16 @@
   };
 
   // Draws where the view is in doubt, behind everything in each pane: a tint where prices or fills may be
-  // missing, with a solid edge at its top for prices and at its bottom for fills, and a diamond at the top
-  // of the first pane for what is of one instant. Apart from `draw` for the same reason as `explain`.
+  // missing, with a solid edge at its top or its bottom by which the two are told apart, and a diamond at the
+  // top of the first pane for what is of one instant. Apart from `draw` for the same reason as `explain`.
   const shade = (chart, doubted, colour) => {
     const scale = chart.timeScale();
     const colours = { prices: colour('--prices'), fills: colour('--fills'), position: colour('--text'), unread: colour('--soft') };
     const paint = (first) => (target) => target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio: across, verticalPixelRatio: down }) => {
       const half = scale.options().barSpacing / 2;
-      for (const { cause, s: stretches } of doubted) {
-        const lasts = cause === 'prices' || cause === 'fills';
+      // The first of a legend is drawn last, so that no other hides it.
+      for (const { cause, form, s: stretches } of [...doubted].reverse()) {
+        const lasts = form !== 'diamond';
         if (!lasts && !first) continue;
         context.fillStyle = colours[cause];
         // Zoomed out, several can be on one pixel. They come in order, so each starts where the last ended.
@@ -83,7 +84,7 @@
             const edge = Math.round(EDGE * down);
             // Wide enough to see, however short the outage.
             const more = Math.max(0, Math.round((LEAST_EDGE * across - (end - start)) / 2));
-            context.fillRect(start - more, cause === 'prices' ? 0 : bitmapSize.height - edge, end - start + 2 * more, edge);
+            context.fillRect(start - more, form === 'top' ? 0 : bitmapSize.height - edge, end - start + 2 * more, edge);
           } else {
             const middle = Math.round((left + right) / 2 * across), wing = 4 * across, top = 4 * down;
             if (middle <= done || middle < -wing || middle > bitmapSize.width + wing) continue;
@@ -110,8 +111,7 @@
     const told = { enter: 'enter', exit: 'exit', flip: 'flip', none: 'no change' };
     // The bar with fills nearest to the pointer, if within a few pixels: zoomed out, a bar is thinner than one.
     const filled = [...bySlot.keys()].sort((one, other) => one - other);
-    const reach = () => Math.max(0.5, REACH / chart.timeScale().options().barSpacing);
-    const nearest = (logical) => {
+    const nearest = (logical, reach) => {
       let from = 0, to = filled.length;
       while (from < to) {
         const middle = (from + to) >> 1;
@@ -119,12 +119,14 @@
       }
       const away = (slot) => (slot === undefined ? Infinity : Math.abs(slot - logical));
       const slot = away(filled[from - 1]) < away(filled[from]) ? filled[from - 1] : filled[from];
-      return away(slot) <= reach() ? slot : undefined;
+      return away(slot) <= reach ? slot : undefined;
     };
     chart.subscribeCrosshairMove((move) => {
       const over = Boolean(move.point) && move.logical !== undefined;
-      const here = (over && bySlot.get(nearest(move.logical))) || [];
-      const doubts = over ? notes.filter((note) => note.s - reach() <= move.logical && move.logical <= note.e + reach()) : [];
+      // Once a move: the library copies all its options each time it is asked for them.
+      const reach = over ? Math.max(0.5, REACH / chart.timeScale().options().barSpacing) : 0;
+      const here = (over && bySlot.get(nearest(move.logical, reach))) || [];
+      const doubts = over ? notes.filter((note) => note.s - reach <= move.logical && move.logical <= note.e + reach) : [];
       tip.hidden = !here.length && !doubts.length;
       if (tip.hidden) return;
       const rows = here.slice(0, MOST_IN_TIP).map((fill) =>
@@ -166,6 +168,12 @@
       rightPriceScale: { borderColor: colour('--line') },
     });
     const plain = { priceLineVisible: false, lastValueVisible: true };
+    if (data.w && !data.c) {
+      // What is in doubt is placed by slot, and the library numbers only the times some series has. Candles
+      // have them all. Without them, one from before the first value would be in none. Before the other
+      // series, since a marker keeps the number its time had when it was made.
+      chart.addSeries(L.LineSeries, { ...plain, lastValueVisible: false, priceScaleId: '' }, 0).setData(times.map((time) => ({ time })));
+    }
     const heights = [];
     let pane = -1;
     const next = (height) => { heights.push(height); return ++pane; };
@@ -283,9 +291,9 @@
     }
 
     if (data.w) shade(chart, data.w.k, colour);
-    key.replaceChildren(...(data.w ? data.w.k : []).map(({ name, cause }) => {
+    key.replaceChildren(...(data.w ? data.w.k : []).map(({ name, cause, form }) => {
       const item = document.createElement('li');
-      item.className = cause;
+      item.className = `${cause} ${form}`;
       item.textContent = name;
       return item;
     }));

@@ -88,10 +88,10 @@ impl<'a> Chart<'a> {
     /// has no limit.
     ///
     /// A bar is a candle, or an instant outside the candles at which the run filled an order, its
-    /// position was sampled, or an [outage](crate#where-a-run-may-be-wrong-or-incomplete) began or
+    /// position was sampled, or a [mark](crate#where-a-run-may-be-wrong-or-incomplete) began or
     /// ended. In a view without candles, every such instant is one, and so is every point of an
     /// indicator. The total PnL's view never has candles: it has a bar for each instant the PnL was
-    /// sampled at, or an outage began or ended.
+    /// sampled at, or a mark began or ended.
     ///
     /// Above the limit, [`to_html`](Self::to_html) returns [`ChartError::TooManyBars`]. Either
     /// raise it, for a machine with memory to spare, or draw fewer bars:
