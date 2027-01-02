@@ -11,7 +11,7 @@ use crate::{
     fill::{NextBarPrice, StaleMarketPolicy},
     impact::MarketImpactConfig,
     margin::SpotMarginLiquidation,
-    market::MarketTrade,
+    market::{MarketTrade, VenuePriceBand},
     rules::ValueRule,
     slippage::SlippageConfig,
 };
@@ -129,6 +129,18 @@ fn windows(snapshot: &SimulatedVenueSnapshot) -> (serde_json::Value, Vec<serde_j
         .get("impact_windows")
         .map_or_else(Vec::new, |windows| windows.as_array().unwrap().clone());
     (json, windows)
+}
+
+/// What the `nth` window in `venue`'s snapshot says was bought and sold.
+fn taken(venue: &SimulatedVenue, nth: usize) -> (Decimal, Decimal) {
+    let steps = windows(&venue.snapshot()).1[nth][1]["steps"].clone();
+    let sum = |side: &str| -> Decimal {
+        let steps = steps.as_array().unwrap().iter();
+        steps
+            .map(|step| d(step["taken"][side].as_str().unwrap()))
+            .sum()
+    };
+    (sum("bought"), sum("sold"))
 }
 
 /// The state of the last order snapshot in `events`.
@@ -388,6 +400,163 @@ fn an_order_held_for_the_next_bar_is_priced_on_the_window_before_it() {
     assert_near(trades[0].price, "91.167883");
 }
 
+/// A bar may open before every trade told since the last one, so none of them prices an order held
+/// for it, whether the venue was restored in between or not.
+#[test]
+fn an_order_held_for_the_next_bar_is_not_priced_on_the_trades_within_it() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let config = config().with_market_order_timing(timing);
+    let mut venue = full(&config);
+    rested_open(&buy(&mut venue, "5000"));
+    // Each in a step of its own, of 750 ms, and the price swings.
+    for (nth, price) in (0..).zip(["102", "130", "102", "130", "102"]) {
+        assert!(observe(&mut venue, print(price, "10000"), 190 + nth).is_empty());
+    }
+    let json = serde_json::to_string(&venue.snapshot()).unwrap();
+    let read = serde_json::from_str(&json).unwrap();
+    let mut restored = SimulatedVenue::from_snapshot(&config, spot_instruments(), read).unwrap();
+    for venue in [&mut venue, &mut restored] {
+        let events = observe(venue, bar("102", "102", "10"), 240);
+        let trades = trades_in(&events);
+        // A tenth of the 1,000 before, at 2% of volatility.
+        assert_eq!(trades[0].quantity, d("100"));
+        assert_near(trades[0].price, "102.215035");
+
+        // The trades are counted for the order after it.
+        rested_open(&buy(venue, "5000"));
+        let events = observe(venue, bar("102", "102", "10"), 300);
+        assert!(trades_in(&events)[0].quantity > d("1000"));
+    }
+}
+
+/// The trades fill the window, and the one bar before them came when it held nothing.
+#[test]
+fn an_order_for_the_next_bar_is_rejected_where_only_trades_since_the_last_fill_the_window() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let mut venue = venue_of(&config().with_market_order_timing(timing));
+    let unsized_bar = bar("100", "100", "4").bar.unwrap().with_volume(None);
+    let unsized_bar = MarketObservation::new(traded("100")).with_bar(Some(unsized_bar));
+    assert!(observe(&mut venue, unsized_bar, 60).is_empty());
+    for nth in 1..=241 {
+        assert!(observe(&mut venue, print("100", "4"), 60 + nth).is_empty());
+    }
+    let reason = refusal(&buy(&mut venue, "1"));
+    assert!(
+        reason.contains("had, when the last bar before it ended, 0ns in 0"),
+        "{reason}"
+    );
+    assert!(observe(&mut venue, bar("100", "100", "4"), 310).is_empty());
+    rested_open(&buy(&mut venue, "1"));
+}
+
+/// A split cancels what is held for the next bar, and an order after it needs a bar first. Once it
+/// is undone, one meets the window as it stood at the last bar, on the scale of before the split.
+#[test]
+fn an_undone_split_leaves_the_window_an_order_for_the_next_bar_meets() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let config = config().with_market_order_timing(timing);
+    let ratio = SplitRatio::new(d("4")).unwrap();
+    let act = |venue: &mut SimulatedVenue, id: &str, kind, seconds| {
+        let policy = SplitRoundingPolicy::Floor;
+        let outcome = apply_action(venue, id, &instrument_name(), &kind, policy, time(seconds));
+        assert_eq!(outcome.response, CorporateActionResponse::Applied);
+    };
+    // With no bar after the split, a tenth of the 1,000 before it. With one of 400, of a scale of
+    // its own, a tenth of 300, 300 and 400.
+    for bar_between in [false, true] {
+        let mut venue = full(&config);
+        act(
+            &mut venue,
+            "split",
+            CorporateActionKind::StockSplit { ratio },
+            190,
+        );
+        if bar_between {
+            assert!(observe(&mut venue, bar("25.5", "25.5", "400"), 240).is_empty());
+        }
+        let undo = CorporateActionKind::UndoStockSplit { id: "split".into() };
+        act(&mut venue, "undo", undo, 250);
+        let price = MarketObservation::new(traded("102"));
+        assert!(observe(&mut venue, price, 255).is_empty());
+        rested_open(&buy(&mut venue, "50000"));
+        let events = observe(&mut venue, bar("102", "102", "10"), 300);
+        assert_eq!(trades_in(&events)[0].quantity, d("100"), "{bar_between}");
+    }
+}
+
+/// It had the price before impact when it arrived, and the bar's open is the same.
+#[test]
+fn a_held_order_affordable_only_without_the_impact_is_cancelled() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let config = spot_config("0", "4080", FeeModelConfig::default())
+        .with_market_impact(impact())
+        .with_market_order_timing(timing);
+    let mut venue = full(&config);
+    rested_open(&buy(&mut venue, "40"));
+    let events = observe(&mut venue, bar("102", "102", "300"), 240);
+    assert!(trades_in(&events).is_empty(), "{events:?}");
+    assert!(
+        matches!(
+            last_order(&events),
+            OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                if cancelled.reason == Some(EndReason::InsufficientFunds)
+        ),
+        "{events:?}"
+    );
+    assert_eq!(taken(&venue, 0).0, Decimal::ZERO);
+}
+
+/// The cost would take the price beyond the venue's band.
+#[test]
+fn a_price_band_bounds_the_price_after_the_impact() {
+    let mut venue = full(&config());
+    let banded = MarketObservation::new(traded("102"))
+        .with_band(Some(VenuePriceBand::new(Some(d("102.1")), Some(d("90")))));
+    assert!(observe(&mut venue, banded, 181).is_empty());
+    assert_eq!(fill(&buy(&mut venue, "100")), (d("100"), d("102.1")));
+}
+
+#[test]
+fn a_venue_with_no_market_feed_rejects_every_order() {
+    let mut venue = SimulatedVenue::new(&config(), spot_instruments());
+    for mut request in [buy_request("1", None), sell_request("1", None)] {
+        request.state.market = Some(traded("100"));
+        let reason = refusal(&venue.open_order(request));
+        assert!(reason.contains("has 0ns in 0"), "{reason}");
+    }
+}
+
+/// A day is two daily bars of a market that never closes, and four sessions of six and a half
+/// hours.
+#[test]
+fn a_daily_bar_covers_only_its_session_where_the_venue_has_one() {
+    let calendar = SessionCalendarConfig::Daily(
+        DailySession::new(
+            jiff::civil::time(9, 30, 0, 0),
+            jiff::civil::time(16, 0, 0, 0),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    );
+    let day = Duration::from_secs(86_400);
+    let config = config().with_market_impact(MarketImpactConfig::new(d("0.1")).unwrap());
+    let needed = |config: &MockExecutionConfig| {
+        // The close on Monday 2023-11-13, and those after it.
+        let monday = "2023-11-13T21:00:00Z".parse::<Timestamp>().unwrap();
+        let mut venue = SimulatedVenue::new_market_driven(config, spot_instruments());
+        let daily = bar("100", "100", "1000").bar.unwrap().with_period(day);
+        (1..=5).find(|nth| {
+            let daily = MarketObservation::new(traded("100")).with_bar(Some(daily));
+            let at = monday + day * (nth - 1);
+            let _ = venue.apply_market(&instrument_name(), daily, at);
+            let measured = venue.taker_room(&instrument_name(), Side::Buy, VolumeAsOf::Now);
+            measured.is_ok()
+        })
+    };
+    assert_eq!(needed(&config), Some(2));
+    assert_eq!(needed(&config.clone().with_sessions(calendar)), Some(4));
+}
+
 #[test]
 fn an_order_for_the_next_bar_is_rejected_on_arrival_until_the_window_is_full() {
     let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
@@ -476,6 +645,7 @@ fn an_amend_that_would_take_is_refused_until_the_window_is_full_and_then_pays() 
     let trades = trades_in(&made.events);
     assert_eq!(trades[0].quantity, d("100"));
     assert_near(trades[0].price, "102.215035");
+    assert_eq!(taken(&venue, 0), (d("100"), Decimal::ZERO));
 }
 
 /// A quoted size is what an order meets, so it decides the fill, and needs no window.
@@ -693,20 +863,48 @@ fn a_split_restates_the_window_and_its_undo_puts_it_back() {
     assert_eq!(fill(&buy(&mut undone, "10000")).0, d("30"));
 }
 
-/// A night with no bars is not trading time, and the price's jump across it is no move of the
-/// volume counted. Between two bars that follow one another, it is.
+/// A night with no bars is not trading time, but the price's jump across it is a move like any
+/// other, as is one from a bar to the next.
 #[test]
-fn the_move_across_a_gap_is_left_out() {
+fn the_move_across_a_gap_counts_and_its_time_does_not() {
     let flat = |price| [(price, price, "300")];
-    let after = |gap: i64| {
+    for gap in [0, 36_000] {
         let mut venue = venue_of(&config());
         feed(&mut venue, 0, &flat("100").repeat(2));
+        let reason = refusal(&buy(&mut venue, "90"));
+        assert!(reason.contains("has 120s in 2"), "{reason}");
         feed(&mut venue, 120 + gap, &flat("200"));
-        fill(&buy(&mut venue, "90")).1
+        // A move of 100% by two thirds of the root of a tenth, halved.
+        assert_near(fill(&buy(&mut venue, "90")).1, "221.081851");
+    }
+}
+
+/// Where each step that traded holds one trade, the moves between the steps are all there are.
+#[test]
+fn data_with_empty_steps_costs_what_data_without_them_does() {
+    let prices = ["100", "200", "100", "200", "100"];
+    let trades = |apart: i64| {
+        let window = MINUTE * 240;
+        let config = config().with_market_impact(impact().with_window(window).unwrap());
+        let mut venue = venue_of(&config);
+        for nth in 0..=245 {
+            let price = prices[usize::try_from(nth).unwrap() % 2];
+            assert!(observe(&mut venue, print(price, "4"), nth * 60 * apart).is_empty());
+        }
+        fill(&buy(&mut venue, "10"))
     };
-    assert_eq!(after(36_000), d("200"));
-    // A move of 100% by two thirds of the root of a tenth, halved.
-    assert_near(after(0), "221.081851");
+    assert!(trades(1).1 > d("201"));
+    assert_eq!(trades(1), trades(2));
+
+    let bars = |apart: i64| {
+        let mut venue = venue_of(&config());
+        for (nth, price) in (0..).zip(prices) {
+            feed(&mut venue, nth * 60 * apart, &[(price, price, "300")]);
+        }
+        fill(&buy(&mut venue, "90"))
+    };
+    assert!(bars(1).1 > d("101"));
+    assert_eq!(bars(1), bars(2));
 }
 
 /// An hourly bar cut short by a session is still labelled an hour long, and so overlaps the last.
@@ -838,15 +1036,19 @@ fn a_margin_call_pays_the_impact() {
         venue.apply_market(&spy_name(), observation, time(seconds))
     };
     for nth in 1..=3 {
-        assert!(stock(bar("100", "100", "10000"), nth * 60).is_empty());
+        assert!(stock(bar("100", "100", "1600"), nth * 60).is_empty());
     }
     let bought = venue.open_order(request(spy_name(), Side::Buy, "300", None));
     assert_eq!(filled_trade(&bought).price, d("100"));
-    let events = venue.apply_market(&spy_name(), bar("100", "80", "10000"), time(240));
+    let events = venue.apply_market(&spy_name(), bar("100", "80", "1600"), time(240));
     let sold = trades(&events);
     assert_eq!(sold[0].origin, TradeOrigin::Liquidation);
-    // 2,000 short, and a share frees 20: 100 of the 30,000 traded, at a volatility of 20%.
-    assert_near(sold[0].price, "79.693260");
+    // 2,000 short, and a share frees 20. At a volatility of 20% in 4,800 traded, 104 shares would
+    // cost more than the 80 to spare, though not at the price of the 100 that free the 2,000. So
+    // 105 are sold, and priced as 105.
+    assert_eq!(sold[0].quantity, d("105"));
+    assert_near(sold[0].price, "79.218891");
+    assert_eq!(taken(&venue, 0), (d("300"), d("105")));
 }
 
 #[test]
@@ -880,6 +1082,7 @@ fn an_option_sold_before_expiry_pays_the_impact() {
     assert_eq!((sold.len(), sold[0].origin), (1, TradeOrigin::Liquidation));
     // A ninth of volatility, by half of two thirds of the root of a thirtieth.
     assert_near(sold[0].price, "19.865668");
+    assert_eq!(taken(&venue, 0), (d("1"), d("1")));
 }
 
 /// The trading under way at a split is from before it, so it is restated too.
@@ -958,13 +1161,19 @@ fn a_liquidation_pays_the_impact_and_is_not_held_to_the_largest_share() {
         venue
     };
 
-    // 300 traded in each minute, so 90 is all a taker may sell. Bought back: 90 of the 900 in the
-    // window, whose one move is of 100%.
+    // 300 traded in each minute, so 90 is all a taker may sell. To buy it back of the 900 in the
+    // window, whose one move is of 100%, would take 19,897 of the 19,000 held. What those buy pays
+    // for its own size, and not for that of the 90.
     let mut venue = short("300");
     let events = observe(&mut venue, bar("200", "200", "300"), 240);
     let trades = trades_in(&events);
     assert_eq!(trades[0].origin, TradeOrigin::Liquidation);
-    assert_near(trades[0].price, "221.081851");
+    assert_near(trades[0].quantity, "85.941021");
+    assert_near(trades[0].price, "220.600973");
+    assert_eq!(taken(&venue, 0), (trades[0].quantity.round_dp(12), d("90")));
+    // Charged at that price too, so the rest of the 19,000 is left for the next pass.
+    let paid = trades[0].quantity * trades[0].price;
+    assert_near(balance_now(&venue, quote()).total + paid, "19000");
     // And sold into nothing like its size: 90 against 30, where a taker may have 3.
     let mut venue = short("300");
     feed(&mut venue, 180, &[("100", "100", "10"); 2]);
@@ -997,6 +1206,6 @@ fn a_liquidation_with_no_full_window_pays_no_impact_and_warns() {
     assert!(
         logged
             .iter()
-            .any(|line| line.message().contains("no market impact in it"))
+            .any(|line| line.message().contains("with no market impact"))
     );
 }

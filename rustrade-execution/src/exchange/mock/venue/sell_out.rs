@@ -3,7 +3,7 @@
 
 use super::{
     ExpirySellOut, FeePricing, Fill, InstrumentTerms, NetPosition, SellOutAffordability,
-    SimulatedVenue, intrinsic,
+    SimulatedVenue, impact::VolumeAsOf, intrinsic,
 };
 use crate::{
     UnindexedAccountEvent,
@@ -190,7 +190,7 @@ impl SimulatedVenue {
                     .unwrap_or("the fill model gives no price"),
             );
         };
-        let price = self.slipped(instrument, Side::Sell, quantity, reference)
+        let price = self.slipped(instrument, Side::Sell, quantity, reference, VolumeAsOf::Now)
             * (Decimal::ONE - config.haircut());
         // As no order fills an option at nothing.
         if price <= Decimal::ZERO {

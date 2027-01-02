@@ -585,7 +585,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   since the bar before it, for up to eight timeframes of an instrument.
 /// - **Volume counts once too,** for a venue that charges takers for their share of it
 ///   ([`MarketImpactConfig`](rustrade_execution::impact::MarketImpactConfig)): the venue feed's,
-///   and the source's only where the venue feed has nothing.
+///   and the source's only where the venue feed has nothing. Bars of one timeframe in both must be
+///   stamped alike, as they are told apart only by when they end.
 /// - **A source bar left out does not make a stale market fresh.** Under
 ///   [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) the market is
 ///   then as old as what the venue feed last showed of it, so an order sent on the close of an

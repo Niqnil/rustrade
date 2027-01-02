@@ -120,6 +120,7 @@ pub use corporate_action::{
 };
 pub use snapshot::{SimulatedVenueSnapshot, VenueCheckpoint, VenueRestoreError};
 
+use impact::VolumeAsOf;
 use price_window::PriceWindow;
 use session::{SessionCache, SessionHalt, SessionRule};
 use spot_pairs::{SpotPair, SpotPairs};
@@ -4234,6 +4235,9 @@ impl SimulatedVenue {
                 }
                 // After the release: an order held for this bar traded at the start of it.
                 self.observe_volume(instrument, &observation, began, as_of, closed);
+                if observation.bar.is_some() {
+                    self.mark_bar_volume(instrument);
+                }
                 if crosses_resting {
                     events.append(&mut self.match_resting(
                         instrument,
@@ -5456,7 +5460,7 @@ impl SimulatedVenue {
 
         // What there is for this order to take, as on arrival: nothing where the market is beyond
         // the price band, and all of it where no size is known and the venue sets no limit.
-        let room = match self.taker_room(&order.key.instrument, side) {
+        let room = match self.taker_room(&order.key.instrument, side, release.volume_as_of()) {
             Ok(room) => room,
             // It was accepted, and the venue cannot say now what its size costs.
             Err(reason) => {
@@ -5512,7 +5516,13 @@ impl SimulatedVenue {
         // Drawn only now that the order is known to trade, and handed back if the ledger refuses
         // it, as in `fill_on_arrival`, which the price band bounds it as.
         let slippage_before = self.slippage.clone();
-        let slipped = self.slipped(&order.key.instrument, side, filled_quantity, reference);
+        let slipped = self.slipped(
+            &order.key.instrument,
+            side,
+            filled_quantity,
+            reference,
+            release.volume_as_of(),
+        );
         let fill_price = clamp_to_band(side, slipped, band);
 
         // Outside the venue's execution range, the taker expires unfilled, as on arrival.
@@ -5827,7 +5837,7 @@ impl SimulatedVenue {
         // What the market has to give this order: nothing if it does not cross, and all of it
         // wherever no size is known and the venue sets no limit of its own.
         let room = match marketable {
-            true => self.taker_room(&order.key.instrument, side),
+            true => self.taker_room(&order.key.instrument, side, release.volume_as_of()),
             false => Ok(Some(Decimal::ZERO)),
         };
         let filled_quantity = match room {
@@ -5853,7 +5863,13 @@ impl SimulatedVenue {
                 .taker_price(side, quantity, &market)
                 .or(reference)
                 .unwrap_or(bound);
-            let slipped = self.slipped(&order.key.instrument, side, filled_quantity, price);
+            let slipped = self.slipped(
+                &order.key.instrument,
+                side,
+                filled_quantity,
+                price,
+                release.volume_as_of(),
+            );
             let price = clamp_to_limit(side, slipped, bound);
             let settlement = self.fill_settlement(
                 terms,
@@ -9065,11 +9081,11 @@ impl SimulatedVenue {
             OrderKind::Limit => request.state.price,
             _ => None,
         };
-        // The bar is not counted before the order it releases trades, so the order meets the
-        // window as it stands, and is told now if it is not full.
+        // The order will meet the window as it stood at the last bar, and is told now if that was
+        // not full.
         if limit.is_none()
             && matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
-            && let Err(reason) = self.taker_room(&request.key.instrument, side)
+            && let Err(reason) = self.taker_room(&request.key.instrument, side, VolumeAsOf::LastBar)
         {
             return (
                 build_open_order_err_response(
@@ -9810,7 +9826,7 @@ impl SimulatedVenue {
         // What there is for this order to take: what the book has left where a size is known, else
         // this account's share of recent volume where the venue sets one, else all of it. Nothing
         // where the market is beyond the band: no one trades there.
-        let room = match self.taker_room(&request.key.instrument, side) {
+        let room = match self.taker_room(&request.key.instrument, side, VolumeAsOf::Now) {
             Ok(room) => room,
             Err(reason) => {
                 return (
@@ -9854,7 +9870,13 @@ impl SimulatedVenue {
         // refuses below hands its draw back, which needs the stream as it was.
         let slippage_before = self.slippage.clone();
         let instrument = &request.key.instrument;
-        let fill_price = self.slipped(instrument, side, filled_quantity, reference);
+        let fill_price = self.slipped(
+            instrument,
+            side,
+            filled_quantity,
+            reference,
+            VolumeAsOf::Now,
+        );
 
         // The clamp, and the only place a limit price bounds a fill. A taker crossing the spread
         // can be filled better than its limit but never worse, so a buy never prints above it and
@@ -12411,6 +12433,17 @@ enum Release<'a> {
     /// The market a fresh observation left, which it was waiting for under
     /// [`StaleMarketPolicy::Wait`].
     Market(&'a MarketSnapshot),
+}
+
+impl Release<'_> {
+    /// What the size of an order it releases is measured against: nothing since the last bar where
+    /// it trades at the start of this one.
+    fn volume_as_of(&self) -> VolumeAsOf {
+        match self {
+            Self::Bar(_) => VolumeAsOf::LastBar,
+            Self::Market(_) => VolumeAsOf::Now,
+        }
+    }
 }
 
 /// A bar as it prices the orders held for it.

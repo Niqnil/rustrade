@@ -42,8 +42,9 @@ use thiserror::Error;
 ///
 /// **Splitting an order does not make it cheaper.** What the account took on the same side while
 /// the window's data was recorded counts as already traded, so each part starts where the last one
-/// left the curve, and the parts together pay what the whole would. A take leaves the count as the
-/// data it followed leaves the window.
+/// left the curve, and the parts of a buy together pay what the whole would. The parts of a sell
+/// get a little more than the whole, by about the square of the cost, as each divides by its own. A
+/// take leaves the count as the data it followed leaves the window.
 ///
 /// # The most it may take
 /// At most `max_share` of `V` is there for the account's takers on one side between them, those
@@ -61,10 +62,14 @@ use thiserror::Error;
 /// # The window
 /// The window is [`window`](Self::window) of **trading time**,
 /// [`DEFAULT_WINDOW`](Self::DEFAULT_WINDOW) unless set: the time the bars it was given cover.
-/// Nights and weekends with no bars count for nothing, and neither does the price's move across
-/// them. A day of it is a day of a market that never closes, and about 3.7 regular sessions of US
+/// Nights, weekends and minutes with no bars cover none of it. The price's move across them counts
+/// towards the volatility as any other does: on an instrument that seldom trades, those are the
+/// only moves there are. So a large move overnight raises the cost until it leaves the window. A
+/// day of trading time is a day of a market that never closes, and about 3.7 regular sessions of US
 /// stocks. A strategy trading bars of a few seconds may want an hour. The window always reaches
-/// back to at least two steps (see below), so daily bars fill one of a day with two bars.
+/// back to at least two steps (see below), so daily bars fill one of a day with two bars. Where the
+/// venue has a [session calendar](crate::client::mock::MockExecutionConfig::sessions), a daily bar
+/// covers only its session, and regular sessions of US stocks fill it with four.
 ///
 /// **An order that would take is rejected until the window is full,** with the reason, and so is
 /// one where a full window holds no volume. A limit order that only rests is not. To trade from the
@@ -76,14 +81,17 @@ use thiserror::Error;
 ///   [`SimulatedVenue::new`](crate::exchange::mock::SimulatedVenue::new) has none, so it rejects
 ///   every order.
 /// - **Only what was complete before an order trades is counted.** An order held for the next bar
-///   is priced on the window as it stood before that bar.
+///   is priced on the window as it stood when the last bar before that one was counted, whatever
+///   trades came between the two.
 /// - **The window moves in steps** of a 240th of its length, six minutes of a day. Shorter bars are
 ///   joined until they cover one; a longer bar is one step. A step is counted once it is
-///   complete.
+///   complete, and one of trades once the next trade or bar after it shows that it is.
 /// - **A feed of trades with no bars** covers each step in which something traded. One in which
 ///   nothing did covers nothing.
 /// - **Bars of several timeframes, or beside trades, count once.** A bar that began before the data
-///   already counted ended is left out.
+///   already counted ended is left out, unless it is of the same timeframe as the last one. Bars of
+///   one timeframe are told apart only by when they end, so two feeds of one must stamp them alike,
+///   or their volume counts twice.
 /// - **A bar must state its period and its volume, and a trade its size.** One that does not is
 ///   left out, and a window that never fills for it says so in each rejection. A second bar for one
 ///   period, such as a correction, is left out too.
@@ -111,8 +119,8 @@ use thiserror::Error;
 ///   before slippage. The fill is paid for at its own price, so an order the account can afford
 ///   only without the impact is refused, or cancelled if it was held.
 /// - **The venue's own closing trades** (a liquidation, a margin call, the sale of an option before
-///   expiry) pay the impact of the size the venue sets out to close, but are not held to
-///   `max_share`: a venue that must close a position does so at what it costs. Where the window is
+///   expiry) pay the impact of their size, but are not held to `max_share`: a venue that must close
+///   a position does so at what it costs. Where the window is
 ///   not full they pay none, and the venue warns.
 ///
 /// # What it does not model

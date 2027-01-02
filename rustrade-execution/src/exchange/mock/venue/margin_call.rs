@@ -4,6 +4,7 @@
 
 use super::{
     FeePricing, NetPosition, SimulatedVenue, clamp_to_band,
+    impact::VolumeAsOf,
     liquidation::{ForcedTrade, delivered},
     session::SessionRule,
 };
@@ -598,9 +599,14 @@ impl SimulatedVenue {
             .map_or(position, |shares| shares.min(position));
         let reference = self.taker_price(side, estimate, &snapshot)?;
         let band = self.band_limit(&instrument, side);
-        let slipped = self.slipped(&instrument, side, estimate, reference);
-        let price = clamp_to_band(side, slipped, band);
-        if price <= Decimal::ZERO {
+        let slipped = self.slippage.apply(side, reference);
+        let size_cost = self.size_cost(&instrument, side, VolumeAsOf::Now);
+        // Charged for the quantity it closes, which the search below is for.
+        let price_of = |quantity: Decimal| {
+            let price = size_cost.map_or(slipped, |cost| cost.charged(quantity, slipped));
+            clamp_to_band(side, price, band)
+        };
+        if price_of(estimate) <= Decimal::ZERO {
             return None;
         }
 
@@ -612,7 +618,7 @@ impl SimulatedVenue {
                 NetPosition::default(),
                 side,
                 quantity,
-                price,
+                price_of(quantity),
                 FeePricing::first(Liquidity::Taker, quantity, now),
             );
             let received = delivered(&settled.credit);
@@ -624,7 +630,8 @@ impl SimulatedVenue {
         };
         let wanted = least_ending(net.abs(), self.share_step(&instrument), ends);
         let quantity = wanted.min(available);
-        (quantity > Decimal::ZERO).then(|| Closing {
+        let price = price_of(quantity);
+        (quantity > Decimal::ZERO && price > Decimal::ZERO).then(|| Closing {
             cut_short: quantity < wanted,
             trade: ForcedTrade {
                 instrument,
@@ -690,7 +697,8 @@ impl SimulatedVenue {
 /// of it if none does.
 ///
 /// Exact while `ends` holds for every quantity above one it holds for. A fee charged only from some
-/// order size breaks that, and the quantity found may then be more than the least.
+/// order size breaks that, and so does a size that costs more than closing it frees. The quantity
+/// found may then be more than the least.
 fn least_ending(position: Decimal, step: Decimal, ends: impl Fn(Decimal) -> bool) -> Decimal {
     let Some(steps) = position.checked_div(step) else {
         return position;

@@ -85,6 +85,43 @@ struct Measured {
     taken: Taken,
 }
 
+/// Which of an instrument's data a taker's size is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VolumeAsOf {
+    /// All that was counted so far.
+    Now,
+    /// What was counted when the last bar was. For an order held for the next one: that bar may
+    /// open before trades counted since.
+    LastBar,
+}
+
+/// What the size of a taker on one side of an instrument costs, by one measurement.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SizeCost {
+    config: MarketImpactConfig,
+    measured: Measured,
+    side: Side,
+}
+
+impl SizeCost {
+    /// `price` moved against a taker for `quantity`, by what its share of the volume costs.
+    pub(super) fn charged(&self, quantity: Decimal, price: Decimal) -> Decimal {
+        let volume = as_f64(self.measured.volume);
+        let before = self.measured.taken.on(self.side);
+        let average = average_power(
+            as_f64(before) / volume,
+            as_f64(before.saturating_add(quantity)) / volume,
+            as_f64(self.config.exponent()),
+        );
+        let cost = as_f64(self.config.coefficient()) * self.measured.volatility * average;
+        // Rounded as a slippage rate is, so a price does not carry every digit of a root.
+        let cost = Decimal::from_f64(cost.min(MAX_COST))
+            .unwrap_or_default()
+            .round_dp(RATE_DECIMAL_PLACES);
+        moved_against(self.side, price, cost)
+    }
+}
+
 /// What this account's takers took, by the side they traded.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
@@ -202,26 +239,47 @@ impl Impact {
         }
     }
 
-    /// What `instrument`'s full window measures, or why it measures nothing.
-    fn measure(&self, instrument: &InstrumentNameExchange) -> Result<Measured, String> {
+    /// Remembers what `instrument`'s window counts now as what it did at the last bar.
+    fn mark_bar(&mut self, instrument: &InstrumentNameExchange) {
+        if let Some(window) = self.windows.get_mut(instrument) {
+            window.mark_bar();
+        }
+    }
+
+    /// What `instrument`'s full window measures, or measured `as_of` an earlier instant, or why it
+    /// measures nothing. What the account took is as of now either way.
+    fn measure(
+        &self,
+        instrument: &InstrumentNameExchange,
+        as_of: VolumeAsOf,
+    ) -> Result<Measured, String> {
         let length = self.config.window();
         let window = self.windows.get(instrument);
-        if let Some(window) = window.filter(|window| window.is_full(length)) {
-            if window.volume <= Decimal::ZERO {
+        let counted = window
+            .and_then(|window| match as_of {
+                VolumeAsOf::Now => Some(window.counted()),
+                VolumeAsOf::LastBar => window.at_bar.map(|at_bar| at_bar.counted),
+            })
+            .unwrap_or_default();
+        if let Some(window) = window.filter(|_| counted.is_full(length)) {
+            if counted.volume <= Decimal::ZERO {
                 return Err(format!(
                     "nothing traded in {instrument} over the last {:?} of trading time, which \
                      MockExecutionConfig::market_impact takes an order's share of",
-                    window.covered
+                    counted.covered
                 ));
             }
             return Ok(Measured {
-                volume: window.volume,
-                volatility: as_f64(window.variance).max(0.0).sqrt(),
+                volume: counted.volume,
+                volatility: as_f64(counted.variance).max(0.0).sqrt(),
                 taken: window.taken,
             });
         }
-        let covered = window.map_or(Duration::ZERO, |window| window.covered);
-        let steps = window.map_or(0, |window| window.steps.len());
+        let Counted { covered, steps, .. } = counted;
+        let when = match as_of {
+            VolumeAsOf::Now => "has",
+            VolumeAsOf::LastBar => "had, when the last bar before it ended,",
+        };
         let uncounted = self
             .uncounted
             .get(instrument)
@@ -229,33 +287,9 @@ impl Impact {
             .unwrap_or_default();
         Err(format!(
             "MockExecutionConfig::market_impact needs {length:?} of {instrument}'s trading time, \
-             in at least {MIN_STEPS} steps, before an order takes, and has {covered:?} in \
+             in at least {MIN_STEPS} steps, before an order takes, and {when} {covered:?} in \
              {steps}{uncounted}"
         ))
-    }
-
-    /// `price` moved against a taker on `side` for `quantity`, by what its share of `measured`
-    /// costs.
-    fn charged(
-        &self,
-        measured: &Measured,
-        side: Side,
-        quantity: Decimal,
-        price: Decimal,
-    ) -> Decimal {
-        let volume = as_f64(measured.volume);
-        let before = measured.taken.on(side);
-        let average = average_power(
-            as_f64(before) / volume,
-            as_f64(before.saturating_add(quantity)) / volume,
-            as_f64(self.config.exponent()),
-        );
-        let cost = as_f64(self.config.coefficient()) * measured.volatility * average;
-        // Rounded as a slippage rate is, so a price does not carry every digit of a root.
-        let cost = Decimal::from_f64(cost.min(MAX_COST))
-            .unwrap_or_default()
-            .round_dp(RATE_DECIMAL_PLACES);
-        moved_against(side, price, cost)
     }
 
     fn take(&mut self, instrument: &InstrumentNameExchange, side: Side, quantity: Decimal) {
@@ -279,7 +313,7 @@ fn moved_against(side: Side, price: Decimal, cost: Decimal) -> Decimal {
     }
     let factor = Decimal::ONE + cost;
     match (side == Side::Buy) == (price >= Decimal::ZERO) {
-        true => price * factor,
+        true => price.saturating_mul(factor),
         false => price * (Decimal::ONE / factor).round_dp(RATE_DECIMAL_PLACES),
     }
 }
@@ -359,6 +393,8 @@ pub(super) struct ImpactWindow {
     last: Option<Last>,
     /// How many of `steps`, from the front, the last split restated.
     restated: usize,
+    /// What was counted when the last bar was, on a venue that holds orders for the next one.
+    at_bar: Option<AtBar>,
 
     covered: Duration,
     volume: Decimal,
@@ -379,6 +415,8 @@ struct ImpactWindowRepr {
     last: Option<Last>,
     #[serde(default)]
     restated: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_bar: Option<AtBar>,
 }
 
 impl From<ImpactWindowRepr> for ImpactWindow {
@@ -389,6 +427,7 @@ impl From<ImpactWindowRepr> for ImpactWindow {
             trades,
             last,
             restated,
+            at_bar,
         } = repr;
         let mut window = Self {
             restated: restated.min(steps.len()),
@@ -396,6 +435,7 @@ impl From<ImpactWindowRepr> for ImpactWindow {
             building,
             trades,
             last,
+            at_bar,
             ..Self::default()
         };
         window.total();
@@ -411,8 +451,34 @@ impl From<ImpactWindow> for ImpactWindowRepr {
             trades: window.trades,
             last: window.last,
             restated: window.restated,
+            at_bar: window.at_bar,
         }
     }
+}
+
+/// The totals of a window's steps at one instant.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+struct Counted {
+    steps: usize,
+    covered: Duration,
+    volume: Decimal,
+    variance: Decimal,
+}
+
+impl Counted {
+    fn is_full(&self, length: Duration) -> bool {
+        self.steps >= MIN_STEPS && self.covered >= length
+    }
+}
+
+/// What a window counted when the last bar was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct AtBar {
+    counted: Counted,
+    /// How much of its volume the last split restated.
+    restated: Decimal,
 }
 
 /// One step of a window.
@@ -431,7 +497,7 @@ struct Step {
 struct Building {
     covered: Duration,
     volume: Decimal,
-    /// The price at its end over the price at its start, leaving out any move across a gap.
+    /// The price at its end over the last one counted before it.
     growth: Decimal,
 }
 
@@ -457,8 +523,25 @@ struct Last {
 }
 
 impl ImpactWindow {
+    fn counted(&self) -> Counted {
+        Counted {
+            steps: self.steps.len(),
+            covered: self.covered,
+            volume: self.volume,
+            variance: self.variance,
+        }
+    }
+
     fn is_full(&self, length: Duration) -> bool {
-        self.steps.len() >= MIN_STEPS && self.covered >= length
+        self.counted().is_full(length)
+    }
+
+    fn mark_bar(&mut self) {
+        let restated = self.steps.iter().take(self.restated);
+        self.at_bar = Some(AtBar {
+            counted: self.counted(),
+            restated: restated.map(|step| step.volume).sum(),
+        });
     }
 
     /// Counts `traded`, which ended, or happened, at `at`, unless it repeats trading counted
@@ -562,13 +645,9 @@ impl ImpactWindow {
 
     /// Adds `span` to what is building towards a step.
     fn count(&mut self, span: Span) {
-        // Across a gap, such as a night, the price moves with nothing traded: that move is not one
-        // the volume of the window made.
-        let from = self
-            .last
-            .filter(|last| last.ended == span.began)
-            .and_then(|last| last.close)
-            .unwrap_or(span.open);
+        // Across a gap too, such as a night or a minute nothing traded in: where each step holds
+        // one trade, the moves between them are the only ones there are.
+        let from = self.last.and_then(|last| last.close).unwrap_or(span.open);
         self.last = Some(Last {
             ended: span.ended,
             close: Some(span.close),
@@ -678,6 +757,11 @@ impl ImpactWindow {
             step.restate(|quantity| quantity.checked_mul(ratio))?;
         }
         window.restated = window.steps.len();
+        if let Some(at_bar) = &mut window.at_bar {
+            let volume = at_bar.counted.volume.checked_mul(ratio)?;
+            at_bar.counted.volume = volume.round_dp(VOLUME_PLACES);
+            at_bar.restated = at_bar.counted.volume;
+        }
         window.last = window.last.map(|last| Last {
             close: None,
             ..last
@@ -695,6 +779,13 @@ impl ImpactWindow {
             };
         }
         self.restated = 0;
+        if let Some(at_bar) = &mut self.at_bar {
+            let restated = std::mem::take(&mut at_bar.restated);
+            let Some(before) = restated.checked_div(ratio) else {
+                unreachable!("the split multiplied the volume by {ratio}, so dividing it fits");
+            };
+            at_bar.counted.volume += before.round_dp(VOLUME_PLACES) - restated;
+        }
         self.total();
     }
 }
@@ -766,9 +857,17 @@ impl SimulatedVenue {
         }
     }
 
-    /// The most an order that takes on `side` of `instrument` may fill now: what the book has left
+    /// Keeps what `instrument`'s window counts now for the orders held for its next bar: see
+    /// [`VolumeAsOf::LastBar`].
+    pub(super) fn mark_bar_volume(&mut self, instrument: &InstrumentNameExchange) {
+        if let Some(impact) = &mut self.impact {
+            impact.mark_bar(instrument);
+        }
+    }
+
+    /// The most an order that takes on `side` of `instrument` may fill: what the book has left
     /// where the feed gives a size, else this account's share of recent volume where the venue sets
-    /// one, else `None` for no limit.
+    /// one, measured `as_of`, else `None` for no limit.
     ///
     /// # Errors
     /// Why the venue cannot price the order's size, and so refuses it: see [`MarketImpactConfig`]'s
@@ -777,6 +876,7 @@ impl SimulatedVenue {
         &self,
         instrument: &InstrumentNameExchange,
         side: Side,
+        as_of: VolumeAsOf,
     ) -> Result<Option<Decimal>, String> {
         if let Some(depth) = self.depth_available(instrument, side) {
             return Ok(Some(depth));
@@ -784,7 +884,7 @@ impl SimulatedVenue {
         let Some(impact) = &self.impact else {
             return Ok(None);
         };
-        let measured = impact.measure(instrument)?;
+        let measured = impact.measure(instrument, as_of)?;
         let most = impact.config.max_share() * measured.volume;
         let left = (most - measured.taken.on(side)).max(Decimal::ZERO);
         Ok(Some(self.on_quantity_grid(instrument, left)))
@@ -792,38 +892,53 @@ impl SimulatedVenue {
 
     /// What a taker on `side` for `quantity` of `instrument` fills at, where the venue prices it at
     /// `reference`: moved against it by the venue's slippage, which takes a draw, and then by what
-    /// its size costs where the feed gives no size on offer. Before any limit bounds it.
-    ///
-    /// Every taker's fill is priced here. An order has passed [`taker_room`](Self::taker_room), so
-    /// only one of the venue's own trades can find its size unpriced: it pays nothing for it, with
-    /// a warning.
+    /// its size costs, measured `as_of`. Before any limit bounds it.
     pub(super) fn slipped(
         &mut self,
         instrument: &InstrumentNameExchange,
         side: Side,
         quantity: Decimal,
         reference: Decimal,
+        as_of: VolumeAsOf,
     ) -> Decimal {
         let price = self.slippage.apply(side, reference);
-        if self.depth_available(instrument, side).is_some() {
-            return price;
+        self.size_cost(instrument, side, as_of)
+            .map_or(price, |cost| cost.charged(quantity, price))
+    }
+
+    /// What its size costs a taker on `side` of `instrument`, or `None` where it costs nothing: the
+    /// venue charges none, or the feed gives the size on offer.
+    ///
+    /// Every taker's size is priced by this. An order has passed [`taker_room`](Self::taker_room),
+    /// so only one of the venue's own trades can find its size unpriced: it pays nothing for it,
+    /// with a warning.
+    pub(super) fn size_cost(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        as_of: VolumeAsOf,
+    ) -> Option<SizeCost> {
+        if self.impact.is_none() || self.depth_available(instrument, side).is_some() {
+            return None;
         }
-        let Some(impact) = &mut self.impact else {
-            return price;
-        };
-        match impact.measure(instrument) {
-            Ok(measured) => impact.charged(&measured, side, quantity, price),
+        let impact = self.impact.as_mut()?;
+        match impact.measure(instrument, as_of) {
+            Ok(measured) => Some(SizeCost {
+                config: impact.config,
+                measured,
+                side,
+            }),
             Err(reason) => {
                 if let Some(unmeasured) = impact.unmeasured.record() {
                     warn!(
                         instrument = %instrument,
                         unmeasured,
-                        "SimulatedVenue closed a position at a price with no market impact in it: \
+                        "SimulatedVenue priced a closing trade of its own with no market impact: \
                          {reason}. This warning is rate-limited; `unmeasured` is the running total \
                          for this venue"
                     );
                 }
-                price
+                None
             }
         }
     }
