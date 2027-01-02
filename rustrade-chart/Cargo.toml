@@ -1,0 +1,52 @@
+[package]
+name = "rustrade-chart"
+version = "0.28.0"
+edition.workspace = true
+rust-version.workspace = true
+# MIT for this crate's own code, Apache-2.0 for the copy of Lightweight Charts in
+# `assets/lightweight-charts`.
+license = "MIT AND Apache-2.0"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/rustrade-chart"
+readme = "README.md"
+description = "Interactive charts of a recorded Rustrade run: candles, trades, position, PnL and drawdown in one HTML file, or as SVG and PNG images."
+
+# `png` is not a default feature, so a default-feature docs.rs build would leave out `Chart::to_png`.
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+# `Chart::to_png`, which draws the SVG image as a PNG with the system's fonts.
+png = ["dep:resvg"]
+
+[dependencies]
+# Rustrade Ecosystem
+rustrade = { workspace = true }
+rustrade-data = { workspace = true }
+rustrade-execution = { workspace = true }
+rustrade-instrument = { workspace = true }
+
+# SerDe
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+# Zlib compression in safe Rust. The browser unpacks it with its own `DecompressionStream`.
+miniz_oxide = { version = "0.8.9" }
+# Draws our own SVG as a PNG. Its other features read image files and compressed SVG, and map fonts
+# into memory, none of which is needed.
+resvg = { version = "0.51", optional = true, default-features = false, features = ["text", "system-fonts"] }
+
+# Misc
+jiff = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rustrade-instrument = { workspace = true, features = ["test-utils"] }
+rustrade-integration = { workspace = true }
+rust_decimal_macros = { workspace = true }
+# Runs the backtest of an example.
+tokio = { workspace = true }

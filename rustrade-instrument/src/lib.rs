@@ -20,10 +20,6 @@
 // documentation-bearing alias bounds kept intentionally. Denying these adds churn without improving
 // the API.
 #![allow(clippy::type_complexity, clippy::too_many_arguments, type_alias_bounds)]
-// Clippy 1.99 checks each field's span rather than the whole expression's, so the
-// `Self { field: field }` that `derive_more::Constructor` expands to is reported at our own
-// field declarations. Remove once rust-lang/rust-clippy#17525 is fixed in a stable release.
-#![allow(clippy::redundant_field_names)]
 
 //! # rustrade-instrument
 //! The exchange, instrument and asset data structures shared by the rustrade crates, the indexes
@@ -83,7 +79,7 @@ pub mod epoch_millis;
 
 /// Corporate-action market facts (e.g. stock splits) and date-resolution helpers.
 ///
-/// eg/ `CorporateActionKind`, `split_effective_instant`, etc.
+/// eg/ `CorporateActionKind`, `split_event_instant`, etc.
 pub mod corporate_action;
 
 /// Interactive Brokers support types (behind `ibkr` feature).

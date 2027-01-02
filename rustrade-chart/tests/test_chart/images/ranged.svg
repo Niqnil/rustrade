@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="560" viewBox="0 0 640 560" role="img" font-size="12" fill="#1c2026" font-family="system-ui, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>Recorded run</title>
+<rect width="640" height="560" fill="#ffffff"/>
+<text x="12" y="29" font-size="17">Recorded run</text>
+<text x="12" y="46" font-size="12">aaausd · 2023-11-14 22:17:00 to 2023-11-14 22:22:00</text>
+<text x="12" y="63" font-size="12">Of the whole run: PnL: -100 · Fills: 6 · Closed positions: 1 · Total PnL: -100 · </text>
+<text x="12" y="80" font-size="12">Worst total drawdown: 200 · Worst as a share of peak worth: 1.98%</text>
+<path d="M155.5 102.0V486.0M346.8 102.0V486.0M538.2 102.0V486.0" stroke="#e3e6ea"/>
+<g fill="#69707d" text-anchor="middle"><text x="155.5" y="501.0">11-14 22:18</text><text x="346.8" y="501.0">11-14 22:20</text><text x="538.2" y="501.0">11-14 22:22</text></g>
+<path d="M12 192.0H586.0M12 156.6H586.0M12 143.5H586.0M12 130.5H586.0" stroke="#e3e6ea"/>
+<g fill="#69707d"><text x="592.0" y="160.6">91</text><text x="592.0" y="147.5">92</text><text x="592.0" y="134.5">93</text></g>
+<path d="M13.5 93.0a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z" fill="#26a69a"/>
+<text x="26" y="97">Buy to exit</text>
+<path d="M124.0 89.5l4 7h-8z" fill="#ab47bc"/>
+<text x="133" y="97">Buy to flip</text>
+<path d="M223.5 93.0a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z" fill="#ef5350"/>
+<text x="236" y="97">Sell to exit</text>
+<path d="M26.35 181.0h66.97v11.0h-66.97zM122.02 180.2h66.97v11.8h-66.97zM217.68 179.3h66.97v12.7h-66.97zM313.35 178.5h66.97v13.5h-66.97zM409.02 183.6h66.97v8.4h-66.97zM504.68 182.7h66.97v9.3h-66.97z" fill="#8a93a0" fill-opacity="0.35"/>
+<path d="M59.33 146.1h1v14.4h-1zM26.35 150.0h66.97v6.5h-66.97zM155.00 138.3h1v17.0h-1zM122.02 150.0h66.97v1.0h-66.97zM250.67 137.0h1v6.5h-1zM217.68 137.0h66.97v6.5h-66.97zM346.33 129.1h1v9.1h-1zM313.35 130.5h66.97v6.5h-66.97zM442.00 121.3h1v11.8h-1zM409.02 123.9h66.97v6.5h-66.97z" fill="#26a69a"/>
+<path d="M537.67 120.0h1v9.1h-1zM504.68 123.9h66.97v1.3h-66.97z" fill="#ef5350"/>
+<path d="M56.3 138.9a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z" fill="#ef5350"/>
+<path d="M152.0 162.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z" fill="#26a69a"/>
+<path d="M155.5 168.0l4 7h-8z" fill="#ab47bc"/>
+<text x="161.5" y="175.5">×3</text>
+<path d="M12 265.0H586.0M12 250.5H586.0M12 229.5H586.0" stroke="#e3e6ea"/>
+<g fill="#69707d"><text x="592.0" y="254.5">0.0</text><text x="592.0" y="233.5">0.5</text></g>
+<text x="12" y="210">Own</text>
+<path d="M70.0 206.0h10" fill="none" stroke="#ff9800" stroke-width="2" stroke-linejoin="round"/>
+<text x="84" y="210">Signal</text>
+<path d="M59.8 261.0L251.2 240.0L442.5 219.0" fill="none" stroke="#ff9800" stroke-width="1.3" stroke-linejoin="round"/>
+<path d="M12 337.0H586.0M12 333.0H586.0M12 312.5H586.0M12 292.0H586.0" stroke="#e3e6ea"/>
+<g fill="#69707d"><text x="592.0" y="337.0">-1</text><text x="592.0" y="316.5">0</text><text x="592.0" y="296.0">1</text></g>
+<path d="M13.5 275.5h7v7h-7z" fill="#5c85d6"/>
+<text x="26" y="283">Position</text>
+<path d="M12 414.0H586.0M12 410.0H586.0M12 387.0H586.0M12 364.0H586.0" stroke="#e3e6ea"/>
+<g fill="#69707d"><text x="592.0" y="414.0">-101</text><text x="592.0" y="391.0">-100</text><text x="592.0" y="368.0">-99</text></g>
+<path d="M12.0 351.0h10" fill="none" stroke="#ff9800" stroke-width="2" stroke-linejoin="round"/>
+<text x="26" y="355">Total PnL, usd</text>
+<path d="M141.0 351.0h10" fill="none" stroke="#2962ff" stroke-width="2" stroke-linejoin="round"/>
+<text x="155" y="355">PnL, usd</text>
+<path d="M59.8 387.0L155.5 387.0L251.2 387.0L346.8 387.0L442.5 387.0L538.2 387.0" fill="none" stroke="#ff9800" stroke-width="3" stroke-linejoin="round"/>
+<path d="M59.8 387.0L155.5 387.0L251.2 387.0L346.8 387.0L442.5 387.0L538.2 387.0" fill="none" stroke="#2962ff" stroke-width="1.3" stroke-linejoin="round"/>
+<path d="M12 486.0H586.0M12 473.8H586.0M12 441.0H586.0" stroke="#e3e6ea"/>
+<g fill="#69707d"><text x="592.0" y="477.8">-200</text><text x="592.0" y="445.0">0</text></g>
+<path d="M13.5 424.5h7v7h-7z" fill="#e57373"/>
+<text x="26" y="432">Drawdown of the total, usd</text>
+<path d="M12.00 441.0h95.67v32.8h-95.67zM107.67 441.0h95.67v32.8h-95.67zM203.33 441.0h95.67v32.8h-95.67zM299.00 441.0h95.67v32.8h-95.67zM394.67 441.0h95.67v32.8h-95.67zM490.33 441.0h95.67v32.8h-95.67z" fill="#e57373" shape-rendering="crispEdges"/>
+<text x="59.8" y="485.8" text-anchor="middle">worst -200</text>
+<text x="12" y="548" fill="#69707d">Times are UTC.</text>
+</svg>

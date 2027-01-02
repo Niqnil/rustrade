@@ -10,6 +10,7 @@ use crate::{
             assert_aux_corporate_action_effective_times, assert_aux_events_sorted,
         },
         market_data::BacktestMarketData,
+        parallel::Stoppable,
         summary::{BacktestResult, BacktestSummary, MultiBacktestSummary},
         venue_feed::{BacktestVenueFeed, NoVenueFeed},
     },
@@ -23,6 +24,7 @@ use crate::{
         },
     },
     error::RustradeError,
+    recording::{RecordingEngine, RecordingOptions},
     risk::RiskManager,
     statistic::time::TimeInterval,
     strategy::{
@@ -36,11 +38,15 @@ use crate::{
     engine::{Engine, in_flight::InFlightDeadlines},
     execution::sim::{
         SimExecutionBuild, SimExecutionBuilder, SimRunner, SimVenueOptions, VenueMarketUpdate,
-        log_venue_summary,
+        log_venue_summary, with_histories_counted,
     },
 };
 use fnv::{FnvHashMap, FnvHashSet};
-use futures::{Stream, StreamExt, future::try_join_all, stream::FusedStream};
+use futures::{
+    Stream, StreamExt,
+    future::{AbortHandle, try_join_all},
+    stream::FusedStream,
+};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
@@ -67,6 +73,9 @@ pub mod aux_events;
 /// Defines the interface and implementations for different types of market data sources
 /// that can be used in backtests.
 pub mod market_data;
+
+mod parallel;
+pub use parallel::run_backtests_parallel;
 
 /// Contains data structures for representing backtest results and metrics.
 pub mod summary;
@@ -122,6 +131,9 @@ pub struct BacktestArgsConstant<
     /// Market data for the simulated venues alone, never shown to the strategy: see
     /// [`with_venue_feed`](Self::with_venue_feed). Defaults to [`NoVenueFeed`].
     pub venue_feed: VenueFeed,
+    /// How to record each run, or `None`, the default, to record nothing: see
+    /// [`with_recording`](Self::with_recording).
+    pub recording: Option<RecordingOptions>,
 }
 
 impl<MarketData, SummaryInterval, State> BacktestArgsConstant<MarketData, SummaryInterval, State> {
@@ -143,6 +155,7 @@ impl<MarketData, SummaryInterval, State> BacktestArgsConstant<MarketData, Summar
             engine_state,
             aux_events: NoAuxEvents,
             venue_feed: NoVenueFeed,
+            recording: None,
         }
     }
 }
@@ -180,6 +193,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events: _,
             venue_feed,
+            recording,
         } = self;
         BacktestArgsConstant {
             instruments,
@@ -190,6 +204,22 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed,
+            recording,
+        }
+    }
+
+    /// These arguments, recording each run as `options` say: its fills, closed positions, cash
+    /// flows and balances, and its PnL over time. The recording is in
+    /// [`BacktestSummary::recording`]. See [`recording`](crate::recording) for what it holds.
+    ///
+    /// A recorded run trades exactly as an unrecorded one. Every run of [`run_backtests`] keeps its
+    /// own recording, in memory until the caller drops it: over a long run on fine data, thin the
+    /// samples with [`RecordingOptions::with_interval`].
+    #[must_use]
+    pub fn with_recording(self, options: RecordingOptions) -> Self {
+        Self {
+            recording: Some(options),
+            ..self
         }
     }
 
@@ -224,6 +254,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed: _,
+            recording,
         } = self;
         BacktestArgsConstant {
             instruments,
@@ -234,6 +265,7 @@ impl<MarketData, SummaryInterval, State, AuxEvents, VenueFeed>
             engine_state,
             aux_events,
             venue_feed,
+            recording,
         }
     }
 }
@@ -265,9 +297,8 @@ pub struct BacktestArgsDynamic<Strategy, Risk> {
 /// for a file or a network. Over data in memory, which is always ready, the runs go one after
 /// another.
 ///
-/// To use several cores, give each run a task of its own: call [`backtest`] in a
-/// [`tokio::spawn`] on a multi-threaded runtime, with a clone of the [`Arc`] that holds the
-/// constants. The runs then do not cancel one another: that is the caller's to do.
+/// To use several cores, call [`run_backtests_parallel`], which also gives each run its own result
+/// rather than failing the batch with the first.
 ///
 /// # A failing run cancels its siblings
 /// The first run to fail short-circuits the batch: the others are cancelled rather than allowed to
@@ -376,7 +407,7 @@ where
 /// Events from [`BacktestArgsConstant::aux_events`] (corporate actions, contract expiries, commands)
 /// are **pre-merged** with the market stream into one time-ordered stream before the engine, so each
 /// is processed at the correct point in simulated time. An aux event sharing a timestamp with a
-/// market event is ordered **first** (so e.g. a split applies before same-instant fills), and the
+/// market event is ordered **first** (so e.g. a split reaches the venue before that event), and the
 /// engine clock is seeded from `min(first_market_event, first_aux_event)` — an aux event scheduled
 /// before the first market tick still orders and stamps correctly. The merge/tie-break/seed logic is
 /// unit-tested in `backtest::tests`.
@@ -405,11 +436,19 @@ where
 /// several orders runs ahead of the data, so it is reported instead of being run. See
 /// [`SimRunner`].
 ///
+/// Returns [`RustradeError::CorporateActionRefused`] when a simulated venue refuses a split the
+/// engine would have applied, such as a reverse split while the account holds an option on the
+/// equity. The two would go on with different share counts, so there is no result.
+///
 /// Returns [`RustradeError::VenueFeed`] when a [venue feed](BacktestArgsConstant::with_venue_feed)
 /// is not in time order, when none of it reached a venue, or when the market data has a bar with no
 /// period on an instrument it covers. An error the feed itself yields is returned as it is. In each
 /// case there is no result: orders matched against part of the feed cannot be told from orders
 /// matched against all of it.
+///
+/// Returns [`RustradeError::ExecutionBuilder`] when a simulated venue cannot be built, and when its
+/// [market history](SimVenueOptions::with_market_history) has a bar that ended after the run's
+/// first event, or a trade at it or later.
 ///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are
@@ -511,6 +550,79 @@ where
         + Sync,
     VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
 {
+    backtest_stoppable(args_constant, args_dynamic, None).await
+}
+
+/// [`backtest`], which stops drawing on its data once `stop` is aborted: see [`Stoppable`].
+async fn backtest_stoppable<
+    MarketData,
+    SummaryInterval,
+    Strategy,
+    Risk,
+    GlobalData,
+    InstrumentData,
+    Aux,
+    VenueFeed,
+>(
+    args_constant: Arc<
+        BacktestArgsConstant<
+            MarketData,
+            SummaryInterval,
+            EngineState<GlobalData, InstrumentData>,
+            Aux,
+            VenueFeed,
+        >,
+    >,
+    args_dynamic: BacktestArgsDynamic<Strategy, Risk>,
+    stop: Option<AbortHandle>,
+) -> Result<BacktestResult<SummaryInterval, EngineState<GlobalData, InstrumentData>>, RustradeError>
+where
+    MarketData: BacktestMarketData<Kind = InstrumentData::MarketEventKind>,
+    // The simulated venues are fed each market event before the `Engine` sees it, which needs
+    // a way to read a market out of this kind. Satisfied by `DataKind`.
+    InstrumentData::MarketEventKind: VenueMarketUpdate,
+    SummaryInterval: TimeInterval,
+    Strategy: AlgoStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + ClosePositionsStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + CashFlowAttributionStrategy<State = EngineState<GlobalData, InstrumentData>>
+        + OnTradingDisabled<
+            HistoricalClock,
+            EngineState<GlobalData, InstrumentData>,
+            MultiExchangeTxMap,
+            Risk,
+        > + OnDisconnectStrategy<
+            HistoricalClock,
+            EngineState<GlobalData, InstrumentData>,
+            MultiExchangeTxMap,
+            Risk,
+        > + Send
+        + 'static,
+    <Strategy as OnTradingDisabled<
+        HistoricalClock,
+        EngineState<GlobalData, InstrumentData>,
+        MultiExchangeTxMap,
+        Risk,
+    >>::OnTradingDisabled: Debug + Clone + Send,
+    <Strategy as OnDisconnectStrategy<
+        HistoricalClock,
+        EngineState<GlobalData, InstrumentData>,
+        MultiExchangeTxMap,
+        Risk,
+    >>::OnDisconnect: Debug + Clone + Send,
+    Risk: RiskManager<State = EngineState<GlobalData, InstrumentData>> + Send + 'static,
+    GlobalData: for<'a> Processor<&'a MarketEvent<InstrumentIndex, InstrumentData::MarketEventKind>>
+        + for<'a> Processor<&'a AccountEvent>
+        + Debug
+        + Clone
+        + Default
+        + Send
+        + 'static,
+    InstrumentData: InstrumentDataState + Send + 'static,
+    Aux: AuxEventSource<InstrumentData::MarketEventKind, ExchangeIndex, AssetIndex, InstrumentIndex>
+        + Send
+        + Sync,
+    VenueFeed: BacktestVenueFeed<InstrumentData::MarketEventKind>,
+{
     // Lazily merge the market stream with the auxiliary (non-market) events into a single
     // time-ordered stream BEFORE the engine channel, so an injected event (e.g. a corporate action)
     // is processed at the correct point in simulated time. The market side stays lazy — it is never
@@ -522,8 +634,15 @@ where
     // Boxed so the merged feed is `Unpin`, which is what lets the engine poll it inline via
     // `async_run` rather than through a forwarding task. A `BacktestMarketData` source is an
     // `impl Stream` with no `Unpin` guarantee, and this is the one place that can pin it.
-    let raw_market = Box::pin(args_constant.market_data.stream().await?);
-    let venue_feed = args_constant.venue_feed.venue_stream().await?;
+    let raw_market = Box::pin(Stoppable::new(
+        args_constant.market_data.stream().await?,
+        stop.clone(),
+    ));
+    let venue_feed = args_constant
+        .venue_feed
+        .venue_stream()
+        .await?
+        .map(|feed| Stoppable::new(feed, stop));
     // The aux side is tiny (corporate actions / expiries number in the handful), so collecting it is
     // cheap and lets the merge peek it synchronously.
     let aux = args_constant.aux_events.aux_events().collect::<Vec<_>>();
@@ -594,6 +713,9 @@ where
             },
         )?
         .build();
+    // A returned error here, where the runner would panic: it depends on the data's start.
+    let venues =
+        with_histories_counted(venues, clock_start).map_err(RustradeError::ExecutionBuilder)?;
 
     // The same derivation `SystemBuilder` performs when it builds the state itself. Read before
     // `execution_tx_map` is moved into the Engine below.
@@ -641,7 +763,19 @@ where
     // run cannot stop while a fill it provoked is still owed. That is the whole of this path's
     // shutdown: no `Shutdown` to enqueue behind the account events it would truncate, no task tree
     // to abort, and nothing to await beyond the engine loop itself.
-    let _shutdown_audit = async_run(&mut feed, &mut engine).await;
+    let recording = match args_constant.recording.clone() {
+        None => {
+            let _shutdown_audit = async_run(&mut feed, &mut engine).await;
+            None
+        }
+        Some(options) => {
+            let mut recorded = RecordingEngine::new(engine, options);
+            let _shutdown_audit = async_run(&mut feed, &mut recorded).await;
+            let recording;
+            (engine, recording) = recorded.finish();
+            Some(recording)
+        }
+    };
 
     log_venue_summary(feed.venues());
 
@@ -688,6 +822,7 @@ where
             id: args_dynamic.id,
             risk_free_return: args_dynamic.risk_free_return,
             trading_summary,
+            recording,
         },
         engine_state: engine.state,
     })
@@ -705,8 +840,8 @@ where
 /// - `aux` MUST be sorted ascending by [`Timed::time`] (the [`AuxEventSource`] obligation); the
 ///   market stream is assumed time-sorted by `time_exchange`.
 /// - Aux events win ties (`aux.time <= market.time`), so an injected event at the same instant as a
-///   market event is processed first — e.g. a stock split adjusts positions before any fill stamped
-///   at that instant.
+///   market event is processed first — e.g. a stock split reaches the venue before a price at the
+///   new scale does.
 /// - Between two **aux** events at the same instant, ordering follows their original
 ///   [`AuxEventSource`] order: the aux side is consumed as a stable, in-order iterator and the merge
 ///   never reorders equal-time aux events. Inject aux events already in the order you want ties

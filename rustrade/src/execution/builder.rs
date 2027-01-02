@@ -8,7 +8,7 @@ use crate::{
         AccountStreamEvent, Execution,
         error::ExecutionError,
         manager::{AccountStreamOptions, Clock as ManagerClock, ExecutionManager},
-        paper::{PaperMarketFeed, PaperMarketUpdate, PaperOptions, PaperVenue},
+        paper::{BookedSplits, PaperMarketFeed, PaperMarketUpdate, PaperOptions, PaperVenue},
         request::ExecutionRequest,
         sim::builder::market_driven_venue,
     },
@@ -28,7 +28,7 @@ use rustrade_execution::{
     },
     fill::MarketOrderTiming,
     indexer::AccountEventIndexer,
-    map::generate_execution_instrument_map,
+    map::{ExecutionInstrumentMap, generate_execution_instrument_map},
 };
 use rustrade_instrument::{
     Keyed, Underlying,
@@ -50,6 +50,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     task::{JoinError, JoinHandle},
 };
+use tracing::warn;
 
 type ExecutionInitFuture =
     Pin<Box<dyn Future<Output = Result<(RunFuture, RunFuture), ExecutionError>> + Send>>;
@@ -212,12 +213,13 @@ impl<'a> ExecutionBuilder<'a> {
     /// [`LiveClock`](crate::engine::clock::LiveClock); a test under tokio's paused time,
     /// [`TokioClock`](crate::engine::clock::TokioClock).
     ///
-    /// The venue holds its state in memory. It starts from `config.initial_state`, unless
-    /// `options` carry a [`checkpoint`](PaperOptions::with_checkpoint) taken with
-    /// [`PaperVenue::checkpoint`], when it carries on from that checkpoint's venue half. Restore
-    /// the `Engine`'s positions from the same checkpoint. A venue added with
-    /// [`SystemBuilder::paper_venue`](crate::system::builder::SystemBuilder::paper_venue) has its
-    /// positions restored for it.
+    /// The venue holds its state in memory. It starts from `config.initial_state`, unless `options`
+    /// carry a [`checkpoint`](PaperOptions::with_checkpoint) taken with [`PaperVenue::checkpoint`],
+    /// when it carries on from that checkpoint's venue half. Restore the `Engine`'s half from the
+    /// same checkpoint, with
+    /// [`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint).
+    /// [`SystemBuilder::paper_venue`](crate::system::builder::SystemBuilder::paper_venue) does so
+    /// itself.
     ///
     /// The exchange gets no in-flight deadline, as for [`add_mock`](Self::add_mock).
     ///
@@ -239,6 +241,8 @@ impl<'a> ExecutionBuilder<'a> {
     ///   or one [`SimulatedVenue::from_snapshot`](rustrade_execution::exchange::mock::SimulatedVenue::from_snapshot)
     ///   refuses.
     /// - a latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
+    /// - `options` carry a [`MarketHistory`](crate::execution::sim::MarketHistory) with a bar that
+    ///   ended after `clock`'s instant, as the bar still under way does, or a trade at it or later.
     ///
     /// Any of [`add_mock`](Self::add_mock)'s and
     /// [`SimExecutionBuilder::add_venue_with_options`]'s errors apply too, among them
@@ -301,7 +305,19 @@ impl<'a> ExecutionBuilder<'a> {
             let clock = clock.clone();
             Arc::new(move || clock.time())
         };
-        let paper_venue = PaperVenue::new(exchange, &request_tx, Arc::clone(&venue_clock));
+        let listed = Arc::new(generate_execution_instrument_map(
+            self.instruments,
+            exchange,
+        )?);
+        let (booked_tx, booked) = BookedSplits::new(feed);
+        let paper_venue = PaperVenue::new(
+            exchange,
+            &request_tx,
+            Arc::clone(&venue_clock),
+            Arc::clone(&listed),
+            feed,
+            booked_tx,
+        );
         let mock_execution_client_config = MockExecutionClientConfig {
             mocked_exchange: exchange,
             clock: move || clock.time(),
@@ -333,8 +349,16 @@ impl<'a> ExecutionBuilder<'a> {
                 Some(checkpoint.venue.snapshot)
             }
         };
-        let venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
-        let market = paper_market(this.instruments, exchange, feed)?;
+        let market_history = venue_options.market_history.clone();
+        let mut venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
+        if let Some(history) = market_history {
+            venue = history
+                .fill(venue, &listed, venue_clock())
+                .map_err(|error| {
+                    RustradeError::ExecutionBuilder(format!("paper venue {exchange}: {error}"))
+                })?;
+        }
+        let market = paper_market(listed, feed, booked);
         let mock_exchange = MockExchange::new_market_driven(
             venue,
             config.latency,
@@ -938,30 +962,39 @@ fn join_kinds(kinds: impl Iterator<Item = InstrumentKindDiscriminant>) -> String
         .join(", ")
 }
 
-/// The market a paper venue for `exchange` trades on: what `feed` observes of `exchange`'s
-/// instruments, by their names on it, a [`MarketFeedEvent::Stale`] naming the instruments a
-/// reconnection or the end of the stream stopped, and a [`MarketFeedEvent::Lagged`] wherever the
-/// venue fell behind.
-///
-/// # Errors
-/// If `instruments` does not index `exchange`.
-fn paper_market(
-    instruments: &IndexedInstruments,
-    exchange: ExchangeId,
+/// The market the paper venue that `map` belongs to trades on: what `feed` observes of its
+/// exchange's instruments, by their names on it, less what `booked` holds back at a split, a
+/// [`MarketFeedEvent::Stale`] naming the instruments a reconnection or the end of the stream
+/// stopped, and a [`MarketFeedEvent::Lagged`] wherever the venue fell behind.
+pub(super) fn paper_market(
+    map: Arc<ExecutionInstrumentMap>,
     feed: &PaperMarketFeed,
-) -> Result<BoxStream<'static, MarketFeedEvent>, RustradeError> {
-    let map = generate_execution_instrument_map(instruments, exchange)?;
-
-    let stream =
-        futures::stream::unfold((feed.subscribe(), map), |(mut updates, map)| async move {
+    booked: BookedSplits,
+) -> BoxStream<'static, MarketFeedEvent> {
+    let stream = futures::stream::unfold(
+        (feed.subscribe(), map, booked),
+        |(mut updates, map, mut booked)| async move {
             loop {
                 let event = match updates.recv().await {
                     Ok(PaperMarketUpdate::Observation {
                         instrument,
                         observation,
+                        restated,
                     }) => {
+                        for (split, id) in &restated {
+                            booked.restated(*split, id);
+                        }
                         // Absent for another exchange's instrument, which this venue does not trade.
                         let Some(name) = map.find_own_instrument_name_exchange(instrument) else {
+                            continue;
+                        };
+                        let Some(observation) = booked.let_through(instrument, observation) else {
+                            warn!(
+                                exchange = %map.exchange.value,
+                                %name,
+                                "paper venue skipped a market event taken in as it booked a \
+                                 split: its price may be from before the split"
+                            );
                             continue;
                         };
                         MarketFeedEvent::Observation {
@@ -984,15 +1017,17 @@ fn paper_market(
                         instruments: map.exchange_instruments().cloned().collect(),
                     },
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        booked.lagged();
                         MarketFeedEvent::Lagged { missed }
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
-                return Some((event, (updates, map)));
+                return Some((event, (updates, map, booked)));
             }
-        });
+        },
+    );
 
-    Ok(stream.boxed())
+    stream.boxed()
 }
 
 /// The [`AccountStreamOptions`] of a mock venue's manager: the defaults, measured on `clock`, the
@@ -1500,6 +1535,45 @@ mod tests {
         assert!(message.contains("account_stream_capacity"), "{message}");
     }
 
+    /// What traded before the venue starts fills its market impact window. The bar still under way
+    /// then, whose end is ahead of the clock, is refused.
+    #[test]
+    fn add_paper_takes_market_history_up_to_its_clock() {
+        use crate::execution::sim::{MarketHistory, SimVenueOptions};
+        use rustrade_data::{
+            event::{DataKind, MarketEvent},
+            subscription::candle::Candle,
+        };
+
+        let instruments = instruments(InstrumentKind::Spot);
+        let start = at("2025-03-24T22:00:00Z");
+        let config = mock_config().with_market_impact(
+            rustrade_execution::impact::MarketImpactConfig::new(dec!(0.1)).unwrap(),
+        );
+        let added = |ended: Timestamp| {
+            let candle = Candle::new(ended, dec!(1), dec!(1), dec!(1), dec!(1))
+                .with_volume(Some(dec!(1)))
+                .with_period(Some(Duration::from_secs(60)));
+            let history = MarketHistory::new([MarketEvent {
+                time_exchange: ended,
+                time_received: ended,
+                exchange: EXCHANGE,
+                instrument: instruments.instruments()[0].key,
+                kind: DataKind::Candle(candle),
+            }]);
+            ExecutionBuilder::new(&instruments).add_paper(
+                config.clone(),
+                PaperOptions::default()
+                    .with_venue(SimVenueOptions::default().with_market_history(history)),
+                HistoricalClock::new(start),
+                &paper_feed(),
+            )
+        };
+        assert!(added(start).is_ok());
+        let message = builder_error(added(start + SignedDuration::from_secs(1)));
+        assert!(message.contains("into the session"), "{message}");
+    }
+
     /// The venue is built as the backtest builds it, refusals included.
     #[test]
     fn add_paper_refuses_margin_interest_on_a_cash_account() {
@@ -1583,7 +1657,8 @@ mod tests {
             ]),
             2,
         );
-        let market = paper_market(&instruments, EXCHANGE, &feed).unwrap();
+        let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
+        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new(&feed).1);
         assert_eq!(
             tap.count().await,
             4,
@@ -1603,7 +1678,8 @@ mod tests {
                         best_ask: None,
                         last_price: Some(dec!(4)),
                     })
-                    .with_trade(Some(MarketTrade::new(dec!(4)).with_size(Some(dec!(1))))),
+                    .with_trade(Some(MarketTrade::new(dec!(4)).with_size(Some(dec!(1)))))
+                    .with_as_of(Some(at("2025-03-24T22:00:04Z"))),
                 },
                 MarketFeedEvent::Stale {
                     instruments: vec![InstrumentNameExchange::from("spx500_usd")],
@@ -1652,7 +1728,8 @@ mod tests {
             reconnect::Event::Reconnecting(EXCHANGE),
         ];
         let (tap, feed) = PaperMarketFeed::tap(futures::stream::iter(events));
-        let market = paper_market(&instruments, EXCHANGE, &feed).unwrap();
+        let listed = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
+        let market = paper_market(Arc::new(listed), &feed, BookedSplits::new(&feed).1);
         assert_eq!(
             tap.count().await,
             3,

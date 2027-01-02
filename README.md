@@ -38,6 +38,7 @@ rustrade is a collection of Rust libraries for live-trading, paper-trading, and 
 | [`rustrade-instrument`][rustrade-instrument-crate] | Exchange, instrument, and asset data structures |
 | [`rustrade-integration`][rustrade-integration-crate] | Low-level REST/WebSocket integration framework |
 | [`rustrade-pricing`][rustrade-pricing-crate] | Option pricing: American and European prices, implied volatility and Greeks |
+| [`rustrade-chart`][rustrade-chart-crate] | Charts of a recorded run: interactive HTML, SVG and PNG |
 
 [rustrade-crate]: https://crates.io/crates/rustrade
 [rustrade-data-crate]: https://crates.io/crates/rustrade-data
@@ -45,6 +46,7 @@ rustrade is a collection of Rust libraries for live-trading, paper-trading, and 
 [rustrade-instrument-crate]: https://crates.io/crates/rustrade-instrument
 [rustrade-integration-crate]: https://crates.io/crates/rustrade-integration
 [rustrade-pricing-crate]: https://crates.io/crates/rustrade-pricing
+[rustrade-chart-crate]: https://crates.io/crates/rustrade-chart
 
 ### Supported Exchanges
 
@@ -101,9 +103,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustrade = "0.27"
-rustrade-data = { version = "0.27", features = ["hyperliquid"] }
-rustrade-execution = { version = "0.27", features = ["binance"] }
+rustrade = "0.28"
+rustrade-data = { version = "0.28", features = ["hyperliquid"] }
+rustrade-execution = { version = "0.28", features = ["binance"] }
 ```
 
 See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade/examples) for complete working code.

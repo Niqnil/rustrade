@@ -6909,6 +6909,7 @@ mod tests {
                         None,
                         Timestamp::now(),
                         None,
+                        None,
                     )),
                 ),
             )))),

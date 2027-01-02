@@ -93,9 +93,10 @@ pub struct TradingSummary<Interval> {
     #[serde(default)]
     pub fills_forced: usize,
 
-    /// Venue settlement fills, or parts of them, applied to no position this session, summed over
-    /// every instrument — `OmsMode::Hedging` only. Non-zero means the engine's positions no longer
-    /// match the venue's. See
+    /// Fills, or parts of one, applied to no position this session, summed over every instrument —
+    /// `OmsMode::Hedging` only: venue settlement fills the engine could not place, and fills still
+    /// waiting to learn their order when their instrument expired. Non-zero means the engine's
+    /// positions no longer match the venue's. See
     /// [`TearSheet::fills_unallocated`](instrument::TearSheet::fills_unallocated).
     #[serde(default)]
     pub fills_unallocated: usize,

@@ -52,7 +52,10 @@ use rustrade_execution::{
     order::request::{OrderRequestAmend, OrderRequestCancel, OrderRequestOpen},
 };
 use rustrade_instrument::{
-    exchange::ExchangeId, index::IndexedInstruments, instrument::InstrumentIndex,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
+    exchange::ExchangeId,
+    index::IndexedInstruments,
+    instrument::InstrumentIndex,
 };
 use serde::Deserialize;
 use std::{fs::File, io::BufReader, sync::Arc};
@@ -189,6 +192,38 @@ impl InstrumentDataState for CandleInstrumentData {
 
     fn price(&self) -> Option<Decimal> {
         self.last_candle.as_ref().map(|candle| candle.close)
+    }
+
+    /// A stock split changes the scale of every price: restate the candle if it is from before the
+    /// split, so `price` does not mark a position held through it at the old one.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        _: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        if let Some(candle) = self.last_candle
+            && candle.close_time <= effective_time
+        {
+            self.last_candle = candle.after_split(ratio);
+            if self.last_candle.is_none() {
+                tracing::warn!(%ratio, "dropping a candle the split would overflow");
+            }
+        }
+    }
+
+    /// The split was a mistake: take back the candle from before it, unless a newer one has come.
+    fn undo_split(&mut self, before: Option<Self>, _: SplitRatio, _: Timestamp) {
+        // Without one, the engine was restored since the split, and this candle has come since.
+        let Some(before) = before else {
+            return;
+        };
+        let close_time = |candle: Option<Candle>| candle.map(|candle| candle.close_time);
+        if self.last_candle.is_none()
+            || close_time(self.last_candle) == close_time(before.last_candle)
+        {
+            self.last_candle = before.last_candle;
+        }
     }
 }
 

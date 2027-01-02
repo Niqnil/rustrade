@@ -1350,12 +1350,16 @@ fn a_bar_left_out_still_fills_an_order_its_close_reached() {
 #[test]
 fn a_bar_with_no_period_is_matched_beside_prints() {
     let mut venue = whole_volume_venue();
+    let unsaid = |low| {
+        MarketObservation::new(traded("100")).with_bar(Some(
+            MarketBar::new(d("100"), d("100"), d(low), d("100")).with_volume(Some(d("3"))),
+        ))
+    };
+    // It began where the last one ended, which has to be since the order.
+    assert!(fills(&observe(&mut venue, unsaid("100"), time(5))).is_empty());
     let _ = observe(&mut venue, print("97", "3"), time(10));
-    let unsaid = MarketObservation::new(traded("100")).with_bar(Some(
-        MarketBar::new(d("100"), d("100"), d("97"), d("100")).with_volume(Some(d("3"))),
-    ));
     assert_eq!(
-        fills(&observe(&mut venue, unsaid, time(60))),
+        fills(&observe(&mut venue, unsaid("97"), time(60))),
         [fill("buy", "3", "98")]
     );
 }

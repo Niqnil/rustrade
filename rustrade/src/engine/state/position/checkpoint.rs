@@ -1,8 +1,11 @@
-//! An engine's positions on one simulated venue, saved where a [`VenueCheckpoint`] reached it, so a
-//! new engine and a restored venue start from one consistent point.
+//! An engine's positions on one simulated venue, and the corporate actions it applied there, saved
+//! where a [`VenueCheckpoint`] reached it, so a new engine and a restored venue start from one
+//! consistent point.
 
 use super::{AssetCarry, OmsMode, Position, PositionId, PositionManager, PositionSeedError};
-use crate::engine::state::{EngineState, asset::AssetStates};
+use crate::engine::state::{
+    EngineState, asset::AssetStates, instrument::CorporateActionsCheckpoint,
+};
 use rust_decimal::Decimal;
 use rustrade_execution::{
     exchange::mock::venue::VenueCheckpoint, stored::FormatVersion, trade::AssetFees,
@@ -21,8 +24,8 @@ use rustrade_instrument::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// A simulated venue's [`VenueCheckpoint`], and the engine's open positions on that venue at the
-/// point the checkpoint reached it in the account stream.
+/// A simulated venue's [`VenueCheckpoint`], and the engine's open positions and applied corporate
+/// actions on that venue at the point the checkpoint reached it in the account stream.
 ///
 /// The `Engine` returns one as an
 /// [`EngineOutput::Checkpoint`](crate::engine::EngineOutput::Checkpoint) when it processes a
@@ -30,22 +33,52 @@ use thiserror::Error;
 /// So the two halves describe one moment: an order the venue filled before the checkpoint is in
 /// both, and one filled after it in neither.
 ///
-/// Restore both halves from the same value: the venue from [`venue`](Self::venue), and the
-/// engine's positions with
-/// [`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions).
-/// For a paper venue, `PaperOptions::with_checkpoint` restores the venue and checks the two halves
-/// agree.
+/// Restore both halves from the same value: the venue from [`venue`](Self::venue), and the engine's
+/// half with
+/// [`EngineStateBuilder::restored_checkpoint`](crate::engine::state::builder::EngineStateBuilder::restored_checkpoint).
+/// For a paper venue, `PaperOptions::with_checkpoint` restores the venue, and checks that both
+/// halves hold the same positions on cash-settled instruments. Nothing compares their corporate
+/// actions.
 ///
-/// Only positions are saved of the engine. Its order state comes back from the venue: a restored
-/// venue opens its account stream with a snapshot listing its open orders, which the engine takes
-/// up as it does on any connect. Statistics and tear sheets start afresh from the restore.
+/// Its positions and the corporate actions it applied are saved of the engine. Its order state
+/// comes back from the venue: a restored venue opens its account stream with a snapshot listing its
+/// open orders, which the engine takes up as it does on any connect. Statistics and tear sheets
+/// start afresh from the restore.
+///
+/// # After a split
+/// Each half holds the actions it applied, the last split, and the strikes splits left. So once
+/// restored, both skip a split delivered again, settle an adjusted option at its adjusted strike,
+/// and can undo the last split on the same terms as before the checkpoint.
+///
+/// The venue puts a split on its account stream as it applies it, in order with the checkpoint, so
+/// one from before the checkpoint is in both halves and one from after it in neither. Apply the
+/// latter to the venue again after the restore, before trading on: until then the venue holds the
+/// old scale.
+///
+/// If the stream lost a split before the checkpoint, the venue's half alone has it. Call the venue
+/// for it again then, with the same arguments, once the engine has the restored venue's first
+/// account snapshot and before trading on: the venue announces the split again, with a report of
+/// each open order it concerns. That brings the engine level with the venue only if neither the
+/// instrument nor an option the split adjusted has traded since. Otherwise the engine rescales the
+/// fills of them it was told of since with the rest, and the venue refuses to undo the split.
+///
+/// If the stream lost the undoing of a split, call the venue for the undoing again in the same way.
+/// An engine told of a fill of the instrument, or of an option the split adjusted, since the
+/// undoing refuses it and keeps the split. See
+/// [`PaperVenue::apply_corporate_action`](crate::execution::paper::PaperVenue::apply_corporate_action).
+///
+/// A checkpoint written before [`corporate_actions`](Self::corporate_actions) existed (0.27.0 and
+/// earlier) reads with none, though its venue half holds the venue's. If it was taken after a
+/// split, build the engine with each adjusted option at its adjusted strike, and give that split
+/// neither to the engine nor to the venue again: the venue would announce it, and the engine would
+/// apply it a second time. It cannot be undone.
 ///
 /// # Saving and reading it back
 /// Serialise it whole. It carries one format [`version`](Self::version) for both halves, which
-/// changes whenever either half's format does; `add_paper` refuses a checkpoint of another
-/// version. In a self-describing format such as JSON, fields a later release adds are read with
-/// defaults from an older checkpoint; a format such as bincode reads only the exact shape it
-/// wrote.
+/// changes whenever either half changes in a way that stops an older checkpoint being read;
+/// `add_paper` and `restored_checkpoint` refuse a checkpoint of another version. In a
+/// self-describing format such as JSON, fields a later release adds are read with defaults from an
+/// older checkpoint; a format such as bincode reads only the exact shape it wrote.
 ///
 /// A checkpoint whose shape a later format changed fails in the deserialiser, without saying why.
 /// In a self-describing format such as JSON, read it as a
@@ -57,12 +90,19 @@ use thiserror::Error;
 /// requires them, and are not a meaningful ranking.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct EngineCheckpoint {
-    version: u32,
+    pub(in crate::engine::state) version: u32,
     /// The venue's state at the checkpoint.
     pub venue: VenueCheckpoint,
     /// The engine's open positions on the venue's instruments at the checkpoint, in instrument
     /// order and then slot order.
     pub positions: Vec<PositionCheckpoint>,
+    /// The corporate actions the engine applied to the venue's instruments, in instrument order.
+    /// An instrument it applied none to is not listed.
+    ///
+    /// A release from before this field ignores it, so it restores an engine that applies each
+    /// action again, with every option at its listed strike.
+    #[serde(default)]
+    pub corporate_actions: Vec<CorporateActionsCheckpoint>,
 }
 
 impl EngineCheckpoint {
@@ -70,18 +110,24 @@ impl EngineCheckpoint {
     ///
     /// A release raises it whenever it raises
     /// [`SimulatedVenueSnapshot::VERSION`](rustrade_execution::exchange::mock::venue::SimulatedVenueSnapshot::VERSION)
-    /// or changes the positions' format, so that the checkpoint's version says whether both
-    /// halves read. A checkpoint whose venue half is of another version anyway, such as one edited
-    /// by hand, is refused when the venue is restored.
+    /// or changes the engine's half so that an older one cannot be read, so that the checkpoint's
+    /// version says whether both halves read. A field added with a default does not raise it. A
+    /// checkpoint whose venue half is of another version anyway, such as one edited by hand, is
+    /// refused when the venue is restored.
     pub const VERSION: u32 = 1;
 
-    /// A checkpoint of `venue` and the engine's `positions` at it, in this release's format
-    /// version.
-    pub fn new(venue: VenueCheckpoint, positions: Vec<PositionCheckpoint>) -> Self {
+    /// A checkpoint of `venue`, and the engine's `positions` and `corporate_actions` at it, in this
+    /// release's format version.
+    pub fn new(
+        venue: VenueCheckpoint,
+        positions: Vec<PositionCheckpoint>,
+        corporate_actions: Vec<CorporateActionsCheckpoint>,
+    ) -> Self {
         Self {
             version: Self::VERSION,
             venue,
             positions,
+            corporate_actions,
         }
     }
 
@@ -620,7 +666,7 @@ mod tests {
             .position_checkpoints(spot_exchange(instruments));
         // The second, so a test reading the id cannot pass on the first's 1 by chance.
         venue.checkpoint();
-        EngineCheckpoint::new(venue.checkpoint(), positions)
+        EngineCheckpoint::new(venue.checkpoint(), positions, vec![])
     }
 
     fn short_cfd(quantity: Decimal) -> PositionSeed {

@@ -13,7 +13,7 @@
 //!   3. for each fact, perform the four wrapper obligations and construct the engine event:
 //!      (a) assign a **unique `id`**, (b) resolve the **ticker → `InstrumentKey`**, (c) supply the
 //!      broker **rounding policy**, (d) resolve the **effective date → `effective_time`** via
-//!      [`split_effective_instant`];
+//!      [`split_event_instant`];
 //!   4. inject it (live → `System.feed_tx`; backtest → the aux-event source) — shown but not
 //!      executed; *when/whether* to inject stays a wrapper decision, so this is **not** an
 //!      auto-injecting driver.
@@ -32,9 +32,9 @@
 use futures::{Stream, StreamExt};
 use jiff::civil::date;
 use rust_decimal_macros::dec;
-use rustrade::{CorporateActionKind, EngineEvent, SplitRoundingPolicy, split_effective_instant};
+use rustrade::{CorporateActionKind, EngineEvent, SplitRoundingPolicy, split_event_instant};
 // `CorporateAction` (the reference-data record) and `InstrumentIndex` are not re-exported at the
-// crate root, so this dependency remains for them; `CorporateActionKind`/`split_effective_instant`
+// crate root, so this dependency remains for them; `CorporateActionKind`/`split_event_instant`
 // now come from the `rustrade` crate root.
 use rustrade_instrument::{corporate_action::CorporateAction, instrument::InstrumentIndex};
 use rustrade_integration::corporate_action::{CorporateActionFilter, StockSplitSource};
@@ -136,15 +136,15 @@ fn build_event(action: &CorporateAction<SmolStr>) -> Option<EngineEvent> {
 
     Some(EngineEvent::CorporateAction {
         // (a) a unique, source-stable id — the sole idempotency key. A same-day correction would be
-        //     a second event with a *different* id (a reversal followed by the corrected split).
+        //     a second event with a *different* id (an `UndoStockSplit`, then the right split).
         id: format!("{}-{}-split", action.instrument, effective_date).into(),
         instrument,
         // The market fact carries straight through, ratio and all.
         kind: action.kind.clone(),
         // (c) the broker rounding policy — a fractional-share broker here.
         policy: SplitRoundingPolicy::Fractional,
-        // (d) effective *date* → effective *instant* (midnight UTC; also the backtest merge key).
-        effective_time: split_effective_instant(effective_date)?,
+        // (d) effective *date* → event *instant* (08:00 UTC; also the backtest merge key).
+        effective_time: split_event_instant(effective_date)?,
     })
 }
 

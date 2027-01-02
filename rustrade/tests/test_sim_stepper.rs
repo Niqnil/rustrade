@@ -58,11 +58,14 @@ use rustrade::{
     },
 };
 use rustrade_data::{
+    books::Level,
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
     subscription::{
+        book::OrderBookL1,
         candle::Candle,
         price_band::PriceBand,
+        trade::PublicTrade,
         trading_status::{TradingState as InstrumentTradingState, TradingStatus},
     },
 };
@@ -72,6 +75,7 @@ use rustrade_execution::{
     balance::{AssetBalance, Balance, MarginDetails},
     cash_flow::{CashFlow, CashFlowKind},
     client::mock::{MockExecutionConfig, SplitConfig},
+    exchange::mock::CorporateActionRefusal,
     fill::{MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
     holding_cost::{DayCount, RateSeries},
     order::{
@@ -1254,6 +1258,432 @@ fn a_corporate_action_effective_at_another_instant_is_refused() {
             found: at(4),
         })
     );
+}
+
+/// A split of `instrument` by `ratio`, effective at `secs`, rounding down to whole shares.
+fn floored_split(instrument: usize, secs: i64, ratio: Decimal) -> EngineEvent<DataKind> {
+    EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(instrument),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(ratio).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Floor,
+        effective_time: at(secs),
+    }
+}
+
+/// The venue has no price to pay the half share out at. Applied by the `Engine` alone, the split
+/// would leave the two holding different share counts for the rest of the session.
+#[test]
+fn a_split_the_venue_refuses_ends_the_session_before_the_engine_applies_it() {
+    let mut s = session(0, holding_btc());
+
+    let refused = s
+        .stepper
+        .step(&mut s.engine, at(3), [floored_split(BTC, 3, dec!(0.25))])
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            RustradeError::CorporateActionRefused {
+                exchange: EXCHANGE,
+                refusal: CorporateActionRefusal::NoPriceForCashInLieu,
+                time,
+                ..
+            } if *time == at(3)
+        ),
+        "{refused}"
+    );
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90))),
+        "the engine was not shown the split"
+    );
+    assert_eq!(s.stepper.settle(&mut s.engine).unwrap_err(), refused);
+}
+
+/// Neither side splits a CFD, so both stay as they were and the session goes on.
+#[test]
+fn a_split_the_engine_refuses_too_does_not_end_the_session() {
+    let mut s = session(0, usdt(dec!(10_000)));
+
+    s.stepper
+        .step(&mut s.engine, at(3), [floored_split(SPX, 3, dec!(2))])
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(4), [bar(SPX, 4, dec!(100))])
+        .unwrap();
+}
+
+fn action(
+    instrument: usize,
+    secs: i64,
+    id: &str,
+    action: CorporateActionKind,
+) -> EngineEvent<DataKind> {
+    EngineEvent::CorporateAction {
+        id: id.into(),
+        instrument: InstrumentIndex::new(instrument),
+        kind: action,
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(secs),
+    }
+}
+
+fn split_by(ratio: Decimal) -> CorporateActionKind {
+    let ratio = SplitRatio::new(ratio).unwrap();
+    CorporateActionKind::StockSplit { ratio }
+}
+
+fn undo_of(id: &str) -> CorporateActionKind {
+    CorporateActionKind::UndoStockSplit { id: id.into() }
+}
+
+/// The venue and the engine agree after the undo: the whole position sells at the price it was
+/// bought at, on the scale before the split.
+#[test]
+fn a_split_undone_leaves_the_venue_and_the_engine_as_they_were() {
+    let mut s = session(0, holding_btc());
+    s.stepper
+        .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+        .unwrap();
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [action(BTC, 2, "wrong", split_by(dec!(10)))],
+        )
+        .unwrap();
+    assert_eq!(balance(&s.engine, "btc"), dec!(20));
+    assert_eq!(price(&s.engine, BTC), Some(dec!(10)));
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [action(BTC, 3, "undo", undo_of("wrong"))],
+        )
+        .unwrap();
+
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90)))
+    );
+    assert_eq!(balance(&s.engine, "btc"), dec!(2));
+    assert_eq!(price(&s.engine, BTC), Some(dec!(100)));
+    s.stepper
+        .step(&mut s.engine, at(4), [bar(BTC, 4, dec!(100))])
+        .unwrap();
+    s.engine.action(&order(BTC, Side::Sell, dec!(2), "close"));
+    s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(position(&s.engine, BTC), None);
+    assert_eq!(balance(&s.engine, "btc"), Decimal::ZERO);
+}
+
+/// A fill made before the split and still on its way at it reaches the engine before the split
+/// does, as the venue sends both, so the engine rescales it with the rest. With or without one, the
+/// engine learns of the split a leg after it.
+#[test]
+fn a_fill_on_its_way_at_a_split_is_rescaled_with_the_position() {
+    // Sent at 1, the buy is at the venue at 3 and seen at 5.
+    for split_at in [4, 8] {
+        let mut s = session(4000, holding_btc());
+        s.stepper
+            .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+            .unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(2), "buy"));
+        s.stepper.settle(&mut s.engine).unwrap();
+        let split = action(BTC, split_at, "split", split_by(dec!(2)));
+        s.stepper
+            .step(&mut s.engine, at(split_at), [split])
+            .unwrap();
+
+        // The venue's event is due two seconds after the split.
+        let next = split_at + 1;
+        s.stepper
+            .step(&mut s.engine, at(next), [bar(BTC, next, dec!(50))])
+            .unwrap();
+        let held = position(&s.engine, BTC).unwrap();
+        assert_eq!(held.1, dec!(4), "split at {split_at}");
+
+        let last = split_at + 10;
+        s.stepper
+            .step(&mut s.engine, at(last), [bar(BTC, last, dec!(50))])
+            .unwrap();
+        // 2 at 90 and 2 at 100, twice the shares at half the price.
+        assert_eq!(
+            position(&s.engine, BTC),
+            Some((Side::Buy, dec!(8), dec!(47.5))),
+            "split at {split_at}"
+        );
+        assert_eq!(balance(&s.engine, "btc"), dec!(8), "split at {split_at}");
+    }
+}
+
+/// An order the venue takes after the split is on the terms it was sent with there, so the engine
+/// does not rescale it: sent before the engine has the split, before the split and still on its way
+/// at it, or, with no latency, by a command at the split's own instant.
+#[test]
+fn an_order_the_venue_takes_after_a_split_is_not_rescaled() {
+    let buy = || limit_order(BTC, Side::Buy, dec!(1), dec!(40), "buy");
+    for (sent, latency_ms) in [("after", 4000), ("before", 4000), ("with", 0)] {
+        let mut s = session(latency_ms, holding_btc());
+        s.stepper
+            .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+            .unwrap();
+        if sent == "before" {
+            s.engine.action(&buy());
+        }
+        let mut at_split = vec![action(BTC, 4, "split", split_by(dec!(2)))];
+        if sent == "with" {
+            at_split.push(EngineEvent::Command(buy()));
+        }
+        s.stepper.step(&mut s.engine, at(4), at_split).unwrap();
+        s.stepper
+            .step(&mut s.engine, at(5), [bar(BTC, 5, dec!(50))])
+            .unwrap();
+        if sent == "after" {
+            s.engine.action(&buy());
+        }
+
+        s.stepper
+            .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(50))])
+            .unwrap();
+
+        assert_eq!(position(&s.engine, BTC).unwrap().1, dec!(4), "{sent}");
+        let state = s
+            .engine
+            .state
+            .instruments
+            .instrument_index(&InstrumentIndex(BTC));
+        let tracked = &state.orders.0[&ClientOrderId::new("buy")];
+        assert!(tracked.order.state.open_meta().is_some(), "{sent}");
+        assert_eq!(
+            (tracked.order.price, tracked.order.quantity),
+            (Some(dec!(40)), dec!(1)),
+            "{sent}"
+        );
+    }
+}
+
+/// The venue announces a split it is given again, and the engine, which has it from the first
+/// announcement, skips the second, though both were still on their way.
+#[test]
+fn a_split_given_twice_within_a_leg_is_applied_once_by_both() {
+    let mut s = session(4000, holding_btc());
+    s.stepper
+        .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+        .unwrap();
+    for secs in [4, 5] {
+        let split = action(BTC, secs, "split", split_by(dec!(2)));
+        let audits = s.stepper.step(&mut s.engine, at(secs), [split]).unwrap();
+        assert!(
+            events(&audits).is_empty(),
+            "nothing is shown from the source"
+        );
+    }
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(2), dec!(90)))
+    );
+
+    let audits = s
+        .stepper
+        .step(&mut s.engine, at(20), [bar(BTC, 20, dec!(50))])
+        .unwrap();
+
+    assert_eq!(
+        position(&s.engine, BTC),
+        Some((Side::Buy, dec!(4), dec!(45)))
+    );
+    assert_eq!(balance(&s.engine, "btc"), dec!(4));
+    let skipped = audits
+        .iter()
+        .filter_map(|audit| match audit {
+            EngineAudit::Process(process) => Some(process.outputs.iter()),
+            EngineAudit::FeedEnded => None,
+        })
+        .flatten()
+        .filter(|output| {
+            matches!(
+                output,
+                rustrade::engine::EngineOutput::CorporateActionAlreadyProcessed { .. }
+            )
+        })
+        .count();
+    assert_eq!(skipped, 1);
+}
+
+/// Bought and sold at the venue before the split, and still on their way to the engine at it. To
+/// both, the trades came before the split, so both can undo it, whenever that is.
+#[test]
+fn a_split_with_fills_on_their_way_can_be_undone_by_both() {
+    for undone_at in [5, 30] {
+        let mut s = session(4000, holding_btc());
+        s.stepper
+            .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+            .unwrap();
+        s.engine.action(&order(BTC, Side::Buy, dec!(2), "buy"));
+        s.engine.action(&order(BTC, Side::Sell, dec!(2), "sell"));
+        s.stepper.settle(&mut s.engine).unwrap();
+        let split = action(BTC, 4, "wrong", split_by(dec!(10)));
+        s.stepper.step(&mut s.engine, at(4), [split]).unwrap();
+
+        let undo = action(BTC, undone_at, "undo", undo_of("wrong"));
+        s.stepper
+            .step(&mut s.engine, at(undone_at), [undo])
+            .unwrap();
+        s.stepper
+            .step(&mut s.engine, at(40), [bar(BTC, 40, dec!(100))])
+            .unwrap();
+
+        let held = position(&s.engine, BTC).unwrap();
+        assert_eq!((held.0, held.1), (Side::Buy, dec!(2)), "{undone_at}");
+        assert_eq!(balance(&s.engine, "btc"), dec!(2), "{undone_at}");
+    }
+}
+
+/// A bar closing as the split takes effect reaches the engine after it, so the split did not
+/// restate it, and the undo must not scale it.
+#[test]
+fn an_undo_keeps_a_bar_that_reached_the_engine_after_the_split() {
+    let mut s = session(0, holding_btc());
+    s.stepper
+        .step(&mut s.engine, at(1), [bar(BTC, 1, dec!(100))])
+        .unwrap();
+    let wrong = action(BTC, 2, "wrong", split_by(dec!(10)));
+    s.stepper
+        .step(&mut s.engine, at(2), [wrong, bar(BTC, 2, dec!(100))])
+        .unwrap();
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [action(BTC, 3, "undo", undo_of("wrong"))],
+        )
+        .unwrap();
+
+    assert_eq!(price(&s.engine, BTC), Some(dec!(100)));
+    s.engine.action(&order(BTC, Side::Sell, dec!(2), "close"));
+    let audits = s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(sold_at(&audits), [dec!(100)]);
+}
+
+/// The price each fill in `audits` was made at.
+fn sold_at<Output>(audits: &[EngineAudit<EngineEvent<DataKind>, Output>]) -> Vec<Decimal> {
+    fills(events(audits)).iter().map(|fill| fill.2).collect()
+}
+
+/// The book is from before the split, and only a trade came since, so both sides price from the
+/// book again once the split is undone.
+#[test]
+fn an_undo_takes_back_a_book_only_a_trade_followed_on_both_sides() {
+    let item = |secs, kind| {
+        EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+            time_exchange: at(secs),
+            time_received: at(secs),
+            exchange: EXCHANGE,
+            instrument: InstrumentIndex::new(BTC),
+            kind,
+        }))
+    };
+    let book = OrderBookL1 {
+        last_update_time: at(1),
+        best_bid: Some(Level::new(dec!(99), dec!(50))),
+        best_ask: Some(Level::new(dec!(101), dec!(50))),
+    };
+    let trade = PublicTrade {
+        id: "since".into(),
+        price: dec!(102),
+        amount: dec!(5),
+        side: Some(Side::Buy),
+    };
+    let mut s = session(0, holding_btc());
+    for (secs, event) in [
+        (1, item(1, DataKind::OrderBookL1(book))),
+        (2, action(BTC, 2, "wrong", split_by(dec!(10)))),
+        (3, item(3, DataKind::Trade(trade))),
+        (4, action(BTC, 4, "undo", undo_of("wrong"))),
+    ] {
+        s.stepper.step(&mut s.engine, at(secs), [event]).unwrap();
+    }
+
+    assert_eq!(price(&s.engine, BTC), Some(dec!(100)));
+    s.engine.action(&order(BTC, Side::Sell, dec!(2), "close"));
+    let audits = s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(sold_at(&audits), [dec!(100)]);
+}
+
+/// Neither can put the split right once it has traded, and the run cannot go on as if it had.
+#[test]
+fn an_undo_after_a_trade_ends_the_session() {
+    let mut s = session(0, holding_btc());
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [action(BTC, 2, "wrong", split_by(dec!(10)))],
+        )
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(50))])
+        .unwrap();
+    s.engine.action(&order(BTC, Side::Sell, dec!(5), "sell"));
+    s.stepper.settle(&mut s.engine).unwrap();
+
+    let refused = s
+        .stepper
+        .step(
+            &mut s.engine,
+            at(4),
+            [action(BTC, 4, "undo", undo_of("wrong"))],
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            RustradeError::CorporateActionRefused {
+                refusal: CorporateActionRefusal::TradedSinceSplit,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+}
+
+/// The engine keeps applied ids by instrument, so the venue must too, or the second position could
+/// not be sold.
+#[test]
+fn one_id_used_for_the_splits_of_two_instruments_is_applied_to_both_by_both() {
+    let mut s = session(0, usdt(dec!(100_000)));
+    let bars = |secs, close| [bar(BTC, secs, close), bar(ETH, secs, close)];
+    s.stepper
+        .step(&mut s.engine, at(1), bars(1, dec!(100)))
+        .unwrap();
+    for (instrument, cid) in [(BTC, "btc"), (ETH, "eth")] {
+        s.engine
+            .action(&order(instrument, Side::Buy, dec!(10), cid));
+    }
+    s.stepper.settle(&mut s.engine).unwrap();
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(2),
+            [BTC, ETH].map(|instrument| action(instrument, 2, "split", split_by(dec!(2)))),
+        )
+        .unwrap();
+    s.stepper
+        .step(&mut s.engine, at(3), bars(3, dec!(50)))
+        .unwrap();
+
+    for (instrument, cid) in [(BTC, "sell-btc"), (ETH, "sell-eth")] {
+        s.engine
+            .action(&order(instrument, Side::Sell, dec!(20), cid));
+        s.stepper.settle(&mut s.engine).unwrap();
+        assert_eq!(position(&s.engine, instrument), None, "{cid}");
+    }
 }
 
 /// The client order ids of the orders the `Engine` tracks on `instrument`.

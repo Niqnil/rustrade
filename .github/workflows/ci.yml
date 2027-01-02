@@ -137,14 +137,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install mold linker
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-check"
 
@@ -193,7 +193,7 @@ jobs:
 
       # Build scripts and proc macros are linked, with `.cargo/config.toml`'s mold flag.
       - name: Install mold linker
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
@@ -213,7 +213,7 @@ jobs:
       - name: Show the toolchain
         run: rustc --version && cargo --version
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-msrv"
 
@@ -266,14 +266,14 @@ jobs:
           df -h /
 
       - name: Install mold linker
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-test"
 
@@ -323,14 +323,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install mold linker  # Required for proc-macro linking on cache miss
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-check"
 
@@ -348,14 +348,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install mold linker  # Required for proc-macro linking on cache miss
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-check"
 
@@ -522,7 +522,7 @@ jobs:
           df -h /
 
       - name: Install mold linker
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf  # v1
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
@@ -538,7 +538,7 @@ jobs:
       # rebuilds those: 84 crates for `rustrade-execution` and 95 for `rustrade`, measured locally.
       # `--test-workspace` would hit the cache in full, but then every mutant rebuilds and tests
       # every crate that depends on its own.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f  # v2
         with:
           shared-key: "rustrade-ci-test"
           save-if: false

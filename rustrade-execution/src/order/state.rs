@@ -129,7 +129,8 @@ impl ActiveOrderState {
     /// cancel's) and [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
     ///
     /// A cancel sent before the order's open was answered leaves that open in flight too, sent at
-    /// [`CancelInFlight::open_sent`].
+    /// [`CancelInFlight::open_sent`], and one sent before its amend was answered that amend, in
+    /// [`CancelInFlight::amend`].
     pub fn time_sent(&self) -> Option<Timestamp> {
         match self {
             Self::OpenInFlight(open) => Some(open.time_sent),
@@ -303,6 +304,28 @@ pub struct CancelInFlight {
     /// [`time_sent`](Self::time_sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_sent: Option<Timestamp>,
+    /// The order's amend, for a cancel sent before that amend was answered: kept so that its
+    /// answer is still applied, and so that a refused cancel returns the order to
+    /// [`AmendInFlight`] as it was.
+    ///
+    /// The engine sets it only with [`order`](Self::order) `Some`, since only a working order is
+    /// amended. `None` once the amend is answered, when no amend was in flight, and in state saved
+    /// before this field existed. A refused cancel then returns a working order to [`Open`], and an
+    /// amend's answer is ignored, unless it says that its refusal ended the order
+    /// ([`OrderError::AmendEndedOrder`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amend: Option<UnansweredAmend>,
+}
+
+/// An amend still unanswered when a cancel of its order was sent: see [`CancelInFlight::amend`].
+#[derive(
+    Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Constructor,
+)]
+pub struct UnansweredAmend {
+    /// What the amend changes, as [`AmendInFlight::patch`].
+    pub patch: AmendPatch,
+    /// When the amend was sent, as [`AmendInFlight::time_sent`].
+    pub time_sent: Timestamp,
 }
 
 /// An amend sent to the exchange that it has not yet answered.
@@ -840,19 +863,46 @@ mod tests {
         });
         let read: CancelInFlight = serde_json::from_value(saved.clone()).unwrap();
         let time_sent = Timestamp::from_second(1_700_000_000).unwrap();
-        assert_eq!(read, CancelInFlight::new(None, time_sent, None));
+        assert_eq!(read, CancelInFlight::new(None, time_sent, None, None));
         assert_eq!(serde_json::to_value(&read).unwrap(), saved);
 
         let kept = CancelInFlight::new(
             None,
             time_sent,
             Some(Timestamp::from_second(1_699_999_990).unwrap()),
+            None,
         );
         let written = serde_json::to_value(&kept).unwrap();
         assert_eq!(written["open_sent"], "2023-11-14T22:13:10Z");
         assert_eq!(
             serde_json::from_value::<CancelInFlight>(written).unwrap(),
             kept
+        );
+    }
+
+    /// A cancel sent behind an unanswered amend round-trips with it. One without it writes as
+    /// before (see the test above).
+    #[test]
+    fn a_cancel_behind_an_unanswered_amend_round_trips_with_it() {
+        let time_sent = Timestamp::from_second(1_700_000_000).unwrap();
+        let cancel = CancelInFlight::new(
+            Some(Open::new(
+                VenueOrderId::Assigned(OrderId::new("1")),
+                time_sent,
+                Decimal::ZERO,
+            )),
+            time_sent,
+            None,
+            Some(UnansweredAmend::new(
+                AmendPatch::default().with_quantity(Decimal::TEN),
+                Timestamp::from_second(1_699_999_990).unwrap(),
+            )),
+        );
+        let written = serde_json::to_value(&cancel).unwrap();
+        assert_eq!(written["amend"]["time_sent"], "2023-11-14T22:13:10Z");
+        assert_eq!(
+            serde_json::from_value::<CancelInFlight>(written).unwrap(),
+            cancel
         );
     }
 

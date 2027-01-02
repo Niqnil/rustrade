@@ -3,11 +3,15 @@ use crate::{
     balance::AssetBalance,
     borrow_capacity::BorrowCapacity,
     client::{BorrowCapacityClient, ExecutionClient, OptionExerciseClient, OrderStatusClient},
+    corporate_action::VenueCorporateAction,
     error::{
         ClientError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
         UnindexedClientError, UnindexedOrderError,
     },
-    exchange::mock::{CorporateActionResponse, request::MockExchangeRequest},
+    exchange::mock::{
+        CorporateActionResponse,
+        request::{MockExchangeRequest, OnApplied},
+    },
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
@@ -15,6 +19,7 @@ use crate::{
         BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
         QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
+    impact::MarketImpactConfig,
     margin::SpotMarginRegime,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
@@ -38,7 +43,6 @@ use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     calendar::{DailySession, SessionCalendar},
-    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::ExchangeId,
     instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange,
@@ -46,7 +50,6 @@ use rustrade_instrument::{
     },
 };
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -135,7 +138,9 @@ pub struct MockExecutionConfig {
     /// So does one sent in answer to a fill at that close, and an open that waits for the answer to
     /// a cancel sent at either moment, such as the `rustrade` crate's cancel-then-open group.
     ///
-    /// Set it longer for a sender that takes time of its own to decide. A grace of zero gives the
+    /// Set it longer for a sender that takes time of its own to decide, and on a live feed, which
+    /// delivers a bar some time after it ended: see
+    /// [`NextBarPrice::Open`](crate::fill::NextBarPrice::Open). A grace of zero gives the
     /// open only to an order there by the time the bar began. Without effect under any other
     /// [`market_order_timing`](Self::market_order_timing).
     ///
@@ -240,6 +245,15 @@ pub struct MockExecutionConfig {
     /// and combines with each.
     #[serde(default)]
     pub resting_queue: QueueModel,
+    /// What the mock exchange charges a taker for its size, and the most of recent volume it may
+    /// take, where the feed gives no size on offer: candles, or trades alone.
+    ///
+    /// Defaults to `None`: such a taker fills whole at one price, whatever its size. Set, it pays
+    /// for its share of the volume traded over a trailing window, and is rejected until the window
+    /// is full. It needs a driver that reports each bar's period and volume, or each trade's size.
+    /// See [`MarketImpactConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_impact: Option<MarketImpactConfig>,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -481,8 +495,9 @@ pub enum VenueOptionsPolicy {
 ///   estimating fill rates against other participants.
 /// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
 /// - On a feed of bars, an order sent on a bar's close reaches the venue after the next bar began,
-///   so that bar's low and high do not count for it if it rests: see
-///   [`RestingFill`]'s "Which bars count for an order".
+///   where that one begins at that close, as within a session or around the clock. So that bar's
+///   low and high do not count for it if it rests: see [`RestingFill`]'s "Which bars count for an
+///   order".
 /// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
 ///   with no delay; data replayed at the times it was recorded as received already carries the
 ///   recorder's delay, so adding to it would count that delay twice.
@@ -566,6 +581,7 @@ impl MockExecutionConfig {
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
+            market_impact: None,
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -701,6 +717,15 @@ impl MockExecutionConfig {
     pub fn with_resting_liquidity(self, resting_liquidity: RestingLiquidity) -> Self {
         Self {
             resting_liquidity,
+            ..self
+        }
+    }
+
+    /// This config with its [`market_impact`](Self::market_impact) set to `market_impact`.
+    #[must_use]
+    pub fn with_market_impact(self, market_impact: MarketImpactConfig) -> Self {
+        Self {
+            market_impact: Some(market_impact),
             ..self
         }
     }
@@ -1025,14 +1050,16 @@ impl SessionCalendarConfig {
 ///   is judged at its own instant, except one carrying a [`MarketBar`](crate::market::MarketBar):
 ///   a bar with a period is in the session if any length of its period is (so a minute bar ending
 ///   at the open is not), and one without is taken as in the session whatever its instant. An
-///   arriving order is judged at the venue's clock.
+///   arriving order is judged at the venue's clock, and one held for the next open trades on no
+///   observation from before it, such as a print of this session that is given after the close.
 /// - **An order arriving is refused or held**, as below. A held market order waits for the first
 ///   observation in a session that releases held orders: the first fresh one, or the next bar
 ///   under [`MarketOrderTiming::NextBar`], and fills at its price. A held limit order rests on the
 ///   book, and the first observation in a session that crosses it fills it at the order's own
-///   limit, as every resting order fills here, so a buy queued overnight gains nothing from an
-///   open below its limit. Neither fills at an opening auction's single price, which this venue
-///   does not model.
+///   limit, as every resting order fills here. The exception is a session whose first observation
+///   is a bar that opens through the limit, if the bar states its period, or is stamped in the
+///   session and is not the instrument's first: its open, the nearest this venue has to an opening
+///   auction's single price, fills the order.
 /// - **[`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) and
 ///   [`FillOrKill`](TimeInForce::FillOrKill) are refused**, since neither waits for the open.
 /// - **An amend of an order that arrived while closed is refused until its session opens**, as a
@@ -1462,10 +1489,10 @@ pub enum SplitAction {
     ///
     /// The limit price is divided by the ratio and rounded down to the instrument's tick size. The
     /// unfilled quantity is multiplied by the ratio and rounded down as the action's
-    /// [`SplitRoundingPolicy`] says, to a whole share under `Floor`, and then to the instrument's
-    /// quantity step. What has filled is multiplied by the ratio exactly. With no tick size or
-    /// step, the price or quantity is exact. An order whose price or unfilled quantity rounds to
-    /// zero is cancelled instead.
+    /// [`SplitRoundingPolicy`](rustrade_instrument::corporate_action::SplitRoundingPolicy) says, to
+    /// a whole share under `Floor`, and then to the instrument's quantity step. What has filled is
+    /// multiplied by the ratio exactly. With no tick size or step, the price or quantity is exact.
+    /// An order whose price or unfilled quantity rounds to zero is cancelled instead.
     Adjust,
 }
 
@@ -2043,13 +2070,13 @@ pub async fn request_checkpoint(
 }
 
 /// Asks the [`MockExchange`](crate::exchange::mock::MockExchange) that reads `request_tx` to apply
-/// the corporate action `id` of `kind` to `instrument`, rounding a share count it leaves
-/// fractional as `policy` says, with the request stamped `time_request`.
+/// `action`, with the request stamped `time_request`.
 ///
 /// The exchange applies it when the request reaches it, as
 /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::venue::SimulatedVenue::apply_corporate_action)
-/// says, sends what it caused on its account stream, and answers with what it did. It applies it
-/// whether or not this call is still awaited.
+/// says, sends it and what it caused on its account stream, and answers with what it did. It
+/// applies it whether or not this call is still awaited. `on_applied` is called as it applies it:
+/// see [`OnApplied`].
 ///
 /// # Errors
 /// [`ConnectivityError::ExchangeOffline`] for `mocked_exchange` when the exchange is not running:
@@ -2058,10 +2085,8 @@ pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
     time_request: Timestamp,
-    id: SmolStr,
-    instrument: InstrumentNameExchange,
-    kind: CorporateActionKind,
-    policy: SplitRoundingPolicy,
+    action: VenueCorporateAction<InstrumentNameExchange>,
+    on_applied: Option<OnApplied>,
 ) -> Result<CorporateActionResponse, UnindexedClientError> {
     let offline =
         || UnindexedClientError::Connectivity(ConnectivityError::ExchangeOffline(mocked_exchange));
@@ -2070,10 +2095,8 @@ pub async fn request_corporate_action(
         .send(MockExchangeRequest::corporate_action(
             time_request,
             response_tx,
-            id,
-            instrument,
-            kind,
-            policy,
+            action,
+            on_applied,
         ))
         .map_err(|_| offline())?;
     response_rx.await.map_err(|_| offline())

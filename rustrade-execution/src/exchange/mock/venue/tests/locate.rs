@@ -745,7 +745,8 @@ fn a_restored_venue_keeps_its_unused_locates() {
 fn a_split_ends_an_unused_locate() {
     let mut venue = locating_venue("2");
     let _ = short(&mut venue, "0.4");
-    let _ = venue.apply_corporate_action(
+    let _ = apply_action(
+        &mut venue,
         "split",
         &instrument_name(),
         &CorporateActionKind::StockSplit {

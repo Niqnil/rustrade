@@ -17,7 +17,7 @@ use rustrade::{
                 filter::InstrumentFilter,
             },
             order::in_flight_recorder::InFlightRequestRecorder,
-            position::{PositionId, PositionManager, TradeOutcome},
+            position::{PnlUnrealisedUpdate, PositionId, PositionManager, TradeOutcome},
             trading::TradingState,
         },
     },
@@ -52,6 +52,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     asset::AssetIndex,
+    corporate_action::{SplitRatio, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::InstrumentIndex,
@@ -59,7 +60,7 @@ use rustrade_instrument::{
 use rustrade_integration::Terminal;
 use smol_str::SmolStr;
 use std::{fs::File, io::BufReader, time::Duration};
-use tracing::debug;
+use tracing::{debug, warn};
 
 const FILE_PATH_SYSTEM_CONFIG: &str = "rustrade/examples/config/system_config.json";
 const RISK_FREE_RETURN: Decimal = dec!(0.05);
@@ -98,6 +99,44 @@ impl StrategyCustomInstrumentData {
         Self {
             tear: TearSheetGenerator::init(time_engine_start),
             position: PositionManager::default(),
+        }
+    }
+
+    /// Apply a stock split to this strategy's position, closing one it rounds down to nothing.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        price: Option<Decimal>,
+        effective_time: Timestamp,
+    ) {
+        let positions = &mut self.position.positions;
+        let Some(position) = positions.get_mut(&PositionId::NETTING) else {
+            return;
+        };
+        if let Err(error) = position.apply_split(ratio, policy, price) {
+            warn!(?error, "split not applied to a strategy's position");
+            return;
+        }
+        if position.quantity_abs.is_zero()
+            && let Some(position) = positions.swap_remove(&PositionId::NETTING)
+        {
+            let mut exited = position.into_exited(None);
+            exited.time_exit = exited.time_exit.max(effective_time);
+            self.tear.update_from_position(&exited);
+        }
+    }
+
+    /// Take back what a split changed, from this strategy as it was `before`, now that the split is
+    /// undone. Nothing has traded since, or the engine would have refused, so it is all put back.
+    fn undo_split(&mut self, before: Self, price: Option<Decimal>) {
+        *self = before;
+        if let Some(price) = price {
+            for position in self.position.positions.values_mut() {
+                if position.update_pnl_unrealised(price) == PnlUnrealisedUpdate::Overflowed {
+                    warn!(%price, "unrealised PnL overflowed at the price an undone split left");
+                }
+            }
         }
     }
 
@@ -294,6 +333,36 @@ impl InstrumentDataState for MultiStrategyCustomInstrumentData {
 
     fn price(&self) -> Option<Decimal> {
         self.market_data.price()
+    }
+
+    /// Restates the market data, then each strategy's own position at the restated price, as the
+    /// engine does with the account's. Under `SplitRoundingPolicy::Floor` each position is rounded
+    /// by itself, so the strategies' shares can then add up to something other than the account's.
+    fn apply_split(
+        &mut self,
+        ratio: SplitRatio,
+        policy: SplitRoundingPolicy,
+        effective_time: Timestamp,
+    ) {
+        self.market_data.apply_split(ratio, policy, effective_time);
+        let price = self.market_data.price();
+        for strategy in [&mut self.strategy_a, &mut self.strategy_b] {
+            strategy.apply_split(ratio, policy, price, effective_time);
+        }
+    }
+
+    fn undo_split(&mut self, before: Option<Self>, ratio: SplitRatio, effective_time: Timestamp) {
+        let Some(before) = before else {
+            // This example never restores an engine from a checkpoint. A state that does would
+            // scale the positions it was restored with back by `ratio` here.
+            warn!("no state from before the split: the strategies' positions stay as they are");
+            return self.market_data.undo_split(None, ratio, effective_time);
+        };
+        self.market_data
+            .undo_split(Some(before.market_data), ratio, effective_time);
+        let price = self.market_data.price();
+        self.strategy_a.undo_split(before.strategy_a, price);
+        self.strategy_b.undo_split(before.strategy_b, price);
     }
 }
 

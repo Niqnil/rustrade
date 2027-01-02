@@ -20,10 +20,6 @@
 // documentation-bearing alias bounds kept intentionally. Denying these adds churn without improving
 // the API.
 #![allow(clippy::type_complexity, clippy::too_many_arguments, type_alias_bounds)]
-// Clippy 1.99 checks each field's span rather than the whole expression's, so the
-// `Self { field: field }` that `derive_more::Constructor` expands to is reported at our own
-// field declarations. Remove once rust-lang/rust-clippy#17525 is fixed in a stable release.
-#![allow(clippy::redundant_field_names)]
 
 //! # rustrade-execution
 //! Stream private account data from trading venues and execute orders, live or simulated.
@@ -108,6 +104,8 @@ pub use cash_flow::{
     CashFlow, CashFlowId, CashFlowKind, CashFlowPeriod, CashFlowsRead, InterestTiming,
 };
 pub mod client;
+/// A corporate action a venue reports on the account stream.
+pub mod corporate_action;
 pub mod error;
 pub mod exchange;
 pub mod exercise;
@@ -137,6 +135,8 @@ pub use holding_cost::{
     FundingModel, HeldPosition, HoldingCharge, HoldingCostModel, HolidayCalendar, RateSeries,
     RateSeriesUnsorted, SettlementCalendar, WeekendsOnly,
 };
+pub mod impact;
+pub use impact::{MarketImpactConfig, MarketImpactConfigError};
 pub mod indexer;
 pub mod map;
 pub mod margin;
@@ -438,6 +438,16 @@ pub enum AccountEventKind<ExchangeKey, AssetKey, InstrumentKey> {
     /// The engine cancels what is left of the order, and reports what it did; see
     /// [`OrderDeadline`](order::deadline::OrderDeadline).
     OrderDeadline(order::deadline::OrderDeadline<ExchangeKey, InstrumentKey>),
+
+    /// The venue applied a corporate action, such as a stock split, to an instrument.
+    ///
+    /// Sent only by a simulated venue, as it applies the action: after the fills and order reports
+    /// from before it, and before those of the orders it cancelled or adjusted for it. The
+    /// `rustrade` engine applies the action to its own state from this event, so each report is
+    /// taken on the scale it was made on. No live client sends one. See [`VenueCorporateAction`].
+    ///
+    /// [`VenueCorporateAction`]: corporate_action::VenueCorporateAction
+    CorporateAction(corporate_action::VenueCorporateAction<InstrumentKey>),
 }
 
 impl<ExchangeKey, AssetKey, InstrumentKey> AccountEvent<ExchangeKey, AssetKey, InstrumentKey>

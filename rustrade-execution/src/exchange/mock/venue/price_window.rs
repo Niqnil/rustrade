@@ -82,6 +82,40 @@ impl PriceWindow {
         })
     }
 
+    /// Takes back a split of `ratio` that [`rescaled`](Self::rescaled) `before` to what this
+    /// window started from, keeping what was recorded since, which no split restated.
+    ///
+    /// `before` can hold instants the window has forgotten since: the next
+    /// [`record`](Self::record) forgets them again, and no reading reaches back to them.
+    pub(super) fn undo_split(&mut self, before: Self, ratio: Decimal) {
+        let Some(split) = before.rescaled(ratio) else {
+            unreachable!("the plan of the split found that every price fits");
+        };
+        // A price ends both queues when it is recorded, so this is the last instant of either.
+        let Some(last) = before.lows.back().map(|(at, _)| *at) else {
+            return;
+        };
+        // Only at that instant can a price be from either side of the split.
+        let since = |entry: &(Timestamp, Decimal), split: &VecDeque<(Timestamp, Decimal)>| {
+            entry.0 > last || entry.0 == last && !split.contains(entry)
+        };
+        let mut undone = before;
+        for entry in self.lows.iter().filter(|entry| since(entry, &split.lows)) {
+            while undone.lows.back().is_some_and(|(_, low)| *low >= entry.1) {
+                undone.lows.pop_back();
+            }
+            undone.lows.push_back(*entry);
+        }
+        for entry in self.highs.iter().filter(|entry| since(entry, &split.highs)) {
+            let highs = &mut undone.highs;
+            while highs.back().is_some_and(|(_, high)| *high <= entry.1) {
+                highs.pop_back();
+            }
+            highs.push_back(*entry);
+        }
+        *self = undone;
+    }
+
     /// The lowest price recorded at or after `since`, or `None` if none was.
     pub(super) fn low(&self, since: Timestamp) -> Option<Decimal> {
         first_since(&self.lows, since)
@@ -117,6 +151,52 @@ mod tests {
 
     fn d(value: &str) -> Decimal {
         Decimal::from_str(value).unwrap()
+    }
+
+    /// On the split's scale, 9 is below the 50 recorded since and hides nothing, but the high of 11
+    /// is dropped for 50. Undone, 110 is the high again.
+    #[test]
+    fn an_undone_split_gives_back_a_price_a_later_one_replaced() {
+        let mut before = PriceWindow::default();
+        before.record(at(10), d("90"), d("110"), at(0));
+        let mut window = before.rescaled(d("10")).unwrap();
+        window.record(at(20), d("50"), d("50"), at(0));
+        assert_eq!(window.high(at(0)), Some(d("50")));
+
+        window.undo_split(before.clone(), d("10"));
+
+        assert_eq!(window.high(at(0)), Some(d("110")));
+        assert_eq!(window.high(at(11)), Some(d("50")));
+        assert_eq!(window.low(at(0)), Some(d("50")));
+        assert_eq!(window.lows.len(), 1, "90 is no low once 50 follows it");
+
+        let mut nothing_since = before.rescaled(d("10")).unwrap();
+        nothing_since.undo_split(before.clone(), d("10"));
+        assert_eq!(nothing_since, before);
+
+        // At the split's own instant, what was recorded after it is told from what it restated.
+        let mut same_instant = before.rescaled(d("10")).unwrap();
+        same_instant.record(at(10), d("95"), d("105"), at(0));
+        same_instant.undo_split(before.clone(), d("10"));
+        assert_eq!(same_instant.low(at(0)), Some(d("90")));
+        assert_eq!(same_instant.high(at(0)), Some(d("110")));
+        assert_eq!(same_instant.lows, [(at(10), d("90")), (at(10), d("95"))]);
+        assert_eq!(same_instant.highs, [(at(10), d("110")), (at(10), d("105"))]);
+
+        let mut from_nothing = PriceWindow::default();
+        from_nothing.record(at(20), d("95"), d("105"), at(0));
+        let recorded = from_nothing.clone();
+        from_nothing.undo_split(PriceWindow::default(), d("10"));
+        assert_eq!(from_nothing, recorded);
+
+        // The other way about: a higher price since ends the old high.
+        let mut higher = before.rescaled(d("10")).unwrap();
+        higher.record(at(20), d("120"), d("120"), at(0));
+        higher.undo_split(before, d("10"));
+        assert_eq!(higher.low(at(0)), Some(d("90")));
+        assert_eq!(higher.low(at(11)), Some(d("120")));
+        assert_eq!(higher.high(at(0)), Some(d("120")));
+        assert_eq!(higher.highs.len(), 1);
     }
 
     #[test]

@@ -24,9 +24,73 @@ use rust_decimal::Decimal;
 use rustrade_execution::order::{
     OrderKind, TrailingOffsetType,
     amend::AmendPatch,
-    state::{ActiveOrderState, AmendInFlight, CancelInFlight, Open},
+    id::ClientOrderId,
+    state::{ActiveOrderState, AmendInFlight, CancelInFlight, Open, UnansweredAmend},
 };
 use rustrade_instrument::corporate_action::SplitRatio;
+use serde::{Deserialize, Serialize};
+
+/// Where the engine hears of a split, or of its undoing, from. It decides what becomes of an open
+/// or an amend the venue has not answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitSource {
+    /// An [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction). Nothing says
+    /// whether the venue took an unanswered request before the split, so each is rescaled, as a
+    /// venue that had it then adjusts it with the rest.
+    Injected,
+    /// The venue's own account stream. The venue sends its reports of what it took before the
+    /// split ahead of the split, and those of what the split did to its orders after it. So it
+    /// took an unanswered request after the split, on the terms sent, which are kept; or it took
+    /// it before, its answer is late on another path, and it restates or ends the order next.
+    Venue,
+}
+
+/// Which way a split takes an order's sizes and prices.
+///
+/// Undone by dividing by the ratio, not by multiplying by its inverse, which rounds.
+#[derive(Debug, Clone, Copy)]
+enum Scale {
+    /// Across the split, to the new scale.
+    Split(Decimal),
+    /// Back across it, to the old one.
+    Undo(Decimal),
+}
+
+impl SplitSource {
+    /// Whether an order in `state` is rescaled.
+    fn rescales(self, state: &ActiveOrderState) -> bool {
+        match self {
+            Self::Injected => true,
+            // `None` while the venue has not reported the order open, a cancel of it included.
+            Self::Venue => state.open_meta().is_some(),
+        }
+    }
+}
+
+impl Scale {
+    fn size(self, size: Decimal) -> Option<Decimal> {
+        match self {
+            Self::Split(ratio) => size.checked_mul(ratio),
+            Self::Undo(ratio) => size.checked_div(ratio),
+        }
+    }
+
+    fn price(self, price: Decimal) -> Option<Decimal> {
+        match self {
+            Self::Split(ratio) => price.checked_div(ratio),
+            Self::Undo(ratio) => price.checked_mul(ratio),
+        }
+    }
+}
+
+/// A tracked order as it was before a split, for the split to be undone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct OrderBeforeSplit {
+    cid: ClientOrderId,
+    terms: OrderTerms,
+    /// What had filled, or `None` for an order the venue had not yet reported open.
+    filled_quantity: Option<Decimal>,
+}
 
 /// The tracked orders of one instrument, rescaled for a split but not yet written back: built by
 /// [`Orders::prepare_split`], written by [`Orders::commit_split`].
@@ -40,17 +104,87 @@ where
     ExchangeKey: Clone,
     InstrumentKey: Clone,
 {
-    /// Every tracked order rescaled for a split of `ratio`, mutating nothing.
+    /// The tracked orders a split of `ratio` rescales, rescaled, mutating nothing: every one, but
+    /// for an open request unanswered at a split heard of from the venue. See [`SplitSource`].
     ///
     /// # Errors
     /// [`SplitError::Overflow`] when a rescaled value does not fit a [`Decimal`].
     pub(crate) fn prepare_split(
         &self,
         ratio: SplitRatio,
+        source: SplitSource,
     ) -> Result<PreparedOrdersSplit<ExchangeKey, InstrumentKey>, SplitError> {
         self.0
             .values()
-            .map(|tracked| tracked.split(ratio.get()).ok_or(SplitError::Overflow))
+            .filter(|tracked| source.rescales(&tracked.order.state))
+            .map(|tracked| {
+                tracked
+                    .split(Scale::Split(ratio.get()), source)
+                    .ok_or(SplitError::Overflow)
+            })
+            .collect::<Result<_, _>>()
+            .map(PreparedOrdersSplit)
+    }
+
+    /// Every tracked order a split heard of from `source` rescales, as it is now, by client order
+    /// id: what [`prepare_split_undo`](Self::prepare_split_undo) puts back.
+    pub(crate) fn before_split(&self, source: SplitSource) -> Vec<OrderBeforeSplit> {
+        let mut orders = self
+            .0
+            .iter()
+            .filter(|(_, tracked)| source.rescales(&tracked.order.state))
+            .map(|(cid, tracked)| OrderBeforeSplit {
+                cid: cid.clone(),
+                terms: OrderTerms::of(&tracked.order),
+                filled_quantity: tracked
+                    .order
+                    .state
+                    .open_meta()
+                    .map(|open| open.filled_quantity),
+            })
+            .collect::<Vec<_>>();
+        // The map has no order, and two states that hold the same orders must compare equal.
+        orders.sort_unstable_by(|a, b| a.cid.cmp(&b.cid));
+        orders
+    }
+
+    /// The tracked orders a split of `ratio` rescaled, put back on the scale before it, mutating
+    /// nothing. `before` holds each order the split rescaled, as it was before.
+    ///
+    /// The values of an amend still unanswered are divided back, so they can differ in the last
+    /// decimal place from what was sent. They are kept if the undo is heard of from the venue: see
+    /// [`SplitSource`].
+    ///
+    /// Only an order the venue has not reported since is put back. A report since states the
+    /// venue's own word on the order, and an order sent since was never rescaled.
+    ///
+    /// # Errors
+    /// [`SplitError::Overflow`] when a rescaled value does not fit a [`Decimal`].
+    pub(crate) fn prepare_split_undo(
+        &self,
+        ratio: SplitRatio,
+        before: &[OrderBeforeSplit],
+        source: SplitSource,
+    ) -> Result<PreparedOrdersSplit<ExchangeKey, InstrumentKey>, SplitError> {
+        before
+            .iter()
+            .filter_map(|before| {
+                let tracked = self.0.get(&before.cid)?;
+                tracked.split_unreported().then_some((tracked, before))
+            })
+            .map(|(tracked, before)| {
+                let mut undone = tracked
+                    .split(Scale::Undo(ratio.get()), source)
+                    .ok_or(SplitError::Overflow)?;
+                // As they were, rather than as dividing back gives them.
+                before.terms.apply_to(&mut undone.order);
+                if let (Some(open), Some(filled)) =
+                    (undone.order.state.open_meta_mut(), before.filled_quantity)
+                {
+                    open.filled_quantity = filled;
+                }
+                Ok(undone)
+            })
             .collect::<Result<_, _>>()
             .map(PreparedOrdersSplit)
     }
@@ -90,12 +224,12 @@ where
     ExchangeKey: Clone,
     InstrumentKey: Clone,
 {
-    /// This order rescaled for a split of `ratio`, marked to take the venue's next report of it,
-    /// with no term stated yet. `None` when a value overflows.
-    fn split(&self, ratio: Decimal) -> Option<Self> {
+    /// This order rescaled as `scale` says, marked to take the venue's next report of it, with no
+    /// term stated yet. `None` when a value overflows.
+    fn split(&self, scale: Scale, source: SplitSource) -> Option<Self> {
         let mut order = self.order.clone();
-        split_terms(OrderTerms::of(&order), ratio)?.apply_to(&mut order);
-        order.state = split_state(&order.state, ratio)?;
+        split_terms(OrderTerms::of(&order), scale)?.apply_to(&mut order);
+        order.state = split_state(&order.state, scale, source)?;
         Some(Self {
             order,
             // The venue stated the terms held before the split, on the old scale: none of them
@@ -107,59 +241,55 @@ where
     }
 }
 
-/// `terms` rescaled for a split of `ratio`, or `None` when a value overflows.
-fn split_terms(terms: OrderTerms, ratio: Decimal) -> Option<OrderTerms> {
+/// `terms` rescaled as `scale` says, or `None` when a value overflows.
+fn split_terms(terms: OrderTerms, scale: Scale) -> Option<OrderTerms> {
     Some(OrderTerms {
-        price: split_price(terms.price, ratio)?,
-        quantity: terms.quantity.checked_mul(ratio)?,
-        kind: split_kind(terms.kind, ratio)?,
+        price: split_price(terms.price, scale)?,
+        quantity: scale.size(terms.quantity)?,
+        kind: split_kind(terms.kind, scale)?,
         time_in_force: terms.time_in_force,
     })
 }
 
-/// `price` ÷ `ratio`, `Some(None)` for no price, `None` on overflow.
-fn split_price(price: Option<Decimal>, ratio: Decimal) -> Option<Option<Decimal>> {
+/// `price` rescaled as `scale` says, `Some(None)` for no price, `None` on overflow.
+fn split_price(price: Option<Decimal>, scale: Scale) -> Option<Option<Decimal>> {
     match price {
-        Some(price) => price.checked_div(ratio).map(Some),
+        Some(price) => scale.price(price).map(Some),
         None => Some(None),
     }
 }
 
 /// A trailing offset rescaled: an absolute one is a price; a proportion is unchanged.
-fn split_offset(
-    offset: Decimal,
-    offset_type: TrailingOffsetType,
-    ratio: Decimal,
-) -> Option<Decimal> {
+fn split_offset(offset: Decimal, offset_type: TrailingOffsetType, scale: Scale) -> Option<Decimal> {
     match offset_type {
-        TrailingOffsetType::Absolute => offset.checked_div(ratio),
+        TrailingOffsetType::Absolute => scale.price(offset),
         TrailingOffsetType::Percentage | TrailingOffsetType::BasisPoints => Some(offset),
     }
 }
 
-fn split_kind(kind: OrderKind, ratio: Decimal) -> Option<OrderKind> {
+fn split_kind(kind: OrderKind, scale: Scale) -> Option<OrderKind> {
     Some(match kind {
         OrderKind::Market | OrderKind::Limit => kind,
         OrderKind::Stop { trigger_price } => OrderKind::Stop {
-            trigger_price: trigger_price.checked_div(ratio)?,
+            trigger_price: scale.price(trigger_price)?,
         },
         OrderKind::StopLimit { trigger_price } => OrderKind::StopLimit {
-            trigger_price: trigger_price.checked_div(ratio)?,
+            trigger_price: scale.price(trigger_price)?,
         },
         OrderKind::TakeProfit { trigger_price } => OrderKind::TakeProfit {
-            trigger_price: trigger_price.checked_div(ratio)?,
+            trigger_price: scale.price(trigger_price)?,
         },
         OrderKind::TakeProfitLimit { trigger_price } => OrderKind::TakeProfitLimit {
-            trigger_price: trigger_price.checked_div(ratio)?,
+            trigger_price: scale.price(trigger_price)?,
         },
         OrderKind::TrailingStop {
             offset,
             offset_type,
             activation_price,
         } => OrderKind::TrailingStop {
-            offset: split_offset(offset, offset_type, ratio)?,
+            offset: split_offset(offset, offset_type, scale)?,
             offset_type,
-            activation_price: split_price(activation_price, ratio)?,
+            activation_price: split_price(activation_price, scale)?,
         },
         OrderKind::TrailingStopLimit {
             offset,
@@ -167,26 +297,26 @@ fn split_kind(kind: OrderKind, ratio: Decimal) -> Option<OrderKind> {
             stop_price,
             limit_offset,
         } => OrderKind::TrailingStopLimit {
-            offset: split_offset(offset, offset_type, ratio)?,
+            offset: split_offset(offset, offset_type, scale)?,
             offset_type,
-            stop_price: stop_price.checked_div(ratio)?,
-            limit_offset: limit_offset.checked_div(ratio)?,
+            stop_price: scale.price(stop_price)?,
+            limit_offset: scale.price(limit_offset)?,
         },
         OrderKind::TrailingStopFixedLimit {
             offset,
             offset_type,
             activation_price,
         } => OrderKind::TrailingStopFixedLimit {
-            offset: split_offset(offset, offset_type, ratio)?,
+            offset: split_offset(offset, offset_type, scale)?,
             offset_type,
-            activation_price: split_price(activation_price, ratio)?,
+            activation_price: split_price(activation_price, scale)?,
         },
         OrderKind::ConditionalUnresolved {
             family,
             trigger_price,
         } => OrderKind::ConditionalUnresolved {
             family,
-            trigger_price: split_price(trigger_price, ratio)?,
+            trigger_price: split_price(trigger_price, scale)?,
         },
         // `OrderKind` is `#[non_exhaustive]` in another crate. A kind added there carrying a
         // price must gain an arm here; until then it keeps its terms, and the venue's next report
@@ -202,32 +332,47 @@ fn split_kind(kind: OrderKind, ratio: Decimal) -> Option<OrderKind> {
     })
 }
 
-/// `state` with every quantity it carries rescaled for a split of `ratio`, `None` on overflow.
-fn split_state(state: &ActiveOrderState, ratio: Decimal) -> Option<ActiveOrderState> {
+/// `state` with every quantity it carries rescaled as `scale` says, `None` on overflow.
+fn split_state(
+    state: &ActiveOrderState,
+    scale: Scale,
+    source: SplitSource,
+) -> Option<ActiveOrderState> {
+    let split_patch = |patch| match source {
+        SplitSource::Injected => split_patch(patch, scale),
+        SplitSource::Venue => Some(patch),
+    };
     Some(match state {
         ActiveOrderState::OpenInFlight(in_flight) => ActiveOrderState::OpenInFlight(*in_flight),
-        ActiveOrderState::Open(open) => ActiveOrderState::Open(split_open(open, ratio)?),
+        ActiveOrderState::Open(open) => ActiveOrderState::Open(split_open(open, scale)?),
         ActiveOrderState::CancelInFlight(cancel) => {
             ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: match &cancel.order {
-                    Some(open) => Some(split_open(open, ratio)?),
+                    Some(open) => Some(split_open(open, scale)?),
                     None => None,
                 },
                 time_sent: cancel.time_sent,
                 open_sent: cancel.open_sent,
+                amend: match cancel.amend {
+                    Some(amend) => Some(UnansweredAmend {
+                        patch: split_patch(amend.patch)?,
+                        time_sent: amend.time_sent,
+                    }),
+                    None => None,
+                },
             })
         }
         ActiveOrderState::AmendInFlight(amend) => ActiveOrderState::AmendInFlight(AmendInFlight {
-            order: split_open(&amend.order, ratio)?,
-            patch: split_patch(amend.patch, ratio)?,
+            order: split_open(&amend.order, scale)?,
+            patch: split_patch(amend.patch)?,
             time_sent: amend.time_sent,
         }),
     })
 }
 
-fn split_open(open: &Open, ratio: Decimal) -> Option<Open> {
+fn split_open(open: &Open, scale: Scale) -> Option<Open> {
     Some(Open {
-        filled_quantity: open.filled_quantity.checked_mul(ratio)?,
+        filled_quantity: scale.size(open.filled_quantity)?,
         ..open.clone()
     })
 }
@@ -237,13 +382,13 @@ fn split_open(open: &Open, ratio: Decimal) -> Option<Open> {
 ///
 /// `AmendPatch` is `#[non_exhaustive]` in another crate, so its fields are rescaled in place. A
 /// field added there carrying a quantity or a price must be rescaled here too.
-fn split_patch(mut patch: AmendPatch, ratio: Decimal) -> Option<AmendPatch> {
-    patch.price = split_price(patch.price, ratio)?;
+fn split_patch(mut patch: AmendPatch, scale: Scale) -> Option<AmendPatch> {
+    patch.price = split_price(patch.price, scale)?;
     patch.quantity = match patch.quantity {
-        Some(quantity) => Some(quantity.checked_mul(ratio)?),
+        Some(quantity) => Some(scale.size(quantity)?),
         None => None,
     };
-    patch.trigger_price = split_price(patch.trigger_price, ratio)?;
+    patch.trigger_price = split_price(patch.trigger_price, scale)?;
     Some(patch)
 }
 
@@ -427,13 +572,13 @@ mod tests {
         ];
         for (kind, expected) in cases {
             assert_eq!(
-                split_terms(terms(Some(dec!(40)), dec!(3), kind), ratio),
+                split_terms(terms(Some(dec!(40)), dec!(3), kind), Scale::Split(ratio)),
                 Some(terms(Some(dec!(10)), dec!(12), expected)),
                 "{kind:?}"
             );
         }
         assert_eq!(
-            split_terms(terms(None, dec!(3), OrderKind::Market), ratio),
+            split_terms(terms(None, dec!(3), OrderKind::Market), Scale::Split(ratio)),
             Some(terms(None, dec!(12), OrderKind::Market))
         );
     }
@@ -457,10 +602,12 @@ mod tests {
                     Some(open(dec!(3))),
                     TIME,
                     None,
+                    None,
                 )),
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open(dec!(6))),
                     TIME,
+                    None,
                     None,
                 )),
             ),
@@ -469,11 +616,33 @@ mod tests {
                     None,
                     TIME,
                     Some(Timestamp::MIN),
+                    None,
                 )),
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     None,
                     TIME,
                     Some(Timestamp::MIN),
+                    None,
+                )),
+            ),
+            (
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(3))),
+                    TIME,
+                    None,
+                    Some(UnansweredAmend::new(
+                        AmendPatch::default().with_quantity(dec!(7)),
+                        Timestamp::MIN,
+                    )),
+                )),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(6))),
+                    TIME,
+                    None,
+                    Some(UnansweredAmend::new(
+                        AmendPatch::default().with_quantity(dec!(14)),
+                        Timestamp::MIN,
+                    )),
                 )),
             ),
             (
@@ -508,8 +677,69 @@ mod tests {
             ),
         ];
         for (state, expected) in cases {
-            assert_eq!(split_state(&state, ratio), Some(expected), "{state:?}");
+            assert_eq!(
+                split_state(&state, Scale::Split(ratio), SplitSource::Injected),
+                Some(expected),
+                "{state:?}"
+            );
         }
+    }
+
+    /// At a split heard of from the venue, what the venue has not answered yet is left as sent: an
+    /// order not yet open, a cancel of one included, and the values of an amend.
+    #[test]
+    fn a_split_the_venue_announces_keeps_what_is_unanswered_as_sent() {
+        let ratio = SplitRatio::new(dec!(2)).expect("positive");
+        let patch = AmendPatch::default().with_price(dec!(10));
+        let amending =
+            |filled| ActiveOrderState::AmendInFlight(AmendInFlight::new(open(filled), patch, TIME));
+        let in_state = |state| {
+            let mut orders = orders(Some(dec!(40)), dec!(3));
+            for tracked in orders.0.values_mut() {
+                tracked.order.state = ActiveOrderState::clone(&state);
+            }
+            orders
+        };
+        let open_sent = OpenInFlight::new(TIME);
+        let unopened = [
+            ActiveOrderState::OpenInFlight(open_sent),
+            ActiveOrderState::CancelInFlight(CancelInFlight {
+                order: None,
+                time_sent: TIME,
+                open_sent: Some(TIME),
+                amend: None,
+            }),
+        ];
+
+        for state in unopened {
+            let mut orders = in_state(state);
+            let before = orders.clone();
+            assert!(orders.before_split(SplitSource::Venue).is_empty());
+            assert_eq!(orders.before_split(SplitSource::Injected).len(), 1);
+            let prepared = orders
+                .prepare_split(ratio, SplitSource::Venue)
+                .expect("fits");
+            assert!(orders.commit_split(prepared).is_empty());
+            assert_eq!(orders, before);
+        }
+
+        let mut orders = in_state(amending(dec!(1)));
+        let recorded = orders.before_split(SplitSource::Venue);
+        let prepared = orders
+            .prepare_split(ratio, SplitSource::Venue)
+            .expect("fits");
+        orders.commit_split(prepared);
+        let held = |orders: &Orders<ExchangeId, u64>| {
+            let order = &orders.0.values().next().expect("one").order;
+            (order.price, order.quantity, order.state.clone())
+        };
+        assert_eq!(held(&orders), (Some(dec!(20)), dec!(6), amending(dec!(2))));
+
+        let undone = orders
+            .prepare_split_undo(ratio, &recorded, SplitSource::Venue)
+            .expect("fits");
+        orders.commit_split(undone);
+        assert_eq!(held(&orders), (Some(dec!(40)), dec!(3), amending(dec!(1))));
     }
 
     /// A rescale that overflows refuses the split and leaves the orders as they were.
@@ -525,7 +755,7 @@ mod tests {
         ] {
             let before = orders.clone();
             assert!(matches!(
-                orders.prepare_split(ratio),
+                orders.prepare_split(ratio, SplitSource::Injected),
                 Err(SplitError::Overflow)
             ));
             assert_eq!(orders, before);

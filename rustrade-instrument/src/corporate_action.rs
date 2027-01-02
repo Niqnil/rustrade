@@ -6,6 +6,7 @@ use jiff::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 mod split_history;
 pub use split_history::{SplitHistory, SplitHistoryError};
@@ -117,7 +118,7 @@ impl<'de> Deserialize<'de> for SplitRatio {
 /// account context, and no resolved timestamp: a data source emitting a split knows the ratio,
 /// not how a particular broker will round fractional shares or when a particular engine should
 /// stamp the adjustment. Those concerns live with the consumer (see [`SplitRoundingPolicy`] and
-/// the `effective_time` resolved via [`split_effective_instant`]).
+/// the `effective_time` resolved via [`split_event_instant`]).
 ///
 /// `#[non_exhaustive]`: further corporate actions (dividends, spin-offs, symbol changes, …) can
 /// be added without breaking downstream exhaustive matches.
@@ -140,6 +141,22 @@ pub enum CorporateActionKind {
         /// `split_to / split_from`, as a validated [`SplitRatio`] (always `> 0`). See the variant
         /// docs for the forward/reverse convention.
         ratio: SplitRatio,
+    },
+    /// Undoes a stock split that was applied by mistake: one that never took place, or one given
+    /// the wrong ratio. To correct a ratio, undo the split, then apply the right one under an id of
+    /// its own.
+    ///
+    /// Not a market fact, as a venue announces no such thing, but a correction to one. It names
+    /// the split by the id it was applied under, so whoever applied it puts back exactly what that
+    /// split changed, the options on the equity included. A second split of `1 / ratio` does not:
+    /// it leaves the options as they are, being no whole-number forward split, and rounds.
+    ///
+    /// Whoever applied the split decides when it can still be undone: see
+    /// `EngineEvent::CorporateAction` in `rustrade`, and `SimulatedVenue::apply_corporate_action`
+    /// in `rustrade-execution`.
+    UndoStockSplit {
+        /// The id the split was applied under.
+        id: SmolStr,
     },
 }
 
@@ -205,8 +222,9 @@ impl CorporateActionKind {
     /// - `Some(`[`NonStandard`](SplitAdjustmentKind::NonStandard)`)` — every reverse split, every
     ///   *fractional* forward split, and the `ratio == 1` no-op, none of which the engine can adjust
     ///   in place;
-    /// - `None` — this action is **not a split** and so has no split classification (a future
-    ///   dividend, spin-off, …).
+    /// - `None` — this action is **not a split** and so has no split classification: an
+    ///   [`UndoStockSplit`](Self::UndoStockSplit), which names a split without its ratio, or a
+    ///   future dividend, spin-off, ….
     ///
     /// A `StockSplit`'s `ratio` is **standard** iff it is a whole number strictly greater than one
     /// (`ratio > 1 && ratio.fract() == 0`). A non-positive `ratio` cannot occur: the field is a
@@ -229,6 +247,7 @@ impl CorporateActionKind {
                     SplitAdjustmentKind::NonStandard
                 })
             }
+            Self::UndoStockSplit { .. } => None,
         }
     }
 }
@@ -246,7 +265,7 @@ impl CorporateActionKind {
 ///
 /// `#[non_exhaustive]`: a future broker rounding mode (e.g. net-then-round across lots) can be
 /// added without breaking downstream exhaustive matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum SplitRoundingPolicy {
     /// Whole-share brokers: round the scaled share count toward zero to a whole share. The
@@ -305,13 +324,11 @@ pub enum SplitAdjustmentKind {
 ///
 /// # Why midnight UTC
 ///
-/// This is a convenience default tuned for **US equities**, where corporate actions take effect
-/// at the start of the effective session. Midnight UTC falls in the overnight gap after the prior
-/// session's close and before the effective session's open, so when the resulting instant is used
-/// as a merge-sort key against intraday market events, the adjustment lands exactly where a broker
-/// applies it — after the previous day's trading, before the effective day's first print. This
-/// avoids look-ahead (the split is not applied to prior-session events) without skipping into the
-/// effective session's data.
+/// This is a convenience default tuned for **US equities**, where corporate actions take effect at
+/// the start of the effective session. Midnight UTC falls in the overnight gap after the prior
+/// session's close and before the effective session's open, so it divides the two sessions' data by
+/// when a bar opens: a daily bar, or an intraday one of the regular session, that opens before it
+/// is on the old scale, and one that opens at it or later is on the new.
 ///
 /// # When to override
 ///
@@ -319,11 +336,57 @@ pub enum SplitAdjustmentKind {
 /// a different resolution. Callers owning that context should construct the [`Timestamp`]
 /// themselves rather than relying on this default.
 ///
-/// This instant doubles as the **sort key** when interleaving a corporate-action event into a
-/// time-ordered backtest replay stream.
+/// The same goes for intraday data that carries US extended hours. After-hours trading ends at
+/// 20:00 New York time, which is 01:00 UTC in winter, so the last hour of it is at the old scale
+/// but opens at this instant or later. Take 20:00 New York time on the day before instead.
+///
+/// # Not for an engine event
+///
+/// A daily bar commonly closes at midnight UTC, and an event injected into a backtest goes ahead of
+/// a market event at the same instant. A split injected at this instant is therefore applied before
+/// the previous day's bar, which then puts the old price on the split position. Stamp an engine
+/// event with [`split_event_instant`]. This instant suits comparing with bars keyed by their open,
+/// as [`SplitHistory`] does.
 pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
     Offset::UTC
         .to_timestamp(date.to_datetime(Time::midnight()))
+        .ok()
+}
+
+/// The instant to stamp an engine's split event with, for a **US equity** split effective on
+/// `date`: **08:00 UTC** on that date.
+///
+/// `None` if that instant is outside [`Timestamp`]'s range: only for dates at its very ends.
+///
+/// # Why 08:00 UTC
+///
+/// It lies between the last trade at the old scale and the first at the new one, all year:
+/// - after-hours trading ends at 20:00 New York time, which is 00:00 UTC in summer and 01:00 in
+///   winter, and a daily bar that ends with its calendar day closes at 00:00 UTC, or at 04:00 or
+///   05:00 where the day is New York's;
+/// - pre-market trading opens at 04:00 New York time, 08:00 UTC in summer and 09:00 in winter.
+///
+/// So a backtest that merges the event with market data by time shows the engine the previous day's
+/// last bar and prints, then the split, then the effective day's first print.
+///
+/// # When to override
+///
+/// Construct the [`Timestamp`] yourself where that gap does not hold: for a feed with overnight
+/// trading (20:00 to 04:00 New York), which is already at the new scale, or for another market.
+/// Choose an instant after every observation at the old scale, including the end of its last bar,
+/// and no later than the first at the new one.
+///
+/// It does not hold either for daily bars that close 24 hours after their day's first trade. If the
+/// day before `date` traded, its bar closes on `date` itself, at the time of that first trade:
+/// 08:00 UTC at the earliest. With such bars alone, midnight UTC at the end of `date` serves: it is
+/// after that bar, and before the one for `date`, which closes a day later.
+///
+/// Weekly and monthly bars that close a week or a month after their first trade can close on `date`
+/// or later still. Stamp the split after the last one that opened before `date` has closed, and
+/// before the next one closes.
+pub fn split_event_instant(date: Date) -> Option<Timestamp> {
+    Offset::UTC
+        .to_timestamp(date.to_datetime(Time::constant(8, 0, 0, 0)))
         .ok()
 }
 
@@ -339,7 +402,7 @@ pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
 /// know the account/broker) and **no resolved `effective_time` instant**. `effective_date` is the
 /// calendar date the action takes effect (the market fact; `None` if the source omits it);
 /// resolving it to the [`Timestamp`] the engine stamps is the caller's job via
-/// [`split_effective_instant`].
+/// [`split_event_instant`].
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Constructor, Deserialize, Serialize,
 )]
@@ -360,7 +423,7 @@ pub struct CorporateAction<K> {
     /// The corporate-action market fact (e.g. a stock-split ratio).
     pub kind: CorporateActionKind,
     /// The calendar date the action takes effect, if the source supplies one. Resolve it to the
-    /// engine's stamping instant with [`split_effective_instant`].
+    /// engine's stamping instant with [`split_event_instant`].
     pub effective_date: Option<Date>,
 }
 
@@ -380,6 +443,30 @@ mod tests {
         assert!(split_effective_instant(Date::MAX.yesterday().unwrap()).is_some());
     }
 
+    /// After the last after-hours trade and the previous day's bar, and no later than the first
+    /// pre-market trade, on both sides of the clock change.
+    #[test]
+    fn split_event_instant_is_between_the_old_scale_and_the_new() {
+        for (date, after_hours_end, pre_market_open) in [
+            (
+                jiff::civil::date(2026, 1, 15),
+                "2026-01-14T20:00:00-05:00",
+                "2026-01-15T04:00:00-05:00",
+            ),
+            (
+                jiff::civil::date(2026, 7, 15),
+                "2026-07-14T20:00:00-04:00",
+                "2026-07-15T04:00:00-04:00",
+            ),
+        ] {
+            let instant = split_event_instant(date).unwrap();
+            assert!(instant > after_hours_end.parse().unwrap(), "{date}");
+            assert!(instant > split_effective_instant(date).unwrap(), "{date}");
+            assert!(instant <= pre_market_open.parse().unwrap(), "{date}");
+        }
+        assert_eq!(split_event_instant(Date::MAX), None);
+    }
+
     #[test]
     fn floor_rounds_shares_toward_zero_and_fractional_keeps_them() {
         use std::str::FromStr;
@@ -397,6 +484,18 @@ mod tests {
                 d(shares)
             );
         }
+    }
+
+    #[test]
+    fn an_undone_split_has_no_split_kind_and_keeps_its_id_on_the_wire() {
+        let undo = CorporateActionKind::UndoStockSplit { id: "xyz".into() };
+        assert_eq!(undo.split_kind(), None);
+        let json = serde_json::to_string(&undo).unwrap();
+        assert_eq!(json, r#"{"UndoStockSplit":{"id":"xyz"}}"#);
+        assert_eq!(
+            serde_json::from_str::<CorporateActionKind>(&json).unwrap(),
+            undo
+        );
     }
 
     /// Build a `StockSplit` from a raw ratio for assertions (panics on a non-positive ratio, which

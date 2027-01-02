@@ -1236,7 +1236,8 @@ fn a_split_that_adjusts_an_order_with_a_known_queue_leaves_it_judged_by_the_fill
     let split = CorporateActionKind::StockSplit {
         ratio: SplitRatio::new(d("2")).unwrap(),
     };
-    let outcome = venue.apply_corporate_action(
+    let outcome = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &split,

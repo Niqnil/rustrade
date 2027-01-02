@@ -219,9 +219,9 @@ fn a_bar_of_another_timeframe_does_not_move_where_a_bar_began() {
 }
 
 /// A venue restored with an order held has seen no bar, so nothing says when the first one began if
-/// it states no period, and the order is not late for it, even with a calendar.
+/// it states no period, and an order there by its end is not late for it, even with a calendar.
 #[test]
-fn no_restored_order_is_late_for_a_first_bar_that_states_no_period() {
+fn a_restored_order_there_by_the_end_of_a_first_bar_with_no_period_is_on_time() {
     for (period, price) in [(None, "101"), (Some(MINUTE), "110")] {
         let config = config().with_sessions(new_york_hours());
         let mut original = SimulatedVenue::new_market_driven(&config, spot_instruments());

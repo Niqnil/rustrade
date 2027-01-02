@@ -1,4 +1,4 @@
-use crate::statistic::summary::TradingSummary;
+use crate::{error::RustradeError, recording::Recording, statistic::summary::TradingSummary};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use std::time::Duration;
@@ -30,6 +30,27 @@ impl<Interval> MultiBacktestSummary<Interval> {
     }
 }
 
+/// What each run of [`run_backtests_parallel`](super::run_backtests_parallel) gave.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParallelBacktestSummary<Interval> {
+    /// Total execution time for all backtests.
+    pub duration: Duration,
+    /// One entry for each configuration, in the order they were given.
+    pub runs: Vec<ParallelRun<Interval>>,
+}
+
+/// One run of [`run_backtests_parallel`](super::run_backtests_parallel).
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ParallelRun<Interval> {
+    /// The [`BacktestArgsDynamic::id`](super::BacktestArgsDynamic::id) of its configuration, which
+    /// names a failed run too.
+    pub id: SmolStr,
+    /// Its summary, or why it has none.
+    pub result: Result<BacktestSummary<Interval>, RustradeError>,
+}
+
 /// Full result of a single [`backtest`](super::backtest) run: the aggregate [`BacktestSummary`]
 /// **and** the terminal engine state.
 ///
@@ -52,7 +73,10 @@ pub struct BacktestResult<Interval, State> {
 }
 
 /// Single backtest `TradingSummary` and associated metadata.
+///
+/// `#[non_exhaustive]`, so a field can be added without breaking a caller.
 #[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct BacktestSummary<Interval> {
     /// [`BacktestArgsDynamic`](super::BacktestArgsDynamic) unique identifier that was input for the backtest.
     pub id: SmolStr,
@@ -60,4 +84,8 @@ pub struct BacktestSummary<Interval> {
     pub risk_free_return: Decimal,
     /// Performance metrics and statistics from the backtest simulated trading.
     pub trading_summary: TradingSummary<Interval>,
+    /// What the run did over time, when
+    /// [`BacktestArgsConstant::with_recording`](super::BacktestArgsConstant::with_recording) asked
+    /// for it.
+    pub recording: Option<Recording>,
 }

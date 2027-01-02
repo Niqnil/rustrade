@@ -7,6 +7,301 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-02
+
+### Added
+
+- **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
+  stamp an `EngineEvent::CorporateAction` with, 08:00 UTC on a US split's effective date. Use it in
+  place of `split_effective_instant` (midnight UTC), at which a daily bar commonly closes. A backtest
+  applied the split before the previous day's bar, whose old price then marked the split position,
+  so after a 10-for-1 split a strategy selling on that bar sold ten times what it had held, at the
+  old price. Daily bars that close 24 hours after their day's first trade, as London Strategic
+  Edge's do, need a later instant: its rustdoc says which. `split_effective_instant` is unchanged,
+  for bars keyed by their open, as `SplitHistory` compares.
+- **A run can be recorded** (`rustrade`, #1389), simulated, paper or live: its fills, closed
+  positions, cash flows and balances, and its PnL over time with open positions included, which a
+  summary's closed positions leave out. The PnL is per instrument and per quote asset, sampled at
+  every instant it changes or thinned to an interval that keeps its high, low and worst drawdown,
+  with a sample at each fill if asked. `Recording::max_drawdown` gives the drawdown as an amount
+  and as a fraction of the capital. A `Recording` is plain data that serialises, and a run that does
+  not ask for one is unchanged. It holds prices, so check a data provider's terms before sharing
+  one.
+  - **Simulated:** `BacktestArgsConstant::with_recording` asks a backtest for one, returned in
+    `BacktestSummary::recording`, for each run of a sweep too. A `SimStepper` loop hands each call's
+    audits to a `Recorder`, and a `SimRunner` driven directly takes a `RecordingEngine` in the
+    `Engine`'s place.
+  - **Live and paper:** `SystemBuild::with_recording` has a `System` hand one back when it is shut
+    down. A loop of your own hands each call's audits to a `Recorder`.
+    `Recording::marks` says when a market or account stream was down, when a client gave up
+    recovering fills, and when the venue's position differed from the engine's. A wall clock set
+    back loses no drawdown.
+  - **As it happens:** `SystemBuild::with_recording_sink`, `RecordingEngine::with_sink` and
+    `Recorder::with_sink` hand each `Record` to a `RecordSink` of yours, so that a run cut short
+    keeps what it recorded. `Recording::from_records` makes the recording of them again, in any
+    order, and says how many are missing. A record states its run's id and its place in it.
+  - **Breaking:** `BacktestSummary` gains the field `recording` and is now `#[non_exhaustive]`, so
+    it can no longer be built outside the crate, nor matched without `..`.
+- **`run_backtests_parallel`** (`rustrade`, #1391) runs a sweep's backtests on several cores,
+  which `run_backtests` does not: over data in memory its runs go one after another. Each run has
+  a thread of its own, and at most `max_at_once` go at a time, or as many as there are cores when
+  `None`. Each has its own result in `ParallelBacktestSummary::runs`, in the order the
+  configurations were given, so a run that fails or panics leaves the others going, where
+  `run_backtests` fails as a whole. Dropping the future stops the sweep, runs over data in memory
+  included. It needs the market data, the venue feed, the auxiliary events, the summary interval
+  and the engine's state to be `Sync`. Each run reads a streamed source for itself, so runs at
+  once multiply its files and requests.
+- **`rustrade-chart`, a new crate that draws a recorded run** (#1389) as one interactive HTML file:
+  candles with the run's fills on them, volume, position, PnL and drawdown, for each instrument and
+  in total, picked from a selector. `Chart::new(&recording).with_candles(..).to_html()` returns the
+  file's content. `Chart::with_indicator` adds any series of the caller's own, over the price or in a
+  panel. The file works offline and makes no network request. It holds every candle given: a view
+  above 250,000 bars is an error unless `Chart::with_max_bars` raises the limit. Anyone who has the
+  file can read the candles and fill prices out of it, so check a data provider's terms before
+  sharing one. It embeds TradingView's Lightweight Charts™ (Apache-2.0).
+  - **It shows where a live or paper run may be wrong** (#1456), in the page and in images: shading
+    where market data or an account stream was down or fills may be missing, and a marker where the
+    position differed from the venue's. Without it an outage would look like a quiet market.
+- **Images of a recorded run** (`rustrade-chart`, #1389). `Chart::to_svg(view, &options)` draws one
+  instrument, or a quote asset's total, as an SVG image, and `Chart::to_png` as a PNG with the new
+  `png` feature, which adds `resvg`. `ImageOptions` sets the size, the theme and the time range. With
+  more bars than fit, neighbours are merged keeping their highs and lows, and the image says so. A
+  PNG needs a font for text installed on the machine, whichever it is, and is an error without one.
+- **A large simulated order can pay for its size on candles, or on trades alone**
+  (`rustrade-execution`, #1453). Such data shows no size on offer, so a simulated venue fills a
+  market order, or a limit order that takes, whole at one price: an order for a thousand times what
+  a bar traded gets the price of an order for one unit. `MockExecutionConfig::market_impact`, off by
+  default, takes a `MarketImpactConfig`. The order then pays `0.5 × volatility × √share`, averaged
+  over what it takes, where its share is of the volume traded over the last day of trading time. 1%
+  of that volume at a volatility of 2% costs 0.067%. It fills no more than the share given, and the
+  rest ends or rests as where a book shows too little. Splitting an order does not make it cheaper.
+  The window, the 0.5 and the power are settable.
+  - **An order that takes is rejected until the window is full,** with the reason. A day of trading
+    time is about 3.7 regular sessions of US stocks. A venue restored from a snapshot takes up the
+    window where it was. A night or a weekend fills none of it, and the price's move across one
+    counts towards the volatility.
+  - **To trade from the first instant, give the venue what traded before it:**
+    `SimVenueOptions::with_market_history` takes a `MarketHistory` of past bars or trades, in a
+    backtest, a `SimStepper` and paper trading alike. It fills the window and nothing else. A bar
+    that ended after the start, or a trade at it or later, is refused, and trading the history
+    shares with the first live bars or trades counts once. A driver of its own calls
+    `SimulatedVenue::with_market_history`. **Breaking** only if you build a `SimVenue` or take one
+    apart yourself: it gains the field `market_history`.
+  - It needs each bar's period and volume, or each trade's size, in the unit orders are sized in.
+    Where the feed gives a book's size, that still decides the fill, at no impact.
+  - Liquidations pay it, and are not held to the largest share.
+- **A split applied by mistake can be undone** (`rustrade`, `rustrade-instrument`,
+  `rustrade-execution`, #1419), with the new `CorporateActionKind::UndoStockSplit`, which names
+  the split by its id. The advice until now, a second split of `1 / ratio`, left the options the
+  first had adjusted as they were, so the right split adjusted them twice: after a wrong 10-for-1
+  and the right 2-for-1, an option struck at 100 ended at 5, not 50. The engine and a simulated
+  venue now record what a split changes and put it back: positions, strikes, balances, and the
+  orders or market from before it. Either refuses once the equity or an option on it has traded
+  since, as such a fill is on the market's own scale: see `EngineEvent::CorporateAction`. A
+  backtest whose venue refuses ends with an error. `EngineOutput::SplitUndone` reports an undone
+  split. `SplitHistory::from_actions` refuses an action that undoes one.
+  - **Breaking:** `InstrumentDataState` has a new required method,
+    `undo_split(before, ratio, effective_time)`, and `VenueMarketUpdate` one of the same name, which
+    also takes the state. `before` is the state as it was just before the split, which the engine
+    and the venue's feed keep until the next split or the undo. To migrate, take from `before` each
+    value nothing has replaced since the split, and keep the rest. For `InstrumentDataState` it is
+    an `Option`, `None` in an engine restored from a checkpoint since the split: the state then
+    keeps what it observed since, and scales back what it was itself restored with (#1436). A state
+    that wraps `DefaultInstrumentMarketData` or `OptionInstrumentMarketData` delegates to it. One
+    whose `apply_split` does nothing leaves the method empty. `VenueMarketUpdate::State` must now be
+    `Clone`.
+
+### Changed
+
+- **`quick-xml` 0.42 → 0.43** (`rustrade-data`, `ibkr` feature). Its errors now name only the kind of
+  failure and keep the detail in their cause, so the IBKR Flex parsers write the causes into
+  `IbkrFlexError::Parse`: "ill-formed XML: expected `</a>`, but `</b>` was found". The message is
+  still token-scrubbed and bounded to 1 KiB. 0.43 also refuses some invalid XML that 0.42 read, such
+  as a namespace prefix declared twice on one element.
+- **The Binance clients no longer offer P-256 as a key exchange** (`rustrade-execution`, `binance`
+  feature, #1438). Binance's production spot WebSocket API, which speaks only TLS 1.2, chose it
+  whenever it was offered, and now chooses P-384. The other Binance hosts keep the post-quantum
+  exchange. Refused at the handshake from now on: a host or proxy that supports P-256 but none of
+  `X25519MLKEM768`, X25519 and P-384, and one that speaks only TLS 1.2 and presents an ECDSA P-256
+  certificate. To connect to one, give the client a TLS configuration that offers P-256, through
+  `with_network`. Two connections still offer it: `BinanceMargin`'s account stream, which uses the
+  workspace's own WebSocket TLS, and binance-sdk's own TLS, which the clients fall back to where no
+  CA certificate can be read.
+- **Breaking: a split restates the market an instrument's state holds** (`rustrade`,
+  `rustrade-data`, #1392). After a stock split the engine marked the position at the last price from
+  before it, so a 10-for-1 split showed an unrealised profit of about nine times the position's
+  value. It lasted until the next price, or, where the state held an L1 book, until the next book,
+  however many trades came first. `InstrumentDataState` has a new required method,
+  `apply_split(ratio, policy, effective_time)`, which the engine calls on the split instrument and on
+  each option it adjusts, before it marks their positions. `DefaultInstrumentMarketData` divides the
+  prices it holds from before `effective_time` by the ratio and multiplies the sizes, and
+  `OptionInstrumentMarketData` does so for the greeks too. A price from `effective_time` or later is
+  left alone, so a split that arrives late marks right too. A position's unrealised PnL now stays as
+  it was at a split, until the next price, and the price a fee is valued at and the market an order
+  request carries are restated with it. A price from before the split that arrives after it is still
+  held as it came.
+  To migrate: a custom state that wraps one of these two delegates to it. One that keeps prices
+  itself divides those from before `effective_time`, for which `Candle::after_split`,
+  `OrderBookL1::after_split` and `OptionGreeks::after_split` are new. One that keeps none leaves the
+  method empty. `Engine::process_corporate_action` takes the `effective_time`, and
+  `Position::apply_split` expects its `last_price` on the post-split scale.
+- **Breaking: a backtest's venue restates its market at a split, as the engine does** (`rustrade`,
+  #1418). `VenueMarketUpdate` has a new required method, `apply_split(state, ratio, effective_time)`,
+  which `SimRunner` and `SimStepper` call on the split equity and on each option the split adjusts.
+  Before, the first event of an option after a split handed the venue its old market back, so an
+  order filled at the old price while the engine held the new one. The equity's market was dropped
+  instead, and the venue then priced from the first new event alone where the engine still held a
+  restated book. To migrate: a custom kind divides the prices its state holds from before
+  `effective_time` by the ratio and multiplies the sizes, as for `InstrumentDataState::apply_split`.
+- **Breaking: a paper venue's market is restated at a split too** (`rustrade`, `rustrade-execution`,
+  #1418). `PaperVenue::apply_corporate_action` takes the split's `effective_time`, and as the venue
+  applies the split, the `PaperMarketFeed::tap` feeding it restates the market it holds from before
+  then, for the equity and for each option the split adjusts. Before, the next market event gave the
+  venue its old market back: with a book of 99 / 101 held, a buy after a 10-for-1 split filled at
+  100. To migrate, pass the first instant the instrument trades at the new scale, and give venues
+  sharing a feed the split under one `id`. `request_corporate_action` and
+  `MockExchangeRequest::corporate_action` take an optional `OnApplied` hook, called as the venue
+  applies the action. A market event taken in at the very moment the venue books the split is
+  skipped, with a warning, as its price may be the old one.
+- **Breaking: a backtest ends with an error if a simulated venue refuses a split the engine would
+  apply** (`rustrade`, #1423). The engine applied it alone, and the run went on with two share
+  counts: after a 1-for-10 reverse split of 10 shares with a call held, the engine held 1 share and
+  the venue still 10. `backtest`, `SimRunner` and `SimStepper` now report the new
+  `RustradeError::CorporateActionRefused`, with the venue, the instrument, the action and the
+  `CorporateActionRefusal`, before the engine is shown the split. A split both refuse, such as one
+  of an option, still changes nothing and the run goes on. To migrate, settle what the
+  `CorporateActionRefusal` names before such a split: often, close the options on the equity, or
+  cancel an order that holds it. Add an arm to an exhaustive `match` on `RustradeError`.
+- **Breaking: a simulated venue tells the engine of a split on its account stream** (`rustrade`,
+  `rustrade-execution`, #1434), as the new `AccountEventKind::CorporateAction`, after the fills and
+  order reports from before the split and ahead of those it causes. The engine applies the split
+  from there. It used to learn of it by another path, which nothing kept in order with the venue's
+  reports:
+  - In paper trading under `SplitAction::Adjust`, an order the venue had adjusted was rescaled a
+    second time: a buy of 10 at 95 was held as 40 at 23.75 after a 2-for-1 split, where the venue
+    had 20 at 47.50.
+  - In a backtest with latency, a fill from before a split that reached the engine after it was
+    booked on the old scale: with 2 shares held and 18 bought just before a 2-for-1 split, the
+    engine held 22 and the venue 40.
+  - To migrate in paper trading, call `PaperVenue::apply_corporate_action` alone, and stop giving
+    the engine an `EngineEvent::CorporateAction` too. After a reconnect of the account stream that
+    may have lost a split, make the same call again.
+  - A backtest still takes the split in its source. Its engine is now shown the venue's event in
+    place of the source's, one `from_venue` leg later, so audits hold that one. An auxiliary event
+    at the split's own instant reaches the engine before the split. A split with fills still on
+    their way can now be undone, where the run ended with an error.
+  - `SimulatedVenue::apply_corporate_action`, `request_corporate_action` and
+    `MockExchangeRequest::corporate_action` take the action as the new `VenueCorporateAction`, and
+    `MockExchangeRequestKind::CorporateAction` holds it as `action`, in place of `id`, `instrument`,
+    `kind` and `policy`, beside the new `on_applied`. A caller driving a venue itself passes its
+    events on to the engine, in place of its own split.
+  - An order or amend the venue takes after the split is on the terms it was sent with there, so
+    the engine no longer rescales one still unanswered when it applies a venue's split.
+  - Code that hands account events to `Engine::update_from_account_stream` itself gets this one back
+    as `UpdateFromAccountOutput::CorporateAction`, and passes it to the new
+    `Engine::process_venue_corporate_action`.
+- **`CorporateActionRefusal` is an `Error`** (`rustrade-execution`, #1423), with a message for each
+  reason. It also gains `Ord`, `Hash` and the serde impls.
+- **Breaking: `InstrumentState` has a new field, `last_split`** (`rustrade`, #1419), what the last
+  split changed. Code that builds or destructures one names it. A state saved before reads as having
+  none, so its splits cannot be undone.
+
+### Fixed
+
+- **An amend's answer is applied after a cancel sent behind it is refused** (`rustrade`,
+  `rustrade-execution`, #1397). The engine forgot an unanswered amend once a cancel followed it, so
+  when the venue refused the cancel and then made the amend, the order kept its old venue order id,
+  price and quantity. It now returns to awaiting the amend. Meanwhile, a fill on the amend's new
+  venue order id that names the client order id reaches the order's position, and the amend still
+  counts against its in-flight deadline.
+  - **Breaking:** `CancelInFlight` has a new field, `amend`, which holds the unanswered amend as an
+    `UnansweredAmend`, and which `CancelInFlight::new` takes last. State saved before it reads as
+    `None`.
+  - An amend's answer for an order cancelled with no amend unanswered is now ignored, as it is for
+    an open order.
+  - While the amend is unanswered, a report behind the cancel no longer changes the order's price
+    or quantity, as it does not without the cancel: the amend's answer settles them.
+- **A fill no order claims is booked, not lost, in `OmsMode::Hedging`** (`rustrade`, #1398). While
+  an order awaited its venue order id, a fill the engine could not place was held for it, and then
+  dropped by a later cancel's or amend's answer, or held for good. The position was wrong and no
+  counter said so. This took a late fill of an order that had ended with no `PositionId`, and any
+  fill of an order placed outside the engine.
+  - A late fill of an order that ended with no `PositionId` is booked as it arrives, under its order
+    id, and counted on `TearSheet::fills_routed_by_fallback` (it was `fills_unmatched` when no other
+    order awaited its id). The engine keeps the venue ids of the last 64 such orders of each
+    instrument, in the new `InstrumentState::retired_without_position`.
+  - Any other fill held is booked once no answer still to come can claim it, and counted. That can
+    be late when requests of an instrument overlap for long. One naming the client order id of a
+    working order with a `PositionId` waits for the report that names its venue order id, or for the
+    order to end. A fill on the venue order id of a held one is held with it, so the two are not split
+    over positions.
+  - A fill still held when its instrument expires is logged at ERROR and counted on
+    `TearSheet::fills_unallocated`.
+  - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
+    as JSON before it loads with none.
+- **An engine restored from a checkpoint taken after a split knows of the split** (`rustrade`,
+  #1436). The engine's half of an `EngineCheckpoint` held its positions alone. An option a 2-for-1
+  split had adjusted from 238 to 119 was at 238 again in the restored engine and at 119 in the
+  venue, the same split delivered again was applied a second time, and it could not be undone. The
+  checkpoint now holds, for each instrument, the ids applied, what the last split changed and an
+  option's current strike. `PaperOptions::with_checkpoint` in a `SystemBuilder` restores them.
+  - An older checkpoint still loads, without them. If it was taken after a split, see "After a
+    split" on `EngineCheckpoint`.
+  - **Breaking:** `EngineStateBuilder::restored_checkpoint(&checkpoint)` replaces
+    `restored_positions`, for code that builds the engine itself. It restores the whole of the
+    engine's half, so none of it is forgotten, and refuses a checkpoint of another format version
+    (`EngineStateBuildError::UnsupportedCheckpoint`).
+  - **Breaking:** `EngineCheckpoint` has a new field, `corporate_actions`, a list of the new
+    `CorporateActionsCheckpoint`, which `EngineCheckpoint::new` takes as its third argument: pass
+    what the new `EngineState::corporate_action_checkpoints` returns.
+- **One corporate action id used for two instruments is applied to both by a simulated venue**
+  (`rustrade-execution`, #1431), as by the engine. The venue took the second split for a repeat of
+  the first, so the engine held twice the shares the venue did and could not sell them. The
+  venue's snapshot now keeps the ids by instrument. Those in an older snapshot count as applied to
+  every instrument, and a release from before this one reads a new snapshot as holding none.
+- **A simulated venue dates a bar one way for every order waiting for it** (`rustrade-execution`,
+  #1411), as it did for held ones only. A bar's low and high fill a resting limit order only if the
+  bar began once the order was queued, and that was misjudged. **Results of some backtests change:**
+  - With a session calendar, a daily bar now counts for a limit order sent overnight, or sent on
+    the close before and delayed by the venue's latency. It was taken to begin at that close, so
+    such an order missed the whole next day but for its close. One that the day opens through fills
+    at the open. The same goes for any bar labelled from before its session, such as an hourly one
+    over a 09:30 open.
+  - A bar with no period no longer fills an order from a price that traded before it was sent, where
+    a tick came between the order and the bar. It begins where the last bar ended, whatever ticks
+    came since, so the first such bar's low and high count for no resting order.
+  - Nor does a correction of the last bar, observed at the same instant, for an order that arrived
+    partway through it. It begins where that bar did, not where it ended.
+
+  The historical clients and streams in `rustrade-data` state each candle's period.
+- **A paper venue dates the market by the feed's own stamps, not by when they arrive**
+  (`rustrade`, `rustrade-execution`, #1430). A bar delivered late was taken to have begun late too,
+  by the same delay. **Paper trading on bars fills less often, as a backtest does:**
+  - A bar's low and high no longer fill a limit order sent after the bar began. An order sent in
+    reaction to a bar comes just after the next one began, which so tests it on its close alone.
+  - A bar that ends at the open and arrives after it no longer fills an order that waits for the
+    session, nor counts as the session having been seen.
+  - An order sent after the close, and held for the next open, trades on nothing the market showed
+    before that open, however late it arrives. `RestingOrder::queued_until` is now set on a market
+    order held so, as on a limit order.
+  - Where resting fills are capped by volume, a bar no longer fills an order again from the volume
+    of the prints it holds, nor when a feed delivers its latest bar again, if that states a period.
+  - Under `NextBarPrice::Open`, a market order sent on a bar trades at the next one's close, where
+    the bar was delivered later than `next_bar_grace` allows for. The default grace covers latency
+    alone: set one that covers the delivery too. Of two bars stamped at one instant and delivered
+    apart, only the first is a next bar.
+
+  The new `MarketObservation::as_of` carries the instant, with `with_as_of` to set it. Code that
+  feeds a `SimulatedVenue` or a market-driven `MockExchange` itself should set it, and is dated by
+  the instant of each `apply_market` call if it does not. A backtest gives its events' own instants
+  already, so it changes only with events out of order, or where an order is sent after the close
+  and before the last bar of the session is stamped.
+- **A simulated venue refuses a split the engine refuses as ambiguous** (`rustrade-execution`,
+  #1421): one of an equity listed beside another on the same pair, where nothing says which of the
+  two the pair's options are written on. The venue applied it, so its balances, orders, option
+  strikes and prices were restated while the engine kept the old ones. It now answers with the new
+  `CorporateActionRefusal::AmbiguousSplitTarget`.
+
 ## [0.27.0] - 2026-12-29
 
 ### Added

@@ -31,7 +31,7 @@
 //!   1. assign a **unique `id`** per action (the sole idempotency key);
 //!   2. resolve the ticker to the engine's `InstrumentKey`;
 //!   3. supply the rounding [`SplitRoundingPolicy`] matching the broker (whole-share vs fractional);
-//!   4. resolve the effective date to an `effective_time` instant via [`split_effective_instant`].
+//!   4. resolve the effective date to an `effective_time` instant via [`split_event_instant`].
 //!
 //! The focus is the injection mechanics, not the position adjustment: this backtest opens no
 //! position before the split (the default strategy trades nothing), so the split is a structural
@@ -67,7 +67,7 @@ use rustrade::{
     },
     logging::init_logging,
     risk::DefaultRiskManager,
-    split_effective_instant,
+    split_event_instant,
     statistic::time::Daily,
     strategy::DefaultStrategy,
     system::{config::SystemConfig, feed::FeedTx},
@@ -115,7 +115,7 @@ async fn main() {
     let market_data = MarketDataInMemory::new(Arc::new(synthetic_trades(split_instrument)));
     // Seeds only `EngineState` metadata (the trading-summary start). The backtest's
     // `HistoricalClock` is seeded independently from `min(first market event, first aux event)` —
-    // here midnight UTC (the split instant), *before* this 22:00 value.
+    // here 08:00 UTC (the split instant), *before* this 22:00 value.
     let time_engine_start = ts("2025-03-24T22:00:00Z");
 
     let engine_state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
@@ -127,17 +127,17 @@ async fn main() {
 
     // Construct the corporate-action event. Obligations 1, 3, 4 are all visible here.
     let effective_date = date(2025, 3, 24);
-    // 4: resolve the effective *date* to the effective *instant*. Midnight UTC lands the adjustment
-    //    in the overnight gap, after the prior session and before the effective one — where a broker
-    //    applies it. The clock advances to this instant in backtest. Computed once: it is both the
+    // 4: resolve the effective *date* to the event's *instant*. 08:00 UTC lands the adjustment after
+    //    the prior day's last trade and daily bar, and before the effective day's first trade. The
+    //    clock advances to this instant in backtest. Computed once: it is both the
     //    event's `effective_time` and the merge-sort key (the same instant, so the split interleaves
     //    at the right point).
     let effective_time =
-        split_effective_instant(effective_date).expect("the date is within the supported range");
+        split_event_instant(effective_date).expect("the date is within the supported range");
     let split = Timed::new(
         EngineEvent::CorporateAction {
             // 1: a unique action id (the sole idempotency key). A same-day correction would be a
-            //    second event with a *different* id (a reversal followed by the corrected split).
+            //    second event with a *different* id (an `UndoStockSplit`, then the right split).
             id: "EXAMPLE-2025-03-24-split".into(),
             instrument: split_instrument,
             // A 2-for-1 forward split: `ratio = split_to / split_from = 2`. `SplitRatio` validates
@@ -208,7 +208,7 @@ fn live_injection_sketch(
         instrument,
         kind: CorporateActionKind::StockSplit { ratio },
         policy: SplitRoundingPolicy::Fractional,
-        effective_time: split_effective_instant(effective_date)
+        effective_time: split_event_instant(effective_date)
             .expect("the date is within the supported range"),
     };
 
@@ -254,7 +254,7 @@ fn standard_option_split_sketch(equity: InstrumentIndex, effective_date: Date) -
             ratio: SplitRatio::new(dec!(2)).expect("2 is a valid (positive) split ratio"),
         },
         policy: SplitRoundingPolicy::Fractional,
-        effective_time: split_effective_instant(effective_date)
+        effective_time: split_event_instant(effective_date)
             .expect("the date is within the supported range"),
     }
 }
@@ -292,7 +292,7 @@ fn non_standard_option_split_wrapper_sketch(
     effective_date: Date,
 ) -> Vec<Timed<EngineEvent>> {
     let effective_time =
-        split_effective_instant(effective_date).expect("the date is within the supported range");
+        split_event_instant(effective_date).expect("the date is within the supported range");
     vec![
         // 1: the non-standard split (a 1-for-2 reverse ⇒ `ratio = 0.5`, never standard). Targets the
         //    *equity*; the engine applies the equity split, records the `id`, and emits
@@ -321,7 +321,7 @@ fn non_standard_option_split_wrapper_sketch(
     ]
 }
 
-/// Four trades for `instrument` spanning 22:00–23:00; the midnight-UTC split sorts before all of
+/// Four trades for `instrument` spanning 22:00–23:00; the 08:00-UTC split sorts before all of
 /// them on the effective date, so the adjustment is applied before the day's first fill.
 fn synthetic_trades(
     instrument: InstrumentIndex,

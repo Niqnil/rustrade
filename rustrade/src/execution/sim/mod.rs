@@ -15,11 +15,15 @@ use crate::{
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
 use jiff::{SignedDuration, Timestamp};
+use market::{FoldSplit, FoldedSplits};
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
+    corporate_action::VenueCorporateAction,
     error::OrderError,
-    exchange::mock::{CorporateActionResponse, SimulatedVenue, VenueOutcome},
+    exchange::mock::{
+        CorporateActionRefusal, CorporateActionResponse, SimulatedVenue, VenueOutcome,
+    },
     indexer::AccountEventIndexer,
     market::MarketObservation,
     order::{
@@ -43,6 +47,7 @@ use rustrade_integration::{
     channel::UnboundedRx,
     collection::{FnvIndexMap, snapshot::Snapshot},
 };
+use smol_str::SmolStr;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, VecDeque},
@@ -55,6 +60,7 @@ use venue_feed::VenueFeedLog;
 
 /// Builds the execution half of a deterministic simulation.
 pub mod builder;
+mod history;
 pub mod market;
 /// One starting state for a simulated venue and the `Engine` trading on it.
 pub mod start;
@@ -63,6 +69,7 @@ pub mod stepper;
 mod venue_feed;
 
 pub use builder::{SimExecutionBuild, SimExecutionBuilder, SimVenueOptions};
+pub use history::MarketHistory;
 pub use market::VenueMarketUpdate;
 pub use start::{SimStart, SimStartError, StartBalance};
 pub use stepper::{SimEngine, SimStepError, SimStepper, StepAudit};
@@ -104,6 +111,30 @@ pub struct SimVenue {
     /// here, but setting it by hand changes only what that check expects, not what the venue
     /// holds: build from a [`SimStart`] instead.
     pub position_seeds: Option<Vec<PositionSeed>>,
+    /// What traded before the session, which [`venue`](Self::venue) has yet to count: see
+    /// [`SimVenueOptions::market_history`]. [`SimRunner::new`] and [`SimStepper::new`] have it
+    /// counted, as they know when the session starts, and leave `None` here.
+    pub market_history: Option<MarketHistory>,
+}
+
+/// `venues`, each having counted its [`market_history`](SimVenue::market_history), if it has one,
+/// as what traded before a session that starts at `start`, or why one cannot.
+pub(crate) fn with_histories_counted(
+    venues: FnvIndexMap<ExchangeIndex, SimVenue>,
+    start: Timestamp,
+) -> Result<FnvIndexMap<ExchangeIndex, SimVenue>, String> {
+    venues
+        .into_iter()
+        .map(|(index, mut slot)| {
+            if let Some(history) = slot.market_history.take() {
+                let exchange = slot.venue.exchange;
+                slot.venue = history
+                    .fill(slot.venue, &slot.indexer.map, start)
+                    .map_err(|error| format!("simulated venue {exchange}: {error}"))?;
+            }
+            Ok((index, slot))
+        })
+        .collect()
 }
 
 /// What a venue owes, erased to one type so differently-typed responses can share one queue.
@@ -358,7 +389,7 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
         // An account event injected into the source ranks with the ones this runner schedules.
         EngineEvent::Account(_) => CLASS_ACCOUNT,
         // Auxiliary and control events lead, matching the merge this runner reads from: a stock
-        // split adjusts a position before any fill stamped at that instant is applied to it.
+        // split reaches a venue before the market data at that instant, which is at the new scale.
         _ => CLASS_AUX,
     }
 }
@@ -434,25 +465,58 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///
 /// Actions leading is the tie-break described above: of the things stamped `T`, a venue acts on
 /// what it was handed before the `Engine` is shown anything. Auxiliary events keeping the next tie
-/// matches the source merge this runner reads from: a stock split must adjust a position before any
-/// fill stamped at that instant is applied to it. Account events preceding market data at one
-/// instant is the rule this type exists for — a fill stamped at `T` must reach the `Engine` before
-/// the market event at `T` marks the resulting position to that price, or the terminal
-/// `pnl_unrealised` describes a position the run did not hold. An order deadline follows every
-/// account event at its instant, so the `Engine` has a fill stamped at the deadline before it
+/// matches the source merge this runner reads from: a stock split must reach a venue before the
+/// market data stamped at that instant, which is at the new scale. Account events preceding market
+/// data at one instant is the rule this type exists for — a fill stamped at `T` must reach the
+/// `Engine` before the market event at `T` marks the resulting position to that price, or the
+/// terminal `pnl_unrealised` describes a position the run did not hold. An order deadline follows
+/// every account event at its instant, so the `Engine` has a fill stamped at the deadline before it
 /// decides what is left to cancel, and precedes market data, so the cancel it sends acts before a
 /// tick at that instant could fill the order. See `# An order's cancel_after`.
 ///
 /// # A corporate action reaches the venues too
 /// A [`CorporateAction`](EngineEvent::CorporateAction) in the source is handed to every venue whose
-/// own exchange lists its instrument, with [`SimulatedVenue::apply_corporate_action`], before the
-/// `Engine` is shown it, as a market event is, with the event's rounding `policy`. On a stock split
-/// the venue cancels or adjusts the orders on the instrument, by its
+/// own exchange lists its instrument, with [`SimulatedVenue::apply_corporate_action`], under the
+/// event's rounding `policy`. On a stock split the venue cancels or adjusts the orders on the
+/// instrument, by its
 /// [`MockExecutionConfig::split`](rustrade_execution::client::mock::MockExecutionConfig::split)
 /// rule, restates the account's holding of it, and trades nothing on it until its next market
-/// event. What the venue caused reaches the `Engine` one `from_venue` leg later, so the `Engine`
-/// has already applied the split to its own state when the venue's reports arrive. Options on the
-/// instrument keep their pre-split terms: see the method's `# What it does not do yet`.
+/// event. A whole-number forward split adjusts the options on the instrument too, at the venue as
+/// in the `Engine`: see the method's `# What a split does to the options on the equity`.
+///
+/// **The `Engine` hears of it from the venue.** It is shown the venue's
+/// [`AccountEventKind::CorporateAction`] in place of the source's event, one `from_venue` leg
+/// later, and applies the action from that. So a fill made before a split reaches the `Engine`
+/// before the split does, and an order the venue adjusted after it, as all are on one stream:
+/// - For that leg the `Engine` can be shown a price at the new scale while its position is still on
+///   the old one, and its unrealised PnL is off by the split until the venue's event arrives.
+/// - An order or amend the `Engine` sends in that leg, or sent before the split and still on its
+///   way at it, reaches the venue after the split, on the terms it was sent with. The `Engine`
+///   keeps those when it applies the split: see
+///   [`Engine::process_venue_corporate_action`](crate::engine::Engine::process_venue_corporate_action).
+/// - An auxiliary event at the split's own instant, such as a command given with it, reaches the
+///   `Engine` before the split, even at a `from_venue` of zero. Market data at that instant comes
+///   after the split then.
+/// - An action no venue has, as one every venue refuses, is shown to the `Engine` from the source.
+///
+/// The market this runner holds for the instrument and those options is restated with
+/// [`VenueMarketUpdate::apply_split`], and put back with [`VenueMarketUpdate::undo_split`] when the
+/// split is undone, so the venue goes on pricing them as the `Engine` does.
+///
+/// A venue can refuse a split it cannot settle, such as a reverse split while the account holds an
+/// option on the equity: see [`CorporateActionRefusal`]. The run then ends with
+/// [`RustradeError::CorporateActionRefused`] before the `Engine` is shown the split, as the two
+/// would go on with different share counts. An action the `Engine` refuses for the same reason,
+/// such as a split of an option, changes nothing on either side, and the run goes on. Undoing a
+/// split that can no longer be undone, as once it has traded, ends the run: correct the split and
+/// run again.
+///
+/// **Known limitation:** an `Engine` that holds several positions in one instrument, under
+/// [`OmsMode::Hedging`](crate::engine::state::position::OmsMode::Hedging), rounds each by itself at
+/// a split under [`SplitRoundingPolicy::Floor`], and the venue rounds the one balance it holds. The
+/// two can then hold different share counts after the split. The `Engine` can also refuse, with an
+/// [`EngineOutput::UnsupportedCorporateAction`](crate::engine::EngineOutput::UnsupportedCorporateAction),
+/// to undo a split the venue undoes. The run goes on in both cases.
 ///
 /// The split acts only on what the venue holds when the runner takes it from the source. An order
 /// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
@@ -545,6 +609,10 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   than the bar is not filled in: nothing is matched there, and a warning says so if the bar
 ///   reached prices the venue feed never showed. The warnings compare the bar with the trading
 ///   since the bar before it, for up to eight timeframes of an instrument.
+/// - **Volume counts once too,** for a venue that charges takers for their share of it
+///   ([`MarketImpactConfig`](rustrade_execution::impact::MarketImpactConfig)): the venue feed's,
+///   and the source's only where the venue feed has nothing. Bars of one timeframe in both must be
+///   stamped alike, as they are told apart only by when they end.
 /// - **A source bar left out does not make a stale market fresh.** Under
 ///   [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) the market is
 ///   then as old as what the venue feed last showed of it, so an order sent on the close of an
@@ -556,7 +624,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   cannot tell what it repeats, and could fill an order from a price that traded before it
 ///   arrived. Such a bar abandons the run with [`VenueFeedError::BarWithoutPeriod`].
 /// - **The session is the source's.** An event before the session start is left out, and none is
-///   drawn after the source's last event, so adding a feed moves neither end of the run.
+///   drawn after the source's last event, so adding a feed moves neither end of the run. Give a
+///   venue what traded before the start as a [`MarketHistory`].
 /// - **Quotes are not trading.** Nor is a trade on an instrument with a book, from either feed,
 ///   unless the venue models the queue
 ///   ([`QueueModel::Displayed`](rustrade_execution::fill::QueueModel::Displayed)). Where the venue
@@ -783,7 +852,8 @@ where
     ///
     /// # Panics
     /// Panics if a venue's initial snapshot references an asset or instrument absent from that
-    /// venue's own index — see the type-level `# Panics`.
+    /// venue's own index — see the type-level `# Panics` — and if a venue's [`MarketHistory`] has
+    /// a bar that ended after `clock`'s instant, or a trade at it or later.
     pub fn new(
         venues: FnvIndexMap<ExchangeIndex, SimVenue>,
         source: Source,
@@ -1022,14 +1092,15 @@ where
                     // order the `Engine` sends in reaction to the tick at `T` must be matched
                     // against the market as of `T`, not `T-1`. Returning first and routing on the
                     // next poll would reverse that at zero latency.
-                    match core
-                        .route_source(timed.time, timed.value)
-                        .unwrap_or_else(panic_on_fault)
-                    {
-                        Some(event) => Poll::Ready(Some(event)),
+                    match core.route_source(timed.time, timed.value) {
+                        Ok(Some(event)) => Poll::Ready(Some(event)),
                         // Held back behind the fill it released, which the next iteration
                         // delivers first.
-                        None => continue,
+                        Ok(None) => continue,
+                        Err(RouteFault::Misconfigured(fault)) => panic_on_fault(fault),
+                        Err(RouteFault::Diverged(error)) => {
+                            return abandon_run(core, this.error, this.terminated, error);
+                        }
                     }
                 }
                 Poll::Ready(None) => {
@@ -1117,6 +1188,22 @@ impl std::fmt::Display for SimFault {
     }
 }
 
+/// Why a source event could not be routed to the venues, and so ends the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RouteFault {
+    /// The simulation is misconfigured: see [`SimFault`].
+    Misconfigured(SimFault),
+    /// The venues and the `Engine` would go on from different states. Reported as an error, not a
+    /// panic, by both drivers: it depends on what the run holds, not on how it was set up.
+    Diverged(RustradeError),
+}
+
+impl From<SimFault> for RouteFault {
+    fn from(fault: SimFault) -> Self {
+        Self::Misconfigured(fault)
+    }
+}
+
 /// When a source event just routed to the venues is shown to the `Engine`. See [`route_market`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Routed {
@@ -1125,6 +1212,9 @@ pub(crate) enum Routed {
     /// After everything due at or before it in the queue: a bar that released a held market
     /// order, whose fill is due no later than the bar at `from_venue = 0`.
     AfterReleased,
+    /// Never: a corporate action a venue has, which the `Engine` learns of from the venue's own
+    /// account stream.
+    FromVenue,
 }
 
 /// How [`SimRunner`] reports a [`SimFault`]: a panic carrying its message, as it always has.
@@ -1167,6 +1257,8 @@ where
     /// two venues trading it see one market, and folding the stream once is both cheaper and the
     /// only way they cannot disagree.
     market: FnvHashMap<InstrumentIndex, MarketKind::State>,
+    /// The splits `market` is restated for.
+    splits: FoldedSplits<MarketKind::State>,
     /// Each venue's queued wake-up for its own next deadline.
     pub(crate) wakeups: Wakeups,
     /// The opens of each cancel-then-open group held for each venue, as its `ExecutionManager`
@@ -1214,6 +1306,8 @@ where
     ) -> Result<Self, SimFault> {
         let time_engine_start = clock.time();
 
+        let venues = with_histories_counted(venues, time_engine_start).map_err(SimFault)?;
+
         let seeding = venues
             .values()
             .map(|slot| {
@@ -1252,6 +1346,7 @@ where
             feedback_limit,
             since_source: 0,
             market: FnvHashMap::default(),
+            splits: FoldedSplits::default(),
             wakeups,
             held: FnvHashMap::default(),
             deferred: None,
@@ -1323,18 +1418,20 @@ where
     /// budget, and its market data reaches the venues first. See [`route_market`].
     ///
     /// Returns the event when it is to be shown now, and `None` when it was held back behind what
-    /// it released, to be shown by [`take_deferred`](Self::take_deferred).
+    /// it released, to be shown by [`take_deferred`](Self::take_deferred), or is one the venue
+    /// tells the `Engine` of, in the queue.
     pub(crate) fn route_source(
         &mut self,
         time: Timestamp,
         event: EngineEvent<MarketKind>,
-    ) -> Result<Option<EngineEvent<MarketKind>>, SimFault> {
+    ) -> Result<Option<EngineEvent<MarketKind>>, RouteFault> {
         // A source event is the only thing that proves simulated time is advancing.
         self.since_source = 0;
 
         let routed = route_market(
             &mut self.venues,
             &mut self.market,
+            &mut self.splits,
             &mut self.pending,
             &mut self.seq,
             &mut self.wakeups,
@@ -1344,6 +1441,12 @@ where
 
         Ok(match routed {
             Routed::Now => Some(event),
+            Routed::FromVenue => {
+                // The Engine's clock moves to each event it is shown. It is not shown this one, and
+                // a command at the same instant, next in the source, is sent at that instant.
+                self.clock.advance_to(time);
+                None
+            }
             Routed::AfterReleased => {
                 debug_assert!(
                     self.deferred.is_none(),
@@ -1497,19 +1600,21 @@ where
 ///
 /// # A bar that releases a held market order is shown after what it released
 /// Returns [`Routed::AfterReleased`] when the event is a bar that releases a market order a venue
-/// was holding for it — see [`MarketOrderTiming::NextBar`] — and [`Routed::Now`] otherwise. See
+/// was holding for it — see [`MarketOrderTiming::NextBar`] — [`Routed::FromVenue`] for a corporate
+/// action a venue has, and [`Routed::Now`] otherwise. See
 /// `A bar that fills a held market order` in [`SimRunner`]'s `# Ordering contract`.
 ///
 /// [`MarketOrderTiming::NextBar`]: rustrade_execution::fill::MarketOrderTiming::NextBar
 fn route_market<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
     time: Timestamp,
     event: &EngineEvent<MarketKind>,
-) -> Result<Routed, SimFault>
+) -> Result<Routed, RouteFault>
 where
     MarketKind: VenueMarketUpdate,
 {
@@ -1530,9 +1635,10 @@ where
             policy,
             effective_time,
         } => {
-            route_corporate_action::<MarketKind>(
+            return route_corporate_action::<MarketKind>(
                 venues,
                 market,
+                splits,
                 pending,
                 seq,
                 wakeups,
@@ -1541,13 +1647,12 @@ where
                 kind,
                 *policy,
                 *effective_time,
-            )?;
-            return Ok(Routed::Now);
+            );
         }
         _ => return Ok(Routed::Now),
     };
 
-    apply_to_venues(venues, market, pending, seq, wakeups, event).map(|applied| applied.routed)
+    Ok(apply_to_venues(venues, market, pending, seq, wakeups, event)?.routed)
 }
 
 /// What [`apply_to_venues`] did with one market event.
@@ -1635,32 +1740,38 @@ where
 
 /// Hands a corporate action to every venue whose own exchange lists `instrument`, with
 /// [`SimulatedVenue::apply_corporate_action`] under the event's `policy`, and schedules what each
-/// caused, one `from_venue` leg after `effective_time`, as a tick-caused fill is.
+/// caused, one `from_venue` leg after the venue's clock then, as a tick-caused fill is.
 ///
-/// The source event is shown to the `Engine` at once, and it ranks ahead of account deliverables at
-/// its instant, so the `Engine` applies the action to its own state before it sees what the venue
-/// did: an order the venue cancelled on a split arrives as a report of an order the `Engine` has
-/// already rescaled.
+/// A venue that has the action announces it first among those, and the `Engine` applies it from
+/// that event, so [`Routed::FromVenue`]: it then stands between the fills and reports from before
+/// it, already in the queue, and those from after it. Returns [`Routed::Now`] where no venue has
+/// it: the `Engine` then hears of it from the source, and refuses one a venue refused.
 ///
-/// When any venue applies it, the market folded so far for `instrument` is dropped, so the next
-/// event starts a new fold rather than mixing post-split prices into pre-split ones.
+/// When a venue applies it, the market folded so far for `instrument`, and for each option the split
+/// adjusts, is restated with [`FoldSplit`], as the venue restates the market it holds, and taken
+/// back when the split is undone. The next event then adds to a fold on the scale it is on.
+///
+/// # Errors
+/// [`RouteFault::Diverged`] if a venue refuses an action the `Engine` would apply: see
+/// [`engine_refuses_too`].
 #[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
 fn route_corporate_action<MarketKind>(
     venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
     market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    splits: &mut FoldedSplits<MarketKind::State>,
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
-    id: &str,
+    id: &SmolStr,
     instrument: InstrumentIndex,
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
     effective_time: Timestamp,
-) -> Result<(), SimFault>
+) -> Result<Routed, RouteFault>
 where
     MarketKind: VenueMarketUpdate,
 {
-    let mut applied = false;
+    let mut routed = Routed::Now;
     for (exchange, slot) in venues.iter_mut() {
         let Some(name) = slot
             .indexer
@@ -1670,11 +1781,34 @@ where
             continue;
         };
 
-        // No clone: the name borrows `slot.indexer`, a field apart from `slot.venue`.
-        let outcome = slot
-            .venue
-            .apply_corporate_action(id, name, kind, policy, effective_time);
-        applied |= outcome.response == CorporateActionResponse::Applied;
+        let action = VenueCorporateAction::new(
+            id.clone(),
+            name.clone(),
+            kind.clone(),
+            policy,
+            effective_time,
+        );
+        let outcome = slot.venue.apply_corporate_action(&action, effective_time);
+        match outcome.response {
+            CorporateActionResponse::Refused(refusal) if engine_refuses_too(refusal) => {}
+            CorporateActionResponse::Refused(refusal) => {
+                return Err(RouteFault::Diverged(
+                    RustradeError::CorporateActionRefused {
+                        exchange: slot.indexer.map.exchange.value,
+                        instrument: action.instrument,
+                        id: action.id,
+                        time: effective_time,
+                        refusal,
+                    },
+                ));
+            }
+            _ => routed = Routed::FromVenue,
+        }
+        if outcome.response == CorporateActionResponse::Applied
+            && let Some(split) = FoldSplit::new(&slot.indexer.map, instrument, kind, effective_time)
+        {
+            splits.restate::<MarketKind>(instrument, id, &split, market);
+        }
 
         // The action moves the venue's clock, and cancelling an order can end a loan, so either
         // can move its next deadline.
@@ -1684,8 +1818,10 @@ where
             continue;
         }
 
+        // From the venue's clock, not `effective_time`: a source may give the action later than it
+        // took effect, and a fill the venue made in between is ahead of it in the queue.
         let delivers = checked_offset(
-            effective_time,
+            slot.venue.time_exchange(),
             slot.from_venue,
             "what a corporate action caused arriving at the Engine",
         )?;
@@ -1693,11 +1829,26 @@ where
         schedule_events(pending, seq, *exchange, delivers, outcome.events);
     }
 
-    if applied {
-        market.remove(&instrument);
-    }
+    Ok(routed)
+}
 
-    Ok(())
+/// Whether the `Engine` refuses an action for the reason a venue did, whatever either holds. Both
+/// then change nothing, and the run can go on.
+///
+/// Any other refusal ends the run, a reason added later included, so that none leaves the two sides
+/// apart. Most depend on what the venue holds. `UnknownInstrument` does not, but only a venue whose
+/// index lists the instrument is asked, so a venue that does not know it is out of step with the
+/// `Engine`. One that cannot undo a split ends it too: the `Engine` most likely cannot either, but
+/// a fill still on its way to the `Engine` is one only the venue has seen.
+///
+/// `KindNotSupported` belongs here only while the `Engine` and the venue model the same kinds.
+fn engine_refuses_too(refusal: CorporateActionRefusal) -> bool {
+    matches!(
+        refusal,
+        CorporateActionRefusal::InstrumentKindNotSupported
+            | CorporateActionRefusal::KindNotSupported
+            | CorporateActionRefusal::AmbiguousSplitTarget
+    )
 }
 
 /// Decide whether emitting another account deliverable would exceed the feedback budget.
@@ -2463,7 +2614,8 @@ mod tests {
         exchange::mock::VenueInstrumentMarket,
         fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
         holding_cost::{AccrualDays, DailyAccrual, DayCount, RateSeries},
-        market::MarketSnapshot,
+        impact::MarketImpactConfig,
+        market::{MarketDepth, MarketSnapshot},
         order::{
             OrderKey, OrderKind, TimeInForce,
             id::{ClientOrderId, StrategyId},
@@ -2649,7 +2801,7 @@ mod tests {
         match event {
             EngineEvent::Market(_) => "market",
             EngineEvent::ContractExpiry(_) => "aux",
-            EngineEvent::CorporateAction { .. } => "split",
+            EngineEvent::CorporateAction { .. } => "source_split",
             EngineEvent::Shutdown(Shutdown::AfterDrain) => "after_drain",
             EngineEvent::Shutdown(Shutdown::Immediate) => "shutdown",
             EngineEvent::Account(AccountStreamEvent::Item(event)) => match &event.kind {
@@ -2659,6 +2811,7 @@ mod tests {
                 AccountEventKind::OrderSnapshot(_) => "order",
                 AccountEventKind::OrderCancelled(_) => "cancelled",
                 AccountEventKind::OrderDeadline(_) => "deadline",
+                AccountEventKind::CorporateAction(_) => "split",
                 _ => "account_other",
             },
             _ => "other",
@@ -2688,6 +2841,14 @@ mod tests {
             config: MockExecutionConfig,
             source: Vec<Timed<EngineEvent<DataKind>>>,
         ) -> Self {
+            Self::with_options(config, SimVenueOptions::default(), source)
+        }
+
+        fn with_options(
+            config: MockExecutionConfig,
+            options: SimVenueOptions,
+            source: Vec<Timed<EngineEvent<DataKind>>>,
+        ) -> Self {
             let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
             assert_eq!(
                 instruments.instruments()[0].key,
@@ -2699,7 +2860,7 @@ mod tests {
                 execution_tx_map,
                 venues,
             } = SimExecutionBuilder::new(&instruments)
-                .add_venue(config)
+                .add_venue_with_options(config, options)
                 .unwrap()
                 .build();
 
@@ -3108,9 +3269,9 @@ mod tests {
     }
 
     /// A split in the source reaches the venue, which cancels the order resting on the instrument.
-    /// The `Engine` is shown the split first, and the cancel one `from_venue` leg later.
+    /// The `Engine` is shown the venue's own split a `from_venue` leg later, and then the cancel.
     #[tokio::test]
-    async fn a_split_cancels_the_venue_s_orders_after_the_engine_is_shown_it() {
+    async fn a_split_reaches_the_engine_from_the_venue_ahead_of_its_cancels() {
         let mut harness = Harness::new(
             100,
             vec![market(0, dec!(100)), split(200), market(400, dec!(50))],
@@ -3157,10 +3318,40 @@ mod tests {
         );
     }
 
+    /// A source that gives a split later than it took effect: the fill the venue made in between,
+    /// still on its way, reaches the `Engine` ahead of the split all the same.
+    #[tokio::test]
+    async fn a_split_given_late_reaches_the_engine_after_the_fills_before_it() {
+        let late = Timed::new(split(120).value, at(160));
+        let mut harness = Harness::new(
+            100,
+            vec![
+                market(0, dec!(100)),
+                market(150, dec!(80)),
+                late,
+                market(400, dec!(40)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        harness.clock.advance_to(at(0));
+        harness.send_limit(dec!(90));
+
+        let labels = harness.rest().await;
+
+        let place = |wanted| labels.iter().position(|label| *label == wanted);
+        let (fill, split) = (place("trade").unwrap(), place("split").unwrap());
+        assert!(fill < split, "{labels:?}");
+    }
+
     /// The venue trades nothing on the instrument between the split and its next market event.
     #[tokio::test]
     async fn after_a_split_the_venue_waits_for_the_instrument_s_next_market_event() {
-        let mut harness = Harness::new(0, vec![market(0, dec!(100)), split(10)]);
+        // Something after the split, so the run is not yet at its end when the split is shown.
+        let later =
+            EngineEvent::TradingStateUpdate(crate::engine::state::trading::TradingState::Enabled);
+        let source = vec![market(0, dec!(100)), split(10), Timed::new(later, at(20))];
+        let mut harness = Harness::new(0, source);
         assert_eq!(harness.next().await, Some("snapshot"));
         assert_eq!(harness.next().await, Some("market"));
         assert_eq!(harness.next().await, Some("split"));
@@ -3201,10 +3392,10 @@ mod tests {
         )
     }
 
-    /// The book folded before a split does not survive it: a trade after the split is the venue's
-    /// whole market, with no pre-split bid or ask beside it.
+    /// The book folded before a split is restated: beside a trade after the split the venue shows
+    /// its sides at half their prices and twice their sizes.
     #[tokio::test]
-    async fn the_market_folded_before_a_split_is_dropped() {
+    async fn the_market_folded_before_a_split_is_restated() {
         let mut harness = Harness::new(
             0,
             vec![l1(5, dec!(99), dec!(101)), split(10), market(20, dec!(50))],
@@ -3220,9 +3411,9 @@ mod tests {
         let _ = harness.rest_events().await;
 
         let market = harness.venue_market().unwrap();
-        assert_eq!(market.snapshot.last_price, Some(dec!(50)));
-        assert_eq!(market.snapshot.best_bid, None);
-        assert_eq!(market.snapshot.best_ask, None);
+        assert_eq!(market.snapshot.best_bid, Some(dec!(49.5)));
+        assert_eq!(market.snapshot.best_ask, Some(dec!(50.5)));
+        assert_eq!(market.depth, MarketDepth::new(Some(dec!(2)), Some(dec!(2))));
     }
 
     /// A split the venue does not apply keeps the folded market: here, the same split again, which
@@ -3250,6 +3441,67 @@ mod tests {
             "the post-split book is kept"
         );
         assert_eq!(market.split_at, None, "the repeated split marked nothing");
+    }
+
+    /// The venue holds 100 BTC and no market, so it cannot price the half share a 1-for-8 split
+    /// leaves. The `Engine` could apply it, and would go on with a share count the venue does not
+    /// have.
+    #[tokio::test]
+    async fn a_split_only_the_venue_refuses_ends_the_run_before_the_engine_sees_it() {
+        let mut reverse = split(10);
+        let EngineEvent::CorporateAction { kind, policy, .. } = &mut reverse.value else {
+            unreachable!("`split` builds a corporate action");
+        };
+        *kind = CorporateActionKind::StockSplit {
+            ratio: rustrade_instrument::corporate_action::SplitRatio::new(dec!(0.125)).unwrap(),
+        };
+        *policy = SplitRoundingPolicy::Floor;
+        let mut harness = Harness::new(0, vec![reverse, market(20, dec!(800))]);
+
+        assert_eq!(harness.rest().await, vec!["snapshot"]);
+        assert!(harness.runner.is_terminated());
+        assert_eq!(
+            harness.runner.error(),
+            Some(&RustradeError::CorporateActionRefused {
+                exchange: EXCHANGE,
+                instrument: harness.runner.venues()[0]
+                    .indexer
+                    .map
+                    .find_own_instrument_name_exchange(instrument_key())
+                    .unwrap()
+                    .clone(),
+                id: "split".into(),
+                time: at(10),
+                refusal: CorporateActionRefusal::NoPriceForCashInLieu,
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_the_engine_shares_lets_a_run_go_on() {
+        use CorporateActionRefusal::*;
+        for shared in [
+            InstrumentKindNotSupported,
+            KindNotSupported,
+            AmbiguousSplitTarget,
+        ] {
+            assert!(engine_refuses_too(shared), "{shared:?}");
+        }
+        for venue_alone in [
+            SplitNotApplied,
+            SplitNotLast,
+            SplitPaidOutFraction,
+            TradedSinceSplit,
+            UnknownInstrument,
+            HeldByAnotherInstrument,
+            FractionalShortUnderFloor,
+            NoPriceForCashInLieu,
+            Overflow,
+            OptionExposureAtNonStandardSplit,
+            OptionCollateralShortfall,
+        ] {
+            assert!(!engine_refuses_too(venue_alone), "{venue_alone:?}");
+        }
     }
 
     /// Simulated latency moves a fill to a later instant, and the source is read up to it.
@@ -6250,6 +6502,213 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The periods and volumes of a venue feed's bars reach the venue through the runner, where
+    /// they price a market order's size and limit it. The strategy's bar over the same trading
+    /// adds nothing.
+    #[tokio::test]
+    async fn a_market_order_pays_for_its_share_of_the_venue_feeds_volume() {
+        let impact = MarketImpactConfig::new(dec!(0.002))
+            .and_then(|impact| impact.with_window(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let high = [102, 102, 102, 102];
+        let mut harness = Harness::with_config(
+            config(0).with_market_impact(impact),
+            vec![minute(60, FLAT), minute(120, high), minute(180, high)],
+        )
+        .with_feed(feed_items(vec![
+            second(118, FLAT),
+            second(119, [100, 102, 100, 102]),
+            second(120, high),
+        ]));
+        harness.open_session().await;
+        let bar = harness.runner.next().await.expect("the second minute");
+        harness.follow(&bar);
+        harness.send_market(dec!(102), TimeInForce::ImmediateOrCancel);
+
+        let events = harness.rest_events().await;
+        let fills: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => Some((trade.quantity, trade.price.round_dp(4))),
+                _ => None,
+            })
+            .collect();
+        // Of the 0.01 asked for, a five-hundredth of the 3 that traded, at a volatility of 2%.
+        assert_eq!(fills, [(dec!(0.006), dec!(102.0304))]);
+    }
+
+    /// The events of `items`, as a caller holds them.
+    fn past(items: Vec<Timed<EngineEvent<DataKind>>>) -> Vec<MarketEvent<InstrumentIndex>> {
+        let items = feed_items(items).into_iter();
+        items
+            .map(|item| match item {
+                Ok(MarketStreamEvent::Item(event)) => event,
+                other => panic!("not an event: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A configuration whose takers pay for their size over three seconds of trading.
+    fn impact_config() -> MockExecutionConfig {
+        let impact = MarketImpactConfig::new(dec!(0.5))
+            .and_then(|impact| impact.with_window(std::time::Duration::from_secs(3)))
+            .unwrap();
+        config(0).with_market_impact(impact)
+    }
+
+    /// Three seconds of bars ending at the session's start, with a move of 2%.
+    fn before_the_start() -> Vec<Timed<EngineEvent<DataKind>>> {
+        vec![
+            second(-2, FLAT),
+            second(-1, [100, 102, 100, 102]),
+            second(0, [102, 102, 102, 102]),
+        ]
+    }
+
+    /// With what traded before the start, an order sent at the first bar is filled, and pays for
+    /// its size. Without it, the venue refuses it. The `Engine` is shown none of it.
+    #[tokio::test]
+    async fn market_history_lets_an_order_take_at_the_first_bar() {
+        let history = MarketHistory::new(past(before_the_start()));
+        for (options, expected) in [
+            (SimVenueOptions::default(), vec![]),
+            (
+                SimVenueOptions::default().with_market_history(history),
+                // 0.01 of the 3 that traded before the first bar, in the window with it.
+                vec![(dec!(102.0393), 60)],
+            ),
+        ] {
+            let source = vec![second(60, [102, 102, 102, 102]), minute(120, FLAT)];
+            let mut harness = Harness::with_options(impact_config(), options, source);
+            harness.open_session().await;
+            harness.send_market(dec!(102), TimeInForce::ImmediateOrCancel);
+            let events = harness.rest_events().await;
+            let fills: Vec<_> = trades(&events)
+                .into_iter()
+                .map(|(price, at)| (price.round_dp(4), at))
+                .collect();
+            assert_eq!(fills, expected);
+            assert_eq!(harness.runner.error(), None);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "into the session that starts at")]
+    fn market_history_that_goes_on_past_the_start_panics() {
+        let history = MarketHistory::new(past(vec![second(1, FLAT)]));
+        let options = SimVenueOptions::default().with_market_history(history);
+        Harness::with_options(impact_config(), options, vec![]);
+    }
+
+    /// A venue counts what the history holds of its own instruments, and is refused one that holds
+    /// nothing of them, one of an instrument that is not indexed, and one it has no use for.
+    #[test]
+    fn a_venue_is_refused_market_history_that_fills_nothing() {
+        let instruments = IndexedInstruments::new([
+            instrument(EXCHANGE, "btc", "usdt"),
+            instrument(ExchangeId::Kraken, "btc", "usdt"),
+        ]);
+        let index_on = |exchange| {
+            let listed = instruments.instruments().iter();
+            let mut listed = listed.filter(|listed| listed.value.exchange.value == exchange);
+            listed.next().unwrap().key
+        };
+        let added = |config, instruments_of: &[InstrumentIndex]| {
+            let events = instruments_of.iter().flat_map(|index| {
+                let events = past(before_the_start()).into_iter();
+                events.map(|event| MarketEvent {
+                    instrument: *index,
+                    ..event
+                })
+            });
+            let history = MarketHistory::new(events);
+            let options = SimVenueOptions::default().with_market_history(history);
+            SimExecutionBuilder::new(&instruments)
+                .add_venue_with_options(config, options)
+                .map(drop)
+        };
+        let refused = |config, instruments_of: &[InstrumentIndex]| {
+            added(config, instruments_of).unwrap_err().to_string()
+        };
+        let (own, other) = (index_on(EXCHANGE), index_on(ExchangeId::Kraken));
+
+        assert!(added(impact_config(), &[other, own]).is_ok());
+        for none in [&[][..], &[other]] {
+            let reason = refused(impact_config(), none);
+            assert!(
+                reason.contains("no bar or trade of an instrument"),
+                "{reason}"
+            );
+        }
+        let reason = refused(impact_config(), &[own, InstrumentIndex::new(2)]);
+        assert!(reason.contains("names instrument 2, and 2 are"), "{reason}");
+        let reason = refused(config(0), &[own]);
+        assert!(reason.contains("market_impact"), "{reason}");
+    }
+
+    /// History in any order is read by time, and trading told twice counts once.
+    #[test]
+    fn market_history_is_read_in_order_of_time() {
+        let filled = |events| {
+            let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+            let history = MarketHistory::new(past(events));
+            let options = SimVenueOptions::default().with_market_history(history);
+            let venues = SimExecutionBuilder::new(&instruments)
+                .add_venue_with_options(impact_config(), options)
+                .unwrap()
+                .build()
+                .venues;
+            let venues = with_histories_counted(venues, at(0)).unwrap();
+            venues[0].venue.snapshot()
+        };
+        let mut backwards = before_the_start();
+        backwards.reverse();
+        backwards.extend(before_the_start());
+        assert_eq!(filled(backwards), filled(before_the_start()));
+    }
+
+    /// Of trades and quotes, only what traded is history.
+    #[test]
+    fn market_history_reads_trades_and_leaves_quotes_out() {
+        let event = |secs: i64, kind| MarketEvent {
+            time_exchange: at(secs * 1000),
+            time_received: at(secs * 1000),
+            exchange: EXCHANGE,
+            instrument: instrument_key(),
+            kind,
+        };
+        let trade = |price| {
+            DataKind::Trade(PublicTrade {
+                id: "1".into(),
+                price,
+                amount: dec!(2),
+                side: None,
+            })
+        };
+        let level = |price| Some(rustrade_data::books::Level::new(price, dec!(1)));
+        let quote = DataKind::OrderBookL1(rustrade_data::subscription::book::OrderBookL1 {
+            last_update_time: at(0),
+            best_bid: level(dec!(99)),
+            best_ask: level(dec!(101)),
+        });
+        let history = MarketHistory::new([
+            event(-2, trade(dec!(100))),
+            event(-1, quote.clone()),
+            event(-1, trade(dec!(101))),
+        ]);
+        assert_eq!(history.len(), 2);
+        assert!(!history.is_empty());
+        assert!(MarketHistory::new([event(-1, quote)]).is_empty());
+        assert_eq!(
+            format!("{history:?}"),
+            "MarketHistory { len: 2, first: Some(1969-12-31T23:59:58Z), \
+             last: Some(1969-12-31T23:59:59Z) }"
+        );
     }
 
     /// An order is matched against the venue feed at the feed's own instants, by bar or by trade,

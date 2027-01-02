@@ -231,10 +231,44 @@ fn a_reported_only_reference_ignores_the_trades() {
     assert_eq!(resting_price(&venue, "far"), Some(d("10")), "{outcome:?}");
 }
 
+/// The reference the feed reported before the split comes back, and one it reported since stays.
+#[test]
+fn undoing_a_split_takes_a_reported_reference_back() {
+    use rustrade_instrument::corporate_action::{
+        CorporateActionKind, SplitRatio, SplitRoundingPolicy,
+    };
+    let ratio = SplitRatio::new(d("7")).unwrap();
+    for (since, expected) in [(None, "100"), (Some("60"), "60")] {
+        let band = binance_like().with_reference(ReferenceSource::Reported);
+        let mut venue = venue_configured(&banded_config(band));
+        let report = |price: &str| VenueReferencePrice::Price(d(price));
+        assert!(reported(&mut venue, 2, report("100")).is_empty());
+        let act = |venue: &mut SimulatedVenue, id: &str, kind, seconds| {
+            let policy = SplitRoundingPolicy::Fractional;
+            let _ = apply_action(venue, id, &instrument_name(), &kind, policy, time(seconds));
+            venue.reference_inputs[&instrument_name()].reported()
+        };
+
+        let split = act(
+            &mut venue,
+            "s",
+            CorporateActionKind::StockSplit { ratio },
+            3,
+        );
+        assert_eq!(split, Some(VenueReferencePrice::Price(d("100") / d("7"))));
+        if let Some(price) = since {
+            assert!(reported(&mut venue, 4, report(price)).is_empty());
+        }
+        let undo = CorporateActionKind::UndoStockSplit { id: "s".into() };
+        assert_eq!(act(&mut venue, "undo", undo, 5), Some(report(expected)));
+    }
+}
+
 #[test]
 fn a_split_restates_the_reference() {
     let mut venue = referenced();
-    let _ = venue.apply_corporate_action(
+    let _ = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &rustrade_instrument::corporate_action::CorporateActionKind::StockSplit {

@@ -253,7 +253,10 @@ impl<Event, OnTradingDisabled, OnDisconnect>
         E: Into<Event>,
     {
         match account {
-            UpdateFromAccountOutput::None => Self::with_event(event),
+            // An action has no output until it is applied: those of applying it are added then.
+            UpdateFromAccountOutput::None | UpdateFromAccountOutput::CorporateAction(_) => {
+                Self::with_event(event)
+            }
             UpdateFromAccountOutput::OnDisconnect(disconnect) => {
                 Self::with_output(event, EngineOutput::AccountDisconnect(disconnect))
             }

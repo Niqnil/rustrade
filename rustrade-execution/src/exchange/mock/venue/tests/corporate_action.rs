@@ -20,7 +20,8 @@ fn split(ratio: &str) -> CorporateActionKind {
 }
 
 fn apply_split(venue: &mut SimulatedVenue, id: &str, seconds: i64) -> CorporateActionOutcome {
-    venue.apply_corporate_action(
+    apply_action(
+        venue,
         id,
         &instrument_name(),
         &split("2"),
@@ -105,6 +106,46 @@ fn a_split_cancels_every_order_on_its_instrument_releasing_each_hold() {
     assert!(venue.orders_open(&[]).unwrap().is_empty());
 }
 
+/// The venue announces a split after what came before it, here an order whose time runs out at the
+/// split, and before what the split causes. It announces an undo the same way, and each action it
+/// is given again, which causes nothing.
+#[test]
+fn an_action_is_announced_between_what_came_before_it_and_what_it_causes() {
+    let mut venue = quoted_venue();
+    let until_split = TimeInForce::GoodTillDate { expiry: time(5) };
+    let _ = venue.open_order(limit_request("due", Side::Buy, "1", "48000", until_split));
+    rest(&mut venue, "bid", Side::Buy, "1", "48000");
+    let action = |id: &str, kind| {
+        let policy = SplitRoundingPolicy::Fractional;
+        VenueCorporateAction::new(id.into(), instrument_name(), kind, policy, time(3))
+    };
+    let mut kinds = |action: &VenueCorporateAction<InstrumentNameExchange>, seconds| {
+        let outcome = venue.apply_corporate_action(action, time(seconds));
+        let kinds = outcome.events.iter().map(|event| match &event.kind {
+            AccountEventKind::CorporateAction(announced) => {
+                assert_eq!(announced, action);
+                "action".to_owned()
+            }
+            AccountEventKind::OrderSnapshot(report) => report.0.order.key.cid.to_string(),
+            _ => "balance".to_owned(),
+        });
+        kinds.collect::<Vec<_>>()
+    };
+
+    let wrong = action("wrong", split("2"));
+    assert_eq!(
+        kinds(&wrong, 5),
+        ["balance", "due", "action", "balance", "bid", "balance"]
+    );
+    assert_eq!(kinds(&wrong, 6), ["action"]);
+    let undo = action(
+        "undo",
+        CorporateActionKind::UndoStockSplit { id: "wrong".into() },
+    );
+    assert_eq!(kinds(&undo, 7), ["action", "balance"]);
+    assert_eq!(kinds(&undo, 8), ["action"]);
+}
+
 #[test]
 fn a_split_leaves_the_orders_of_other_instruments_alone() {
     let eth = InstrumentNameExchange::new("ETHUSDT");
@@ -138,6 +179,10 @@ fn a_split_leaves_the_orders_of_other_instruments_alone() {
     let open = venue.orders_open(&[]).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].key.instrument, eth);
+
+    let again = apply_split(&mut venue, "split-1", 6);
+    assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
+    assert!(again.events.is_empty(), "nor are they reported again");
 }
 
 #[test]
@@ -303,7 +348,17 @@ fn the_same_action_applied_twice_changes_nothing_the_second_time() {
     let again = apply_split(&mut venue, "split-1", 7);
 
     assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
-    assert!(again.events.is_empty());
+    // The order as it is, for a consumer that rescales it on hearing of the split only now.
+    let [event] = again.events.as_slice() else {
+        panic!("one order is open: {:#?}", again.events);
+    };
+    let AccountEventKind::OrderSnapshot(Snapshot(report)) = &event.kind else {
+        panic!("its report: {event:#?}");
+    };
+    assert_eq!(
+        (report.order.price, report.order.quantity, report.reported),
+        (Some(d("24000")), d("1"), ReportedTerms::ALL)
+    );
     assert_eq!(venue.orders_open(&[]).unwrap().len(), 1);
     assert_eq!(venue.market(&instrument_name()).unwrap().split_at, None);
 
@@ -318,7 +373,8 @@ fn a_refused_action_changes_nothing_and_does_not_record_its_id() {
     let mut venue = quoted_venue();
     rest(&mut venue, "bid", Side::Buy, "1", "48000");
 
-    let unknown = venue.apply_corporate_action(
+    let unknown = apply_action(
+        &mut venue,
         "split-1",
         &InstrumentNameExchange::new("NOPE"),
         &split("2"),
@@ -344,7 +400,8 @@ fn a_refused_action_changes_nothing_and_does_not_record_its_id() {
 fn a_split_of_an_instrument_that_is_not_the_deliverable_equity_is_refused() {
     let mut venue = make_cfd_venue("100000", FeeModelConfig::default());
 
-    let outcome = venue.apply_corporate_action(
+    let outcome = apply_action(
+        &mut venue,
         "split-1",
         &cfd_instrument_name(),
         &split("2"),
@@ -357,6 +414,92 @@ fn a_split_of_an_instrument_that_is_not_the_deliverable_equity_is_refused() {
         CorporateActionResponse::Refused(CorporateActionRefusal::InstrumentKindNotSupported)
     );
     assert!(outcome.events.is_empty());
+}
+
+/// A market-driven venue as [`quoted_venue`], unfed, that also lists `BTCUSDT_2`: the same terms as
+/// `BTCUSDT`, changed by `change`.
+fn venue_with_second_listing(
+    change: impl FnOnce(&mut Instrument<ExchangeId, AssetNameExchange>),
+) -> SimulatedVenue {
+    let name = InstrumentNameExchange::new("BTCUSDT_2");
+    let mut instruments = spot_instruments();
+    let mut second = instruments[&instrument_name()].clone();
+    second.name_exchange = name.clone();
+    second.name_internal = InstrumentNameInternal::new("btcusdt_2");
+    change(&mut second);
+    instruments.insert(name, second);
+    let config = config_from_balances(
+        vec![
+            funded(base(), d("10")),
+            funded(quote(), d("1000000")),
+            funded(AssetNameExchange::new("EUR"), d("1000000")),
+        ],
+        maker_taker_fee(),
+    );
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments);
+    advance(&mut venue, time(1));
+    venue
+}
+
+#[test]
+fn a_split_of_one_of_two_equities_on_a_pair_is_refused_as_ambiguous() {
+    let mut venue = venue_with_second_listing(|_| {});
+    rest(&mut venue, "bid", Side::Buy, "1", "48000");
+    let before = venue.snapshot();
+
+    // Either listing, by a standard split or by one that leaves the options alone.
+    for (instrument, ratio) in [
+        ("BTCUSDT", "2"),
+        ("BTCUSDT_2", "2"),
+        ("BTCUSDT", "0.5"),
+        ("BTCUSDT_2", "1.5"),
+    ] {
+        let refused = apply_action(
+            &mut venue,
+            "split-1",
+            &InstrumentNameExchange::new(instrument),
+            &split(ratio),
+            SplitRoundingPolicy::Fractional,
+            time(1),
+        );
+
+        assert_eq!(
+            refused.response,
+            CorporateActionResponse::Refused(CorporateActionRefusal::AmbiguousSplitTarget),
+            "{instrument} by {ratio}"
+        );
+        assert!(refused.events.is_empty());
+    }
+    assert_eq!(venue.snapshot(), before, "nothing changed, no id recorded");
+
+    // An order on the second listing holds the equity too: the ambiguity, which cancelling it would
+    // not end, is the reason given.
+    let mut ask = limit_request("ask", Side::Sell, "1", "60000", gtc());
+    ask.key.instrument = InstrumentNameExchange::new("BTCUSDT_2");
+    assert!(matches!(
+        venue.open_order(ask).response.state,
+        OrderState::Active(ActiveOrderState::Open(_))
+    ));
+    assert_eq!(
+        apply_split(&mut venue, "split-1", 1).response,
+        CorporateActionResponse::Refused(CorporateActionRefusal::AmbiguousSplitTarget)
+    );
+}
+
+#[test]
+fn a_split_is_not_ambiguous_beside_another_pair_or_kind() {
+    let mut other_quote = venue_with_second_listing(|second| {
+        second.underlying.quote = AssetNameExchange::new("EUR");
+    });
+    let mut other_kind = venue_with_second_listing(|second| {
+        second.kind = cfd_instrument().kind;
+    });
+
+    for venue in [&mut other_quote, &mut other_kind] {
+        let applied = apply_split(venue, "split-1", 5);
+        assert_eq!(applied.response, CorporateActionResponse::Applied);
+        assert_eq!(venue.account.free(&base()), d("20"));
+    }
 }
 
 #[test]
@@ -393,7 +536,11 @@ fn a_restored_venue_remembers_the_actions_it_applied() {
     let snapshot = venue.snapshot();
     let json = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(
-        json["corporate_actions_applied"],
+        json["corporate_actions_by_instrument"][0][0],
+        serde_json::json!(instrument_name())
+    );
+    assert_eq!(
+        json["corporate_actions_by_instrument"][0][1]["ids"],
         serde_json::json!(["split-1"])
     );
 
@@ -416,10 +563,16 @@ fn a_restored_venue_remembers_the_actions_it_applied() {
 fn a_snapshot_of_a_venue_that_applied_no_action_is_written_as_before() {
     let json = serde_json::to_value(quoted_venue().snapshot()).unwrap();
 
-    assert!(
-        json.get("corporate_actions_applied").is_none(),
-        "left out when empty, so an older reader sees no new field: {json}"
-    );
+    for field in [
+        "corporate_actions_applied",
+        "corporate_actions_by_instrument",
+        "traded_since_split",
+    ] {
+        assert!(
+            json.get(field).is_none(),
+            "left out when empty, so an older reader sees no new field: {json}"
+        );
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -432,7 +585,8 @@ fn apply(
     policy: SplitRoundingPolicy,
     seconds: i64,
 ) -> CorporateActionOutcome {
-    venue.apply_corporate_action(
+    apply_action(
+        venue,
         "split-1",
         &instrument_name(),
         &split(ratio),
@@ -1028,7 +1182,8 @@ fn a_split_whose_restated_holding_overflows_is_refused_and_changes_nothing() {
     assert!(refused.events.is_empty());
     assert_eq!(venue.account.free(&base()), huge);
     // Not recorded: the same id applies once the ratio fits.
-    let applied = venue.apply_corporate_action(
+    let applied = apply_action(
+        &mut venue,
         "split-1",
         &instrument_name(),
         &split("1"),
@@ -1056,7 +1211,8 @@ mod options_on_the_equity {
         ratio: &str,
         seconds: i64,
     ) -> CorporateActionOutcome {
-        venue.apply_corporate_action(
+        apply_action(
+            venue,
             id,
             &spy_name(),
             &split(ratio),
@@ -1398,7 +1554,8 @@ mod options_on_the_equity {
 
         // 0.126 of a share floored away, paid at 100 ÷ 126: about 0.1 of cash, which holds the
         // put's extra step.
-        let outcome = venue.apply_corporate_action(
+        let outcome = apply_action(
+            &mut venue,
             "split-1",
             &spy_name(),
             &split("126"),
@@ -1438,6 +1595,30 @@ mod options_on_the_equity {
         assert!(venue.orders_open(&[]).unwrap().is_empty());
         assert_eq!(totals(&venue, spy()), (d("200"), d("200")));
         assert_eq!(totals(&venue, usd()), (d("1000"), d("1000")));
+    }
+
+    /// Given the split again, the venue reports the orders on the option too, by client order id.
+    #[test]
+    fn a_repeated_split_reports_the_open_orders_on_the_options_as_well() {
+        let mut venue = driven_venue(
+            OptionKind::Call,
+            OptionSettlement::Physical,
+            funds("1000", "100"),
+        );
+        feed(&mut venue, "100", "1.5", time(2));
+        let _ = split_spy(&mut venue, "split-1", "2", 5);
+        feed(&mut venue, "50", "0.75", time(6));
+        rest_on_option(&mut venue, "b", Side::Buy, "0.5");
+        rest_on_option(&mut venue, "a", Side::Buy, "0.25");
+
+        let again = split_spy(&mut venue, "split-1", "2", 7);
+
+        assert_eq!(again.response, CorporateActionResponse::AlreadyApplied);
+        let reported = again.events.iter().map(|event| match &event.kind {
+            AccountEventKind::OrderSnapshot(Snapshot(report)) => report.order.key.cid.to_string(),
+            other => panic!("only its orders are reported: {other:?}"),
+        });
+        assert_eq!(reported.collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]

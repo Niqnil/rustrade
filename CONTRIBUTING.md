@@ -49,14 +49,24 @@ SDKs at once, where the default linker is markedly slower. macOS and Windows are
 unaffected — the flag is scoped to the Linux GNU target.
 
 That same target also sets `-C split-debuginfo=unpacked`, which writes DWARF to `.dwo`
-sidecar files next to the object files instead of into the linked binary. Debug builds
-here are dominated by `.debug_str` — monomorphised type names. The examples that
+sidecar files next to the object files instead of into the linked binary. With full debug
+info, debug builds here are dominated by `.debug_str` — monomorphised type names. The examples that
 instantiate the stream machinery across every exchange once came within a few percent of
 the 4 GiB ceiling on a 32-bit relocation, and one crossed it and failed to link. Since the
 market stream's reconnect chain was type-erased they carry about a twentieth of that.
 Splitting the debug info keeps the binaries smaller and that ceiling out of reach. The
 visible cost is a `target/` directory holding thousands of `.dwo` files; `cargo clean`
 clears them with everything else.
+
+Debug builds carry line tables only (`[profile.dev]` in `Cargo.toml`), which keep file and line
+numbers in backtraces, though some frames name a function without its module path. A debugger
+needs full debug info to show variables, arguments and types. To build a test binary that has it:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=full cargo test -p rustrade-execution --all-features --lib --no-run
+```
+
+It rebuilds the dependencies too, as the setting applies to them, and prints the binary's path.
 
 ## Branching Strategy
 
@@ -266,6 +276,7 @@ Before cutting a release, verify documentation is current:
   - `rustrade-instrument/README.md`
   - `rustrade-integration/README.md`
   - `rustrade-pricing/README.md`
+  - `rustrade-chart/README.md`
 - [ ] Version numbers are consistent across all `Cargo.toml` files
 
 **Release process (maintainers):**
@@ -336,6 +347,18 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    by hand with a short-lived API token scoped to `publish-new`, revoke the token, then add the
    trusted publisher to the crate before the next release tag.
 
+   That order works only if the new crate builds against the workspace crates already on crates.io.
+   One that needs what this release adds to another of them (as `rustrade-chart` needs
+   `rustrade::recording`) can only follow it: push the release tag, and the run fails at the new
+   crate, with those it depends on already out. Publish the new crate by hand from the tag, add its
+   trusted publisher, and re-push the tag as below, which skips the crates already there. By hand,
+   lift the 7-day minimum publish age (`.cargo/config.toml`) for that one command, as `publish.yml`
+   does, since the crates it depends on are minutes old:
+
+   ```bash
+   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate>
+   ```
+
    **A failed publish does not need a version bump.** Before publishing a crate, the script looks
    up its exact version in the crates.io sparse index, so crates already there are skipped and a
    re-run resumes where it stopped. `publish.yml` has no `workflow_dispatch` trigger, so a retry
@@ -372,6 +395,8 @@ user of the library would need it in the same form. If so, it belongs here.
 - **Option pricing models** (`rustrade-pricing`): an option's price, implied volatility and Greeks
   from inputs the caller supplies, the same in simulation and live. A model is a mechanism; the
   engine does not use it.
+- **Charts of a recorded run** (`rustrade-chart`): its trades, position and PnL, with the candles and
+  indicators the caller supplies. It draws indicators and computes none.
 
 **Downstream, in the consumer:**
 

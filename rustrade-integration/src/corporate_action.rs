@@ -3,8 +3,8 @@
 //! This module models the *global-PULL reference-data* shape shared by providers such as
 //! Massive/Polygon and Alpaca: query a provider by symbol + effective-date range and receive a
 //! stream of corporate-action facts. The yielded fact is the
-//! [`CorporateAction`](rustrade_instrument::corporate_action::CorporateAction) descriptor
-//! (re-exported here), keyed by an unresolved provider symbol ([`SmolStr`](smol_str::SmolStr)); a
+//! [`CorporateAction`] descriptor
+//! (re-exported here), keyed by an unresolved provider symbol ([`SmolStr`]); a
 //! wrapper resolves the symbol to its engine instrument key and supplies the rounding policy +
 //! stamping instant before injecting an engine event.
 //!
@@ -12,9 +12,9 @@
 //!
 //! There is deliberately **no unified `CorporateActionSource` with a `kinds` filter**. Reference
 //! providers expose a *separate endpoint per action type* (splits vs dividends), so the action kind
-//! is encoded in the trait itself: [`StockSplitSource`](crate::corporate_action::StockSplitSource)
+//! is encoded in the trait itself: [`StockSplitSource`]
 //! fetches splits, fully typed, with no discriminant enum to keep in lockstep with
-//! [`CorporateActionKind`](rustrade_instrument::corporate_action::CorporateActionKind).
+//! [`CorporateActionKind`].
 //!
 //! Dividends have no source trait here. A dividend is read point in time, from the instant it was
 //! declared, and an option pricer needs its amount and dates rather than an engine adjustment, so
@@ -27,7 +27,7 @@
 //! Account-scoped or push-based sources (e.g. Interactive Brokers' WSH / Flex Query feeds) do not
 //! fit the global-by-symbol PULL model and are **intentionally not** expressed through this trait.
 //! Such a source maps its data onto the same
-//! [`CorporateAction`](rustrade_instrument::corporate_action::CorporateAction) descriptor via its
+//! [`CorporateAction`] descriptor via its
 //! own adapter.
 
 use derive_more::Constructor;

@@ -3,6 +3,7 @@ use crate::books::{Level, OrderBook, mid_price, volume_weighted_mid_price};
 use derive_more::Constructor;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
+use rustrade_instrument::corporate_action::SplitRatio;
 use rustrade_macro::{DeSubKind, SerSubKind};
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,29 @@ impl OrderBookL1 {
             _ => None,
         }
     }
+
+    /// This book restated for a stock split of `ratio`: each side's price divided by it and its
+    /// amount multiplied by it, so it reads beside books from after the split. The time stays.
+    ///
+    /// `None` if a value overflows. The caller decides whether the book is from before the split:
+    /// this does not look at [`last_update_time`](Self::last_update_time).
+    #[must_use]
+    pub fn after_split(&self, ratio: SplitRatio) -> Option<Self> {
+        let ratio = ratio.get();
+        // `Some(None)` for a side the book does not have, `None` on overflow.
+        let restate = |side: Option<Level>| match side {
+            Some(level) => Some(Some(Level::new(
+                level.price.checked_div(ratio)?,
+                level.amount.checked_mul(ratio)?,
+            ))),
+            None => Some(None),
+        };
+        Some(Self {
+            last_update_time: self.last_update_time,
+            best_bid: restate(self.best_bid)?,
+            best_ask: restate(self.best_ask)?,
+        })
+    }
 }
 
 /// [`Subscription`](super::Subscription) [`SubscriptionKind`] that yields L2
@@ -147,4 +171,44 @@ impl std::fmt::Display for OrderBooksL3 {
 pub enum OrderBookEvent {
     Snapshot(OrderBook),
     Update(OrderBook),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_book_after_a_split_divides_its_prices_and_multiplies_its_amounts() {
+        let ratio = |ratio| SplitRatio::new(ratio).unwrap();
+        let time = Timestamp::from_second(5).unwrap();
+        let before = OrderBookL1::new(
+            time,
+            Some(Level::new(dec!(99), dec!(3))),
+            Some(Level::new(dec!(102), dec!(5))),
+        );
+        assert_eq!(
+            before.after_split(ratio(dec!(3))),
+            Some(OrderBookL1::new(
+                time,
+                Some(Level::new(dec!(33), dec!(9))),
+                Some(Level::new(dec!(34), dec!(15))),
+            ))
+        );
+
+        let one_sided = OrderBookL1::new(time, None, Some(Level::new(dec!(102), dec!(5))));
+        assert_eq!(
+            one_sided.after_split(ratio(dec!(3))),
+            Some(OrderBookL1::new(
+                time,
+                None,
+                Some(Level::new(dec!(34), dec!(15)))
+            ))
+        );
+
+        // The prices overflow, then only the amounts do.
+        assert_eq!(before.after_split(ratio(Decimal::new(1, 28))), None);
+        assert_eq!(before.after_split(ratio(Decimal::MAX)), None);
+    }
 }

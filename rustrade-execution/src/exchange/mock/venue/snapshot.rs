@@ -1,5 +1,6 @@
 //! A [`SimulatedVenue`]'s state as plain data, and the venue it restores.
 
+use super::impact::ImpactWindow;
 use super::price_window::PriceWindow;
 use super::{
     NetPosition, SimulatedVenue, VenueRegime,
@@ -9,6 +10,7 @@ use super::{
     },
     liquidation::LiquidationState,
     margin_call::StockCalls,
+    split_undo::{AppliedActions, AppliedToInstrument},
 };
 use crate::{
     balance::MarginDetails,
@@ -64,7 +66,9 @@ use thiserror::Error;
 /// - The venue's clock: the latest instant it reached and the instant up to which it has charged
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
-///   the prices over the borrow price window, and how far the slippage stream has drawn. A
+///   the prices over the borrow price window, the volume and volatility over the
+///   [market impact](crate::impact::MarketImpactConfig) window with what the account took of it,
+///   and how far the slippage stream has drawn. A
 ///   restore whose cross margin configuration has no
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) ends the liquidation and
 ///   drops the call.
@@ -73,8 +77,9 @@ use thiserror::Error;
 ///   [`MarginEnforcement`](crate::stock_margin::MarginEnforcement) drops them, and ends a
 ///   liquidation under way.
 /// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
-/// - The id of every corporate action the venue applied, so a restored venue applies none of them
-///   again, and the strike each option a split restated took, which the restore gives the option
+/// - The id of every corporate action the venue applied to each instrument, so a restored venue
+///   applies none of them again, what each equity's last split changed, for it to be undone, and
+///   the strike each option a split restated took, which the restore gives the option
 ///   in place of the strike it is constructed with.
 ///
 /// # What it does not hold
@@ -136,10 +141,21 @@ pub struct SimulatedVenueSnapshot {
     borrow_prices: Vec<(InstrumentNameExchange, PriceWindow)>,
     slippage_draws: u64,
     checkpoint_sequence: u64,
-    /// Sorted. Left out when empty, and read as empty when absent, so a snapshot of a venue that
-    /// applied none reads and writes as it did before the field existed.
+    /// Sorted. Ids written before `corporate_actions_by_instrument` existed, which do not say which
+    /// instrument each was applied to: the venue takes each as applied to every one, and carries
+    /// it on here. Left out when empty, and read as empty when absent, so a snapshot of a venue
+    /// that applied none reads and writes as it did before the field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     corporate_actions_applied: Vec<SmolStr>,
+    /// Sorted by instrument. The actions applied to each, and what its last split changed. Left
+    /// out when empty, and read as empty when absent, as `corporate_actions_applied` is. A release
+    /// from before the field ignores it, so it restores a venue that would apply each again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corporate_actions_by_instrument: Vec<(InstrumentNameExchange, AppliedToInstrument)>,
+    /// Sorted. The instruments that traded since the last split of their equity. Left out when
+    /// empty, and read as empty when absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    traded_since_split: Vec<InstrumentNameExchange>,
     /// Sorted by instrument. Left out when empty, and read as empty when absent, as
     /// `corporate_actions_applied` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -163,6 +179,11 @@ pub struct SimulatedVenueSnapshot {
     /// from before the field ignores it, so it restores a snapshot that has it into either kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     margin_kind: Option<SpotMarginKind>,
+    /// Sorted by instrument. What the venue measured to price a taker's size. Left out when empty,
+    /// and read as empty when absent, as `corporate_actions_applied` is. A release from before the
+    /// field ignores it, and charges no impact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impact_windows: Vec<(InstrumentNameExchange, ImpactWindow)>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -276,8 +297,8 @@ pub enum VenueRestoreError {
     #[error(transparent)]
     DuplicateOrder(#[from] DuplicateSeededOrder),
 
-    /// The snapshot lists one instrument twice among its positions, its borrow price windows, or
-    /// the strikes splits restated.
+    /// The snapshot lists one instrument twice among its positions, its borrow price windows, its
+    /// market impact windows, or the strikes splits restated.
     #[error("venue snapshot lists {0} twice")]
     DuplicateInstrument(InstrumentNameExchange),
 
@@ -285,7 +306,8 @@ pub enum VenueRestoreError {
     #[error("venue snapshot lists {0} twice")]
     DuplicateAsset(AssetNameExchange),
 
-    /// The snapshot records a strike a split restated for an instrument that is not an option.
+    /// The snapshot records a strike a split restated, or an option a split adjusted, for an
+    /// instrument that is not an option.
     /// A snapshot the venue wrote never does.
     #[error("venue snapshot records a restated strike for {0}, which is not an option")]
     RestatedStrikeOfNonOption(InstrumentNameExchange),
@@ -424,14 +446,18 @@ impl SimulatedVenue {
                 .map(|(instrument, window)| (instrument.clone(), window.clone()))
                 .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
                 .collect(),
+            impact_windows: self
+                .impact
+                .iter()
+                .flat_map(|impact| impact.windows())
+                .map(|(instrument, window)| (instrument.clone(), window.clone()))
+                .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+                .collect(),
             slippage_draws: self.slippage.draws(),
             checkpoint_sequence: self.checkpoint_sequence,
-            corporate_actions_applied: self
-                .corporate_actions_applied
-                .iter()
-                .cloned()
-                .sorted_unstable()
-                .collect(),
+            corporate_actions_applied: self.actions.unattributed(),
+            corporate_actions_by_instrument: self.actions.by_instrument(),
+            traded_since_split: self.actions.traded(),
             restated_strikes: self
                 .restated_strikes
                 .iter()
@@ -541,8 +567,8 @@ impl SimulatedVenue {
     ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
     ///   lists one instrument or asset twice in a list that holds each once.
-    /// - [`VenueRestoreError::RestatedStrikeOfNonOption`] if it records a restated strike for an
-    ///   instrument that is not an option.
+    /// - [`VenueRestoreError::RestatedStrikeOfNonOption`] if it records a restated strike, or a
+    ///   split's adjustment, for an instrument that is not an option.
     /// - [`VenueRestoreError::OptionShortUnsecurable`] if it holds a short cash-settled call.
     /// - [`VenueRestoreError::OptionCollateralNotHeld`] if its balances do not hold the collateral
     ///   its short options secure.
@@ -611,11 +637,21 @@ impl SimulatedVenue {
             )
             .chain(
                 snapshot
+                    .impact_windows
+                    .iter()
+                    .map(|(instrument, _)| instrument),
+            )
+            .chain(
+                snapshot
                     .restated_strikes
                     .iter()
                     .map(|(instrument, _)| instrument),
             )
             .chain(&snapshot.lapse_instructed)
+            .chain(snapshot.corporate_actions_by_instrument.iter().flat_map(
+                |(instrument, applied)| std::iter::once(instrument).chain(applied.options()),
+            ))
+            .chain(&snapshot.traded_since_split)
             .find(|instrument| !instruments.contains_key(*instrument))
         {
             return Err(VenueRestoreError::UnknownInstrument(unknown.clone()));
@@ -623,8 +659,13 @@ impl SimulatedVenue {
         // Each list below becomes a map, which would keep one of two entries and drop the other.
         if let Some(repeat) = first_repeat(snapshot.positions.iter().map(|(name, _)| name))
             .or_else(|| first_repeat(snapshot.borrow_prices.iter().map(|(name, _)| name)))
+            .or_else(|| first_repeat(snapshot.impact_windows.iter().map(|(name, _)| name)))
             .or_else(|| first_repeat(snapshot.restated_strikes.iter().map(|(name, _)| name)))
             .or_else(|| first_repeat(&snapshot.lapse_instructed))
+            .or_else(|| {
+                let applied = &snapshot.corporate_actions_by_instrument;
+                first_repeat(applied.iter().map(|(name, _)| name))
+            })
         {
             return Err(VenueRestoreError::DuplicateInstrument(repeat.clone()));
         }
@@ -640,6 +681,16 @@ impl SimulatedVenue {
                 return Err(VenueRestoreError::RestatedStrikeOfNonOption(option.clone()));
             };
             contract.strike = *strike;
+        }
+        // An undo puts back the strike and the collateral of each.
+        let adjusted = snapshot
+            .corporate_actions_by_instrument
+            .iter()
+            .flat_map(|(_, applied)| applied.options());
+        for option in adjusted {
+            if !matches!(instruments[option].kind, InstrumentKind::Option(_)) {
+                return Err(VenueRestoreError::RestatedStrikeOfNonOption(option.clone()));
+            }
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))
@@ -715,11 +766,14 @@ impl SimulatedVenue {
             slippage_draws,
             checkpoint_sequence,
             corporate_actions_applied,
+            corporate_actions_by_instrument,
+            traded_since_split,
             restated_strikes,
             lapse_instructed,
             located,
             stock_calls,
             margin_kind: _,
+            impact_windows,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -765,6 +819,17 @@ impl SimulatedVenue {
                  sets no borrow price window"
             );
         }
+        // One of another length than the snapshot's fills, or lets go, as it next counts a step.
+        match &mut venue.impact {
+            Some(impact) => impact.restore(impact_windows),
+            None if !impact_windows.is_empty() => tracing::warn!(
+                exchange = %config.mocked_exchange,
+                windows = impact_windows.len(),
+                "restored venue drops the market impact windows of its snapshot: the \
+                 configuration sets no market impact"
+            ),
+            None => {}
+        }
         venue.check_collateral_held()?;
         venue
             .resolve_seeded_deadlines()
@@ -772,7 +837,11 @@ impl SimulatedVenue {
         venue.resolve_expiry_rules()?;
         venue.slippage = Slippage::resumed(config.slippage, slippage_draws);
         venue.checkpoint_sequence = checkpoint_sequence;
-        venue.corporate_actions_applied = corporate_actions_applied.into_iter().collect();
+        venue.actions = AppliedActions::restored(
+            corporate_actions_applied,
+            corporate_actions_by_instrument,
+            traded_since_split,
+        );
         venue.restated_strikes = restated_strikes.into_iter().collect();
         venue.lapse_instructed = lapse_instructed.into_iter().collect();
         venue.located = located.into_iter().collect();
