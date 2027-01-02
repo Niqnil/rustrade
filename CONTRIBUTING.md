@@ -356,8 +356,8 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    publishes any that are left and creates the GitHub Release. By hand, lift the 7-day minimum
    publish age (`.cargo/config.toml`) for that one command, since the crates it depends on are
    minutes old. Also skip the local build, so that no build script or proc macro runs while your
-   token is set; the run's validate job has built and tested that commit. The publish workflow does
-   both:
+   token is set; the run's validate job has built and tested that commit. The publish workflow lifts
+   the age and skips the build in the same way:
 
    ```bash
    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p <crate> --no-verify
@@ -373,10 +373,11 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    gh run rerun <run-id> --failed --repo Niqnil/rustrade
    ```
 
-   A re-run uses the same commit. If the fix changes a crate that is already published, release a
-   new version: the old one keeps the content it has, and the crates published after it would
-   depend on that. If the fix changes anything else, bring it to `main` first (steps 3 and 4), then
-   delete the tag and push it again on the new merge commit:
+   A re-run uses the same commit. If the fix changes a file, bring it to `main` first (a PR into
+   `develop`, then step 4). Then check `git diff vx.y.z origin/main`, since all of it would ship as
+   x.y.z. Release a new version instead if the diff changes a crate that is already published, which
+   keeps the content it has, or holds work that does not belong in x.y.z. Otherwise delete the tag
+   and push it again on the new merge commit:
 
    ```bash
    git push origin :refs/tags/vx.y.z
