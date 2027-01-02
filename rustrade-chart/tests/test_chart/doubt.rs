@@ -225,8 +225,8 @@ fn an_outage_is_of_one_exchange() {
         &[
             (1, down(0, "MarketData")),
             (2, down(OTHER, "MarketData")),
-            (3, up(0, "MarketData")),
-            (4, up(OTHER, "MarketData")),
+            (3, up(OTHER, "MarketData")),
+            (4, up(0, "MarketData")),
         ],
     );
     recording.exchanges.push(ExchangeId::BinanceSpot);
@@ -237,8 +237,8 @@ fn an_outage_is_of_one_exchange() {
     let notes: Vec<_> = notes.into_iter().map(|(_, text)| text).collect();
     let [one, two, three, four] = [1, 2, 3, 4].map(at);
     let expected = [
-        format!("{one} to {three}  market data of simulated down"),
-        format!("{two} to {four}  market data of binance_spot down"),
+        format!("{one} to {four}  market data of simulated down"),
+        format!("{two} to {three}  market data of binance_spot down"),
     ];
     assert_eq!(notes, expected);
 }
