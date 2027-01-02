@@ -566,13 +566,15 @@ impl ConnectivityState {
     ///
     /// What `Healthy` does not say:
     /// - **That the connection never dropped.** A client that restores its own connection keeps its
-    ///   stream open meanwhile, and nothing here shows it. Most of the library's live clients do:
-    ///   see [`rustrade_execution::client`].
-    /// - **That the state matches the venue's.** A snapshot corrects no position; the `Engine`
+    ///   stream open meanwhile, and nothing here shows it. All the library's live clients do: see
+    ///   [`rustrade_execution::client`].
+    /// - **That the state matches the venue's.** A snapshot corrects no position. The `Engine`
     ///   reports a difference as
-    ///   [`EngineOutput::PositionDrift`](crate::engine::EngineOutput::PositionDrift). Fills that
-    ///   could not be recovered are reported as
-    ///   [`FillRecoveryGaveUp`](rustrade_execution::AccountEventKind::FillRecoveryGaveUp).
+    ///   [`EngineOutput::PositionDrift`](crate::engine::EngineOutput::PositionDrift), but only for
+    ///   an instrument whose position the snapshot states. A spot coin is a balance there instead.
+    /// - **That no fill was missed.** A recovery that fails is reported as
+    ///   [`FillRecoveryGaveUp`](rustrade_execution::AccountEventKind::FillRecoveryGaveUp), but not
+    ///   every client can tell: its docs say what it recovers.
     /// - **That order requests get through.**
     ///
     /// Only meaningful when [`Self::role()`] says this venue holds an account — see
