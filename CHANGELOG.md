@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-02
+
 ### Added
 
 - **`split_event_instant`** (`rustrade-instrument`, re-exported by `rustrade`, #1392): the instant to
@@ -204,6 +206,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An amend's answer is applied after a cancel sent behind it is refused** (`rustrade`,
+  `rustrade-execution`, #1397). The engine forgot an unanswered amend once a cancel followed it, so
+  when the venue refused the cancel and then made the amend, the order kept its old venue order id,
+  price and quantity. It now returns to awaiting the amend. Meanwhile, a fill on the amend's new
+  venue order id that names the client order id reaches the order's position, and the amend still
+  counts against its in-flight deadline.
+  - **Breaking:** `CancelInFlight` has a new field, `amend`, which holds the unanswered amend as an
+    `UnansweredAmend`, and which `CancelInFlight::new` takes last. State saved before it reads as
+    `None`.
+  - An amend's answer for an order cancelled with no amend unanswered is now ignored, as it is for
+    an open order.
+  - While the amend is unanswered, a report behind the cancel no longer changes the order's price
+    or quantity, as it does not without the cancel: the amend's answer settles them.
+- **A fill no order claims is booked, not lost, in `OmsMode::Hedging`** (`rustrade`, #1398). While
+  an order awaited its venue order id, a fill the engine could not place was held for it, and then
+  dropped by a later cancel's or amend's answer, or held for good. The position was wrong and no
+  counter said so. This took a late fill of an order that had ended with no `PositionId`, and any
+  fill of an order placed outside the engine.
+  - A late fill of an order that ended with no `PositionId` is booked as it arrives, under its order
+    id, and counted on `TearSheet::fills_routed_by_fallback` (it was `fills_unmatched` when no other
+    order awaited its id). The engine keeps the venue ids of the last 64 such orders of each
+    instrument, in the new `InstrumentState::retired_without_position`.
+  - Any other fill held is booked once no answer still to come can claim it, and counted. That can
+    be late when requests of an instrument overlap for long. One naming the client order id of a
+    working order with a `PositionId` waits for the report that names its venue order id, or for the
+    order to end. A fill on the venue order id of a held one is held with it, so the two are not split
+    over positions.
+  - A fill still held when its instrument expires is logged at ERROR and counted on
+    `TearSheet::fills_unallocated`.
+  - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
+    as JSON before it loads with none.
 - **An engine restored from a checkpoint taken after a split knows of the split** (`rustrade`,
   #1436). The engine's half of an `EngineCheckpoint` held its positions alone. An option a 2-for-1
   split had adjusted from 238 to 119 was at 238 again in the restored engine and at 119 in the
@@ -414,20 +447,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now booked to the order's position at once, and one that waited is booked by the amend's answer.
   - **Breaking:** `InstrumentState::update_from_amend_response` returns an `AccountEventApplied`,
     what the fills it books did, and needs `AssetKey: SameAsset` and `InstrumentKey: PartialEq`.
-  - Still open: a fill that names no client order id, when no other order awaits an id.
-- **An amend's answer is applied after a cancel sent behind it is refused** (`rustrade`,
-  `rustrade-execution`, #1397). The engine forgot an unanswered amend once a cancel followed it, so
-  when the venue refused the cancel and then made the amend, the order kept its old venue order id,
-  price and quantity. It now returns to awaiting the amend. Meanwhile, a fill on the amend's new
-  venue order id that names the client order id reaches the order's position, and the amend still
-  counts against its in-flight deadline.
-  - **Breaking:** `CancelInFlight` has a new field, `amend`, which holds the unanswered amend as an
-    `UnansweredAmend`, and which `CancelInFlight::new` takes last. State saved before it reads as
-    `None`.
-  - An amend's answer for an order cancelled with no amend unanswered is now ignored, as it is for
-    an open order.
-  - While the amend is unanswered, a report behind the cancel no longer changes the order's price
-    or quantity, as it does not without the cancel: the amend's answer settles them.
+  - Still open: a fill that names no client order id, when no other order awaits an id, and one
+    of an order cancelled before its amend was answered.
 - **An amended Hyperliquid order is no longer looked up as ended while it rests**
   (`rustrade-execution`, feature `hyperliquid`, #1399). While the replacement of an amended order
   rests, Hyperliquid answers a lookup by client order id with the order it replaced, as cancelled.
@@ -445,25 +466,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   venue order id** (`rustrade`, #1394). In `OmsMode::Hedging`, a fill could wait for a report that
   never came: one that had waited for the report that retired its order, one on an id its order was
   replaced from, and one of an order with an amend in flight. It is now booked under its order id
-  and counted on `TearSheet::fills_routed_by_fallback`.
-- **A fill no order claims is booked, not lost, in `OmsMode::Hedging`** (`rustrade`, #1398). While
-  an order awaited its venue order id, a fill the engine could not place was held for it, and then
-  dropped by a later cancel's or amend's answer, or held for good. The position was wrong and no
-  counter said so. This took a late fill of an order that had ended with no `PositionId`, and any
-  fill of an order placed outside the engine.
-  - A late fill of an order that ended with no `PositionId` is booked as it arrives, under its order
-    id, and counted on `TearSheet::fills_routed_by_fallback` (it was `fills_unmatched` when no other
-    order awaited its id). The engine keeps the venue ids of the last 64 such orders of each
-    instrument, in the new `InstrumentState::retired_without_position`.
-  - Any other fill held is booked once no answer still to come can claim it, and counted. That can
-    be late when requests of an instrument overlap for long. One naming the client order id of a
-    working order with a `PositionId` waits for the report that names its venue order id, or for the
-    order to end. A fill on the venue order id of a held one is held with it, so the two are not split
-    over positions.
-  - A fill still held when its instrument expires is logged at ERROR and counted on
-    `TearSheet::fills_unallocated`.
-  - **Breaking:** `InstrumentState` has a new public field, `retired_without_position`. State saved
-    as JSON before it loads with none.
+  and counted on `TearSheet::fills_routed_by_fallback`. A fill that first arrives after such an
+  order has retired can still be lost this way.
 
 ## [0.26.0] - 2026-12-26
 

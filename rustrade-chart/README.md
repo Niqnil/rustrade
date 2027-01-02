@@ -1,8 +1,8 @@
 # rustrade-chart
 
 Draws a recorded [rustrade](https://github.com/Niqnil/rustrade) run as one interactive HTML file,
-or as SVG and PNG images: candles with the run's fills on them, volume, position, PnL after fees and carry, and drawdown, on
-one time axis.
+or as SVG and PNG images: candles with the run's fills on them, volume, position, PnL after fees and
+carry, and drawdown, on one time axis.
 
 The file needs no server and no network. The script that draws it and all its data are inside, and
 it forbids itself any request. TradingView's logo on the chart is a link to their site.
@@ -33,10 +33,11 @@ it forbids itself any request. TradingView's logo on the chart is a link to thei
 
 ```toml
 [dependencies]
-rustrade-chart = "0.27"
+rustrade-chart = "0.28"
 ```
 
-Record the run (`BacktestArgsConstant::with_recording`, or a `Recorder` beside a `SimStepper`), then:
+Record the run: `BacktestArgsConstant::with_recording` for a backtest, `SystemBuild::with_recording`
+for a live or paper one, or a `Recorder` beside a loop of your own, such as a `SimStepper`'s. Then:
 
 ```rust,ignore
 let html = Chart::new(&recording)
