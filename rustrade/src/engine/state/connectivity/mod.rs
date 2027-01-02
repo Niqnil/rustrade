@@ -150,11 +150,18 @@ impl ConnectivityStates {
     /// Updates from an exchange AccountStream event, setting the `ConnectivityState` account
     /// connection to [`Health::Healthy`] if it was not previously.
     ///
+    /// Call it only for an event that shows the stream is up.
+    /// [`EngineState::update_from_account`] does so for an account
+    /// [`Snapshot`](rustrade_execution::AccountEventKind::Snapshot) alone, since the answers to
+    /// order requests are account events too and can arrive while the stream is down.
+    ///
     /// # Panics
     /// Panics if no `ConnectivityState` is associated with the `ExchangeIndex`, on every call, as
     /// [`Self::connectivity_index`] does. The index is derived from the same
     /// [`IndexedInstruments`] this collection was built from, so an out-of-range one is a library
     /// bug.
+    ///
+    /// [`EngineState::update_from_account`]: crate::engine::state::EngineState::update_from_account
     pub fn update_from_account_event(&mut self, exchange: &ExchangeIndex) {
         if self.connectivity_index(exchange).account == Health::Healthy {
             return;
@@ -555,7 +562,9 @@ impl ConnectivityState {
         self.market_data
     }
 
-    /// Status of the account and execution connection.
+    /// Status of the account stream. After a disconnect it is [`Health::Healthy`] again once the
+    /// reopened stream's account snapshot is applied, so the state is then back in step with the
+    /// venue. Whether order requests get through is not part of it.
     ///
     /// Only meaningful when [`Self::role()`] says this venue holds an account — see
     /// [`Self::market_data()`] for the mirror case.

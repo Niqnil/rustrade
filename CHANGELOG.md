@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A venue's account reads as healthy only once its account stream is back** (`rustrade`, #1451).
+  While the stream was down, the answer to any order request set the account's `Health` to
+  `Healthy`, even a cancel that failed because the venue could not be reached. The health stayed
+  wrong until the stream was back, so a strategy or monitor reading it, or
+  `ConnectivityStates::global()`, saw a healthy venue while fills were not arriving. Now only an
+  account `Snapshot` sets it. Every stream the `ExecutionManager` opens delivers one, and so does
+  every simulated venue at the start.
+  - **Breaking** if you pass account events to an `Engine` or an `EngineState` yourself and never
+    pass a snapshot: the account is never `Healthy`. Pass an `AccountEventKind::Snapshot` at the
+    start and after each reconnect.
+
 ## [0.28.0] - 2027-01-02
 
 ### Added
