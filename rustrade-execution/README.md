@@ -74,8 +74,10 @@ charges interest on its loans, and `with_stock_borrow` the borrow and locate fee
 hard-to-borrow shorts.
 
 `MockExecutionConfig::market_impact` charges a taker for its size where the market data shows no size
-on offer, as with candles or trades alone. It is off by default: such a taker then fills whole at one
-price, however large.
+on offer, as with candles or trades alone, and fills no more than a set share of recent volume. It
+rejects takers until it has seen enough trading to measure that, by default a day of it, or has been
+given it with `SimulatedVenue::with_market_history`. It is off by default: such a taker then fills
+whole at one price, however large.
 
 `ExecutionClient::amend_support` says what a client can change on a working order. Alpaca,
 Hyperliquid and IBKR amend its price, quantity and trigger price; Binance Spot only lowers its

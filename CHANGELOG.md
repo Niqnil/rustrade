@@ -191,8 +191,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     at the split's own instant reaches the engine before the split. A split with fills still on
     their way can now be undone, where the run ended with an error.
   - `SimulatedVenue::apply_corporate_action`, `request_corporate_action` and
-    `MockExchangeRequest::corporate_action` take the action as the new `VenueCorporateAction`. A
-    caller driving a venue itself passes its events on to the engine, in place of its own split.
+    `MockExchangeRequest::corporate_action` take the action as the new `VenueCorporateAction`, and
+    `MockExchangeRequestKind::CorporateAction` holds it as `action`, in place of `id`, `instrument`,
+    `kind` and `policy`, beside the new `on_applied`. A caller driving a venue itself passes its
+    events on to the engine, in place of its own split.
   - An order or amend the venue takes after the split is on the terms it was sent with there, so
     the engine no longer rescales one still unanswered when it applies a venue's split.
   - Code that hands account events to `Engine::update_from_account_stream` itself gets this one back
