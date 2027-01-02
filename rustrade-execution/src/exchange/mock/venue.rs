@@ -118,6 +118,7 @@ pub use config::{
 pub use corporate_action::{
     CorporateActionOutcome, CorporateActionRefusal, CorporateActionResponse,
 };
+pub use impact::MarketHistoryError;
 pub use snapshot::{SimulatedVenueSnapshot, VenueCheckpoint, VenueRestoreError};
 
 use impact::VolumeAsOf;

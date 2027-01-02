@@ -38,7 +38,7 @@ use crate::{
     engine::{Engine, in_flight::InFlightDeadlines},
     execution::sim::{
         SimExecutionBuild, SimExecutionBuilder, SimRunner, SimVenueOptions, VenueMarketUpdate,
-        log_venue_summary,
+        log_venue_summary, with_histories_counted,
     },
 };
 use fnv::{FnvHashMap, FnvHashSet};
@@ -446,6 +446,10 @@ where
 /// case there is no result: orders matched against part of the feed cannot be told from orders
 /// matched against all of it.
 ///
+/// Returns [`RustradeError::ExecutionBuilder`] when a simulated venue cannot be built, and when its
+/// [market history](SimVenueOptions::with_market_history) has a bar that ended after the run's
+/// first event, or a trade at it or later.
+///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are
 /// asserted at the `Engine::process_with_audit` seam (see the `test_corporate_action_*` tests). The
@@ -709,6 +713,9 @@ where
             },
         )?
         .build();
+    // A returned error here, where the runner would panic: it depends on the data's start.
+    let venues =
+        with_histories_counted(venues, clock_start).map_err(RustradeError::ExecutionBuilder)?;
 
     // The same derivation `SystemBuilder` performs when it builds the state itself. Read before
     // `execution_tx_map` is moved into the Engine below.

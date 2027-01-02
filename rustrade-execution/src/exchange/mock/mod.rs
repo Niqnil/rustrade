@@ -32,8 +32,8 @@ pub mod venue;
 
 pub use venue::{
     AmendOutcome, CancelOutcome, CorporateActionOutcome, CorporateActionRefusal,
-    CorporateActionResponse, ExternalChange, OpenOutcome, SimulatedVenue, VenueInstrumentMarket,
-    VenueOutcome,
+    CorporateActionResponse, ExternalChange, MarketHistoryError, OpenOutcome, SimulatedVenue,
+    VenueInstrumentMarket, VenueOutcome,
 };
 
 /// The clock a [`market-driven`](MockExchange::new_market_driven) [`MockExchange`] stamps

@@ -4,7 +4,7 @@ use crate::{
     execution::{
         builder::{generate_mock_exchange_instruments, validate_supported_instrument_kinds},
         request::ExecutionRequest,
-        sim::{SimStart, SimStartError, SimVenue},
+        sim::{MarketHistory, SimStart, SimStartError, SimVenue},
     },
 };
 use fnv::FnvHashMap;
@@ -81,6 +81,11 @@ pub struct SimVenueOptions {
     /// sessions. `None` uses the configured ones, if any. With neither, the venue refuses a day
     /// limit order on an instrument no override matches, and trades at every hour.
     pub session_calendar: Option<(Arc<dyn SessionCalendar>, ClosedSessionPolicy)>,
+    /// What traded before the session, for the venue's market impact to measure an order's size
+    /// against from the start — see [`MarketHistory`]. `None` leaves that window to fill from the
+    /// market the venue observes, and it refuses an order that takes until it has. Needs
+    /// [`MockExecutionConfig::market_impact`]: adding a venue without it is refused.
+    pub market_history: Option<MarketHistory>,
 }
 
 impl SimVenueOptions {
@@ -139,6 +144,22 @@ impl SimVenueOptions {
         self.session_calendar = Some((calendar, when_closed));
         self
     }
+
+    /// These options, with what traded before the session in `history`, so that the venue can
+    /// price an order's share of recent volume from the session's first instant — see
+    /// [`MarketHistory`].
+    ///
+    /// Of `history`, a venue counts the instruments it lists, so the venues of several exchanges
+    /// can be given the same one. One that holds nothing of them is refused when the venue is
+    /// added. The same options serve a backtest and, through
+    /// [`PaperOptions::with_venue`](crate::execution::paper::PaperOptions::with_venue), paper
+    /// trading. On a paper venue restored from a checkpoint, the history adds what traded while it
+    /// was down.
+    #[must_use]
+    pub fn with_market_history(mut self, history: MarketHistory) -> Self {
+        self.market_history = Some(history);
+        self
+    }
 }
 
 /// The market-driven [`SimulatedVenue`] `config` describes, modelling what `options` add to it,
@@ -158,7 +179,13 @@ impl SimVenueOptions {
 /// - `restore` is refused by [`SimulatedVenue::from_snapshot`], or is of a venue that was not
 ///   market-driven;
 /// - `options` carries a [`session_calendar`](SimVenueOptions::session_calendar) that cannot
-///   place the close of a day order seeded in `config` or held in `restore`.
+///   place the close of a day order seeded in `config` or held in `restore`;
+/// - `options` carries a [`market_history`](SimVenueOptions::market_history) while `config` has no
+///   [`market_impact`](MockExecutionConfig::market_impact), or one that holds nothing of an
+///   instrument the venue lists, or that names one not indexed.
+///
+/// The venue has not counted that history yet: [`MarketHistory::fill`] needs the instant its
+/// session starts at, which only the caller knows.
 ///
 /// # Panics
 /// If an instrument executed on the venue has a kind the venue cannot model: callers check
@@ -176,6 +203,7 @@ pub(crate) fn market_driven_venue(
         margin_interest,
         stock_borrow,
         session_calendar,
+        market_history,
     } = options;
 
     let exchange = config.mocked_exchange;
@@ -185,6 +213,20 @@ pub(crate) fn market_driven_venue(
             "simulated venue {exchange} has a margin interest model but no spot_margin: a cash \
              account takes no loans to charge"
         )));
+    }
+
+    if let Some(history) = market_history {
+        let used = match config.market_impact {
+            Some(_) => {
+                history.check_used_by(&generate_execution_instrument_map(instruments, exchange)?)
+            }
+            None => Err("it has no market_impact, whose window the history fills".to_string()),
+        };
+        used.map_err(|reason| {
+            RustradeError::ExecutionBuilder(format!(
+                "simulated venue {exchange} cannot use its market history: {reason}"
+            ))
+        })?;
     }
 
     // A calendar in the options replaces the configured sessions, so the venue is built without
@@ -328,7 +370,11 @@ impl<'a> SimExecutionBuilder<'a> {
     /// [`margin_interest`](SimVenueOptions::margin_interest) model while `config` has no
     /// [`spot_margin`](MockExecutionConfig::spot_margin), or a
     /// [`stock_borrow`](SimVenueOptions::stock_borrow) that
-    /// [`SimulatedVenue::with_stock_borrow`] refuses.
+    /// [`SimulatedVenue::with_stock_borrow`] refuses. So too for a
+    /// [`market_history`](SimVenueOptions::market_history) while `config` has no
+    /// [`market_impact`](MockExecutionConfig::market_impact), one that holds no bar or trade of an
+    /// instrument this venue lists, or one that names an instrument not indexed. One that goes on
+    /// into the session is refused by what runs it, which knows when that starts.
     pub fn add_venue_with_options(
         self,
         config: MockExecutionConfig,
@@ -369,6 +415,7 @@ impl<'a> SimExecutionBuilder<'a> {
 
         // Market-driven: `SimRunner::poll_next` routes every source market event to this venue
         // before the `Engine` sees it, which is what lets it accept resting orders.
+        let market_history = options.market_history.clone();
         let venue = market_driven_venue(&config, options, self.instruments, None)?;
 
         let instrument_map = generate_execution_instrument_map(self.instruments, exchange)?;
@@ -393,6 +440,7 @@ impl<'a> SimExecutionBuilder<'a> {
             to_venue,
             from_venue,
             position_seeds,
+            market_history,
         };
 
         self.venues.insert(index, venue);
