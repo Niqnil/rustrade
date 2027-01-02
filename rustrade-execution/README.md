@@ -73,9 +73,9 @@ can be set to call and liquidate an account that falls short. `SimulatedVenue::w
 charges interest on its loans, and `with_stock_borrow` the borrow and locate fees on its
 hard-to-borrow shorts.
 
-`MockExecutionConfig::market_impact` makes an order that takes pay for its size where the market data
-shows none on offer, as candles and trades alone do not. It is off by default, and then such an order
-fills whole at one price, however large.
+`MockExecutionConfig::market_impact` charges a taker for its size where the market data shows no size
+on offer, as with candles or trades alone. It is off by default: such a taker then fills whole at one
+price, however large.
 
 `ExecutionClient::amend_support` says what a client can change on a working order. Alpaca,
 Hyperliquid and IBKR amend its price, quantity and trigger price; Binance Spot only lowers its
