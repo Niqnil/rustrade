@@ -147,10 +147,12 @@
     const times = data.t.map((delta) => (clock += delta) / 1000);
     // Gives `series` the values it has at `slots`. Zoomed out, the library merges a series' points by their number,
     // as if there were one on every bar, so a line of few would lose points far apart on the screen. This has it
-    // wait until even the widest gap between two of them is thinner than a pixel.
+    // wait until even the widest gap between two of them is thinner than a pixel. Half of that, since the last
+    // points merged can be nearly twice as many as the others. A power of two, since the library merges a series
+    // anew only when the zoom passes a doubling.
     const plot = (series, slots, values) => {
       const widest = slots.reduce((most, slot, at) => (at ? Math.max(most, slot - slots[at - 1]) : most), 1);
-      series.applyOptions({ conflationThresholdFactor: 1 / widest });
+      series.applyOptions({ conflationThresholdFactor: widest > 1 ? 1 / 2 ** (Math.ceil(Math.log2(widest)) + 1) : 1 });
       series.setData(slots.map((slot, at) => ({ time: times[slot], value: values[at] })));
     };
     // The same, of a value or null for every slot.
