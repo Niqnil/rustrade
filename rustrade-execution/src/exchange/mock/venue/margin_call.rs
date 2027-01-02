@@ -635,14 +635,14 @@ impl SimulatedVenue {
             after,
         );
         let quantity = wanted.min(available);
-        let price = price_of(quantity);
-        (quantity > Decimal::ZERO && price > Decimal::ZERO).then(|| Closing {
+        (quantity > Decimal::ZERO).then(|| Closing {
             cut_short: quantity < wanted,
             trade: ForcedTrade {
                 instrument,
                 terms,
                 side,
-                price,
+                // Above zero, as the price for the estimate is: no cost takes one below.
+                price: price_of(quantity),
                 quantity,
             },
         })
@@ -802,7 +802,23 @@ mod tests {
             assert_eq!(least("300", |q| d("1000") - q), d("300"));
             assert_eq!(least("2.5", |q| d("2.2") - q), d("2.5"));
             assert_eq!(least("0.5", |q| d("0.2") - q), d("0.5"));
+
+            let in_tens = least_ending(d("300"), d("10"), sized, |q| d("95") - q);
+            assert_eq!(in_tens, d("100"));
         }
+    }
+
+    /// Each quantity tried is settled in full, so a large position takes few of them.
+    #[test]
+    fn a_large_position_is_searched_in_few_tries() {
+        let tried = std::cell::Cell::new(0);
+        let after = |quantity: Decimal| {
+            tried.set(tried.get() + 1);
+            d("700000") - quantity
+        };
+        let least = least_ending(d("1000000"), Decimal::ONE, true, after);
+        assert_eq!(least, d("700000"));
+        assert!(tried.get() < 200, "{}", tried.get());
     }
 
     #[test]

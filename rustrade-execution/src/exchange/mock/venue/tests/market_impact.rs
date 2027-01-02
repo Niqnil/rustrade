@@ -824,6 +824,44 @@ fn a_restored_venue_prices_as_the_original_would() {
             .iter()
             .any(|line| line.message().contains("drops the market impact windows"))
     );
+    // Nothing to say where there is none to drop.
+    let (_, logged) = logs::capture(|| {
+        SimulatedVenue::from_snapshot(&without, spot_instruments(), dropped.snapshot()).unwrap()
+    });
+    assert!(logged.is_empty(), "{logged:?}");
+}
+
+/// Of bars shorter than a step, those joined so far are counted with the ones after a restore.
+#[test]
+fn a_restored_venue_goes_on_with_the_step_under_way() {
+    let window = MINUTE * 480;
+    let config = config().with_market_impact(impact().with_window(window).unwrap());
+    let mut venue = venue_of(&config);
+    feed(&mut venue, 0, &[("100", "100", "1")]);
+    let json = serde_json::to_string(&venue.snapshot()).unwrap();
+    let read = serde_json::from_str(&json).unwrap();
+    let mut venue = SimulatedVenue::from_snapshot(&config, spot_instruments(), read).unwrap();
+    feed(&mut venue, 60, &[("100", "100", "1")]);
+    let reason = refusal(&buy(&mut venue, "1"));
+    assert!(reason.contains("has 120s in 1"), "{reason}");
+}
+
+/// A bar that lacked its volume is counted once it is corrected. One that began only now, as the
+/// second of two stamped ahead of the venue's clock does, covers nothing and is left out.
+#[test]
+fn a_bar_after_one_with_no_volume_counts_where_it_covers_any_time() {
+    let counted = |first: i64, second: i64| {
+        let mut venue = venue_of(&config());
+        let unsized_bar = bar("100", "100", "4").bar.unwrap().with_volume(None);
+        let unsized_bar = MarketObservation::new(traded("100")).with_bar(Some(unsized_bar));
+        for (observation, stamp) in [(unsized_bar, first), (bar("100", "100", "4"), second)] {
+            let observation = observation.with_as_of(Some(time(stamp)));
+            assert!(observe(&mut venue, observation, 60).is_empty());
+        }
+        windows(&venue.snapshot()).1.len()
+    };
+    assert_eq!(counted(60, 60), 1);
+    assert_eq!(counted(100, 110), 0);
 }
 
 #[test]
@@ -1007,10 +1045,10 @@ fn a_step_of_trades_moves_from_its_first_to_its_latest() {
         assert!(observe(&mut venue, trade, seconds).is_empty());
     }
     for nth in 0..240 {
-        assert!(observe(&mut venue, print("200", "1"), 100 + nth * 60).is_empty());
+        assert!(observe(&mut venue, print("100", "1"), 100 + nth * 60).is_empty());
     }
-    // From 100 to 200 in a step of three trades, then 239 steps of one.
-    assert_near(fill(&buy(&mut venue, "1")).1, "204.285496");
+    // From 100 to 200 in a step of three trades, then back by the next, so moves of 100% and 50%.
+    assert_near(fill(&buy(&mut venue, "1")).1, "102.395665");
 }
 
 /// Bars shorter than a step are joined into one, which moves from its first bar to its last.
