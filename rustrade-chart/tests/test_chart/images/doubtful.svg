@@ -51,7 +51,7 @@
 <text x="26" y="462">Drawdown of the total, usd</text>
 <path d="M151.00 471.0h69.50v40.2h-69.50z" fill="#e57373" shape-rendering="crispEdges"/>
 <text x="185.8" y="523.2" text-anchor="middle">worst -200</text>
-<path d="M602.8 122.0l4 4l-4 4l-4 -4z" fill="#949ba7"/>
 <path d="M463.8 122.0l4 4l-4 4l-4 -4z" fill="#dfe3e8"/>
+<path d="M602.8 132.0l4 4l-4 4l-4 -4z" fill="#949ba7"/>
 <text x="12" y="588" fill="#949ba7">Times are UTC.</text>
 </svg>

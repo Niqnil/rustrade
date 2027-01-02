@@ -320,6 +320,14 @@ fn edges(svg: &str, colour: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Where the top of a diamond is, if `path` is one.
+fn diamond(path: &str) -> Option<(f64, f64)> {
+    let (_, start) = path.split_once("d=\"M")?;
+    let (at, _) = start.split_once("l4 4l-4 4l-4 -4z")?;
+    let (x, y) = at.split_once(' ')?;
+    Some((x.parse().unwrap(), y.parse().unwrap()))
+}
+
 /// The left and right of each band of `colour`.
 fn bands(svg: &str, colour: &str) -> Vec<(f64, f64)> {
     let mut bands = edges(svg, colour);
@@ -452,18 +460,21 @@ fn outages_merged_into_one_place_share_a_band() {
     assert!((share - 0.2).abs() < 0.01, "{share}");
 }
 
-/// What this version cannot read never hides what it can.
+/// A difference and a mark that cannot be read are both seen where they are at one place.
 #[test]
-fn a_difference_is_drawn_over_an_unread_mark() {
+fn a_difference_and_an_unread_mark_do_not_hide_each_other() {
     let marks = [(2, drift(AAA)), (2, json!("Later"))];
     let svg = image_of(&marked(run(ROUND_TRIP), &marks), &ImageOptions::default());
-    // The last of each colour, since its first is the legend's.
     let [differed, unread] = ["#1c2026", "#69707d"].map(|colour| {
-        let diamond = format!("l4 4l-4 4l-4 -4z\" fill=\"{colour}\"");
-        assert_eq!(svg.matches(&diamond).count(), 2);
-        svg.rfind(&diamond).unwrap()
+        let signs = image::paths(&svg, "fill", colour);
+        let diamonds: Vec<_> = signs.iter().filter_map(|sign| diamond(sign)).collect();
+        assert_eq!(diamonds.len(), 2, "{colour}");
+        // After the legend's.
+        diamonds[1]
     });
-    assert!(unread < differed);
+    assert_eq!(differed.0, unread.0);
+    // A diamond is 8 high.
+    assert!(unread.1 >= differed.1 + 8.0, "{differed:?} {unread:?}");
 }
 
 /// Many differences found at one place of an image have one marker.

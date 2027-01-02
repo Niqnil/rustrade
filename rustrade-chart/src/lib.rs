@@ -91,12 +91,12 @@
 //!   recovery gave up reading.
 //! - **Position differed from the venue's:** a diamond at the top, where the two were compared.
 //!   They may have differed for longer.
-//! - **A mark this version cannot read:** a grey diamond, in every view. Usually a later version of
-//!   the library recorded it. A damaged one looks the same.
+//! - **A mark this version cannot read:** a grey diamond, a row lower, in every view. Usually a
+//!   later version of the library recorded it. A damaged one looks the same.
 //!
 //! An instrument's view has the marks that concern that instrument. The total PnL drawn in it is of
-//! every instrument quoted in the asset, and what may have left the others' part of it wrong is
-//! only in the total's own view.
+//! every instrument quoted in the asset, and what may have left the others' part of it wrong is not
+//! marked there. The total's own view has the marks of them all.
 //!
 //! A part with no mark is not known to be complete: see the
 //! [limits of a recording](rustrade::recording#limits).

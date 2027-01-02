@@ -55,25 +55,34 @@
     return `rgba(${red}, ${green}, ${blue}, ${(opacity / 255).toFixed(3)})`;
   };
 
-  // Draws where the view is in doubt, behind everything in each pane: a tint where prices or fills may be
-  // missing, with a solid edge at its top or its bottom by which the two are told apart, and a diamond at the
-  // top of the first pane for what is of one instant. Apart from `draw` for the same reason as `explain`.
+  // Draws where the view is in doubt. Behind everything in each pane, a tint where prices or fills may be missing,
+  // with a solid edge at its top or its bottom by which the two are told apart. Over everything at the top of the
+  // first pane, a diamond for what is of one instant, in a second row for what cannot be read, so that neither
+  // kind hides the other. Apart from `draw` for the same reason as `explain`.
   const shade = (chart, doubted, colour) => {
     const scale = chart.timeScale();
     const colours = { prices: colour('--prices'), fills: colour('--fills'), position: colour('--text'), unread: colour('--soft') };
-    const paint = (first) => (target) => target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio: across, verticalPixelRatio: down }) => {
+    const paint = (diamonds) => (target) => target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio: across, verticalPixelRatio: down }) => {
       const half = scale.options().barSpacing / 2;
-      // The first of a legend is drawn last, so that no other hides it.
-      for (const { cause, form, s: stretches } of [...doubted].reverse()) {
-        const lasts = form !== 'diamond';
-        if (!lasts && !first) continue;
+      for (const { cause, form, s: stretches } of doubted) {
+        if ((form === 'diamond') !== diamonds) continue;
         context.fillStyle = colours[cause];
         // Zoomed out, several can be on one pixel. They come in order, so each starts where the last ended.
         let done = -Infinity;
         for (const [from, to] of stretches) {
           // The library places whole slots only.
           const left = scale.logicalToCoordinate(from) - half, right = scale.logicalToCoordinate(to) + half;
-          if (lasts) {
+          if (diamonds) {
+            const middle = Math.round((left + right) / 2 * across), wing = 4 * across, top = (cause === 'unread' ? 14 : 4) * down;
+            if (middle <= done || middle < -wing || middle > bitmapSize.width + wing) continue;
+            done = middle;
+            context.beginPath();
+            context.moveTo(middle, top);
+            context.lineTo(middle + wing, top + 4 * down);
+            context.lineTo(middle, top + 8 * down);
+            context.lineTo(middle - wing, top + 4 * down);
+            context.fill();
+          } else {
             const start = Math.max(Math.round(left * across), done, 0);
             const end = Math.min(Math.max(Math.round(right * across), Math.round(left * across) + Math.ceil(across)), bitmapSize.width);
             if (end <= start) continue;
@@ -85,23 +94,14 @@
             // Wide enough to see, however short the outage.
             const more = Math.max(0, Math.round((LEAST_EDGE * across - (end - start)) / 2));
             context.fillRect(start - more, form === 'top' ? 0 : bitmapSize.height - edge, end - start + 2 * more, edge);
-          } else {
-            const middle = Math.round((left + right) / 2 * across), wing = 4 * across, top = 4 * down;
-            if (middle <= done || middle < -wing || middle > bitmapSize.width + wing) continue;
-            done = middle;
-            context.beginPath();
-            context.moveTo(middle, top);
-            context.lineTo(middle + wing, top + 4 * down);
-            context.lineTo(middle, top + 8 * down);
-            context.lineTo(middle - wing, top + 4 * down);
-            context.fill();
           }
         }
       }
     });
+    const layer = (where, diamonds) => ({ zOrder: () => where, renderer: () => ({ draw: paint(diamonds) }) });
     chart.panes().forEach((pane, number) => {
-      const view = { zOrder: () => 'bottom', renderer: () => ({ draw: paint(number === 0) }) };
-      pane.attachPrimitive({ paneViews: () => [view] });
+      const layers = number === 0 ? [layer('bottom', false), layer('top', true)] : [layer('bottom', false)];
+      pane.attachPrimitive({ paneViews: () => layers });
     });
   };
 

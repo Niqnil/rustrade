@@ -700,17 +700,20 @@ impl<'a> Drawing<'a> {
         Ok(())
     }
 
-    /// What is in doubt at one instant, at the top of the first panel.
+    /// What is in doubt at one instant, at the top of the first panel. What cannot be read has a
+    /// row of its own, so that neither kind hides the other.
     fn diamonds(&mut self, doubts: &Doubts, frames: &[Frame]) -> std::fmt::Result {
         let Some(first) = frames.first() else {
             return Ok(());
         };
-        // The first of the legend is drawn last, so that no other hides it.
-        let instants = doubts.iter().rev();
-        for (cause, stretches) in instants.filter(|(cause, _)| cause.form() == Form::Diamond) {
+        for (cause, stretches) in doubts {
+            if cause.form() != Form::Diamond {
+                continue;
+            }
             let colour = self.palette.of_cause(*cause);
+            let row = if *cause == Cause::Unread { 17.0 } else { 7.0 };
             for (place, _) in self.across(*cause, stretches) {
-                self.shape(Sign::Diamond, (self.x(place), first.plot + 7.0), colour)?;
+                self.shape(Sign::Diamond, (self.x(place), first.plot + row), colour)?;
             }
         }
         Ok(())
