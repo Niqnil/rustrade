@@ -4731,7 +4731,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "derive_more 2.1.1",
@@ -4762,7 +4762,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-chart"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-data"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-stream",
  "criterion",
@@ -4832,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-execution"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "binance-sdk",
@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-instrument"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "derive_more 2.1.1",
@@ -4898,7 +4898,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-integration"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4938,7 +4938,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-macro"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "convert_case 0.12.0",
  "proc-macro2",
@@ -4948,7 +4948,7 @@ dependencies = [
 
 [[package]]
 name = "rustrade-pricing"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "jiff",
