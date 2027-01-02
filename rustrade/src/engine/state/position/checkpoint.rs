@@ -55,12 +55,16 @@ use thiserror::Error;
 /// latter to the venue again after the restore, before trading on: until then the venue holds the
 /// old scale.
 ///
-/// If the stream lost a split before the checkpoint, the venue's half alone has it. Make the same
-/// call again then, once the engine has the restored venue's first account snapshot and before
-/// trading on: the venue announces the split again, with a report of each open order it concerns.
-/// That brings the engine level only if neither the instrument nor an option on it has traded since
-/// the split. An engine rescales the fills it was told of since with the rest, and refuses to undo
-/// a split it has seen traded. See
+/// If the stream lost a split before the checkpoint, the venue's half alone has it. Call the venue
+/// for it again then, with the same arguments, once the engine has the restored venue's first
+/// account snapshot and before trading on: the venue announces the split again, with a report of
+/// each open order it concerns. That brings the engine level with the venue only if neither the
+/// instrument nor an option the split adjusted has traded since. Otherwise the engine rescales the
+/// fills of them it was told of since with the rest, and the venue refuses to undo the split.
+///
+/// If the stream lost the undoing of a split, call the venue for the undoing again in the same way.
+/// An engine told of a fill of the instrument, or of an option the split adjusted, since the
+/// undoing refuses it and keeps the split. See
 /// [`PaperVenue::apply_corporate_action`](crate::execution::paper::PaperVenue::apply_corporate_action).
 ///
 /// A checkpoint written before [`corporate_actions`](Self::corporate_actions) existed (0.27.0 and
