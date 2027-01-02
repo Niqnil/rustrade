@@ -2,17 +2,16 @@
 //! [`MarketHistory`].
 
 use super::market::{VenueMarketUpdate, observe};
-use crate::error::RustradeError;
 use fnv::FnvHashMap;
 use jiff::Timestamp;
 use rustrade_data::event::MarketEvent;
 use rustrade_execution::{
-    exchange::mock::SimulatedVenue,
-    map::generate_execution_instrument_map,
+    exchange::mock::{MarketHistoryError, SimulatedVenue},
+    map::ExecutionInstrumentMap,
     market::{MarketBar, MarketObservation, MarketSnapshot, MarketTrade},
 };
-use rustrade_instrument::{index::IndexedInstruments, instrument::InstrumentIndex};
-use std::sync::Arc;
+use rustrade_instrument::instrument::InstrumentIndex;
+use std::{fmt, sync::Arc};
 
 /// The bars and trades of some instruments from before a session starts, which fill the window a
 /// simulated venue measures market impact over
@@ -25,11 +24,23 @@ use std::sync::Arc;
 /// [`SimulatedVenue::with_market_history`].
 ///
 /// It is held in memory, and a clone shares it, so every run of a sweep can be given the same one.
-/// Only the last window of it counts. Bars do as well as trades here and are far fewer: a day of
+/// Only the last window of it counts, and every venue built reads all of it again, so give it
+/// little more than the window needs. Bars do as well as trades here and are far fewer: a day of
 /// one-minute bars is 1,440 of them an instrument.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MarketHistory {
     traded: Arc<[PastTrading]>,
+}
+
+/// Manual, so that options printed in a log do not print every bar and trade.
+impl fmt::Debug for MarketHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarketHistory")
+            .field("len", &self.len())
+            .field("first", &self.traded.first().map(|past| past.time))
+            .field("last", &self.traded.last().map(|past| past.time))
+            .finish()
+    }
 }
 
 /// One bar that ended, or trade that happened, at `time`.
@@ -65,10 +76,11 @@ impl MarketHistory {
     ///
     /// # Caller obligations
     /// - Every bar has ended by the session's start, and every trade is from before it. What builds
-    ///   or runs the session refuses a history that goes on into it. For a live feed that is the
-    ///   instant the venue is added, so leave out the bar still under way.
+    ///   or runs the session refuses a history that goes on into it. A paper venue's session starts
+    ///   when the venue is added, so leave out the bar still under way.
     /// - Prices and volumes are on the scale the instrument trades at when the session starts:
-    ///   restated for every split by then.
+    ///   restated for every split by then. Leave out an instrument whose split a restored paper
+    ///   venue is still to be told of: its window is on the scale from before the split.
     pub fn new<Kind>(events: impl IntoIterator<Item = MarketEvent<InstrumentIndex, Kind>>) -> Self
     where
         Kind: VenueMarketUpdate,
@@ -96,49 +108,51 @@ impl MarketHistory {
         Self { traded }
     }
 
-    /// `venue`, having counted what this holds of the instruments it lists.
-    ///
-    /// # Errors
-    /// [`RustradeError::ExecutionBuilder`] if the venue refuses it, if it names an instrument not
-    /// in `instruments`, or if it holds nothing of an instrument `venue` lists.
-    pub(super) fn fill(
-        &self,
-        venue: SimulatedVenue,
-        instruments: &IndexedInstruments,
-    ) -> Result<SimulatedVenue, RustradeError> {
-        let exchange = venue.exchange;
-        let refused = |reason: String| {
-            RustradeError::ExecutionBuilder(format!(
-                "simulated venue {exchange} cannot use its market history: {reason}"
-            ))
-        };
-        let listed = instruments.instruments().len();
+    /// How many bars and trades this holds, of every instrument.
+    pub fn len(&self) -> usize {
+        self.traded.len()
+    }
+
+    /// Whether this holds no bar and no trade, as one made of quotes alone does.
+    pub fn is_empty(&self) -> bool {
+        self.traded.is_empty()
+    }
+
+    /// Checks that this holds something of an instrument `map`'s venue lists, and names none that
+    /// is not in `map`, or says why not.
+    pub(super) fn check_used_by(&self, map: &ExecutionInstrumentMap) -> Result<(), String> {
+        let indexed = map.instruments.len();
         if let Some(unknown) = self
             .traded
             .iter()
-            .find(|past| past.instrument.index() >= listed)
+            .find(|past| past.instrument.index() >= indexed)
         {
-            return Err(refused(format!(
-                "it names instrument {}, and {listed} are indexed",
+            return Err(format!(
+                "it names instrument {}, and {indexed} are indexed",
                 unknown.instrument.index()
-            )));
-        }
-        let map = generate_execution_instrument_map(instruments, exchange)?;
-        let mut own = self
-            .traded
-            .iter()
-            .filter_map(|past| {
-                let name = map.find_own_instrument_name_exchange(past.instrument)?;
-                Some((name, past.time, past.observation()))
-            })
-            .peekable();
-        if own.peek().is_none() {
-            return Err(refused(
-                "it holds no bar or trade of an instrument the venue lists".to_string(),
             ));
         }
-        venue
-            .with_market_history(own)
-            .map_err(|error| refused(error.to_string()))
+        match self.traded.iter().any(|past| {
+            map.find_own_instrument_name_exchange(past.instrument)
+                .is_some()
+        }) {
+            true => Ok(()),
+            false => Err("it holds no bar or trade of an instrument the venue lists".to_string()),
+        }
+    }
+
+    /// `venue`, having counted what this holds of the instruments it lists, by the names `map`
+    /// gives them, as what traded before a session that starts at `start`.
+    pub(crate) fn fill(
+        &self,
+        venue: SimulatedVenue,
+        map: &ExecutionInstrumentMap,
+        start: Timestamp,
+    ) -> Result<SimulatedVenue, MarketHistoryError> {
+        let own = self.traded.iter().filter_map(|past| {
+            let name = map.find_own_instrument_name_exchange(past.instrument)?;
+            Some((name, past.time, past.observation()))
+        });
+        venue.with_market_history(start, own)
     }
 }

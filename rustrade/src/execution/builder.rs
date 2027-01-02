@@ -349,10 +349,15 @@ impl<'a> ExecutionBuilder<'a> {
                 Some(checkpoint.venue.snapshot)
             }
         };
-        let venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
-        venue.check_market_history(venue_clock()).map_err(|error| {
-            RustradeError::ExecutionBuilder(format!("paper venue {exchange}: {error}"))
-        })?;
+        let market_history = venue_options.market_history.clone();
+        let mut venue = market_driven_venue(&config, venue_options, this.instruments, restore)?;
+        if let Some(history) = market_history {
+            venue = history
+                .fill(venue, &listed, venue_clock())
+                .map_err(|error| {
+                    RustradeError::ExecutionBuilder(format!("paper venue {exchange}: {error}"))
+                })?;
+        }
         let market = paper_market(listed, feed, booked);
         let mock_exchange = MockExchange::new_market_driven(
             venue,

@@ -111,6 +111,30 @@ pub struct SimVenue {
     /// here, but setting it by hand changes only what that check expects, not what the venue
     /// holds: build from a [`SimStart`] instead.
     pub position_seeds: Option<Vec<PositionSeed>>,
+    /// What traded before the session, which [`venue`](Self::venue) has yet to count: see
+    /// [`SimVenueOptions::market_history`]. [`SimRunner::new`] and [`SimStepper::new`] have it
+    /// counted, as they know when the session starts, and leave `None` here.
+    pub market_history: Option<MarketHistory>,
+}
+
+/// `venues`, each having counted its [`market_history`](SimVenue::market_history), if it has one,
+/// as what traded before a session that starts at `start`, or why one cannot.
+pub(crate) fn with_histories_counted(
+    venues: FnvIndexMap<ExchangeIndex, SimVenue>,
+    start: Timestamp,
+) -> Result<FnvIndexMap<ExchangeIndex, SimVenue>, String> {
+    venues
+        .into_iter()
+        .map(|(index, mut slot)| {
+            if let Some(history) = slot.market_history.take() {
+                let exchange = slot.venue.exchange;
+                slot.venue = history
+                    .fill(slot.venue, &slot.indexer.map, start)
+                    .map_err(|error| format!("simulated venue {exchange}: {error}"))?;
+            }
+            Ok((index, slot))
+        })
+        .collect()
 }
 
 /// What a venue owes, erased to one type so differently-typed responses can share one queue.
@@ -1282,16 +1306,7 @@ where
     ) -> Result<Self, SimFault> {
         let time_engine_start = clock.time();
 
-        for slot in venues.values() {
-            slot.venue
-                .check_market_history(time_engine_start)
-                .map_err(|error| {
-                    SimFault(format!(
-                        "cannot start venue {}: {error}",
-                        slot.venue.exchange
-                    ))
-                })?;
-        }
+        let venues = with_histories_counted(venues, time_engine_start).map_err(SimFault)?;
 
         let seeding = venues
             .values()
@@ -6643,9 +6658,13 @@ mod tests {
             let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
             let history = MarketHistory::new(past(events));
             let options = SimVenueOptions::default().with_market_history(history);
-            builder::market_driven_venue(&impact_config(), options, &instruments, None)
+            let venues = SimExecutionBuilder::new(&instruments)
+                .add_venue_with_options(impact_config(), options)
                 .unwrap()
-                .snapshot()
+                .build()
+                .venues;
+            let venues = with_histories_counted(venues, at(0)).unwrap();
+            venues[0].venue.snapshot()
         };
         let mut backwards = before_the_start();
         backwards.reverse();
@@ -6679,14 +6698,17 @@ mod tests {
         });
         let history = MarketHistory::new([
             event(-2, trade(dec!(100))),
-            event(-1, quote),
+            event(-1, quote.clone()),
             event(-1, trade(dec!(101))),
         ]);
+        assert_eq!(history.len(), 2);
+        assert!(!history.is_empty());
+        assert!(MarketHistory::new([event(-1, quote)]).is_empty());
         assert_eq!(
-            format!("{history:?}").matches("Trade(MarketTrade").count(),
-            2
+            format!("{history:?}"),
+            "MarketHistory { len: 2, first: Some(1969-12-31T23:59:58Z), \
+             last: Some(1969-12-31T23:59:59Z) }"
         );
-        assert_eq!(format!("{history:?}").matches("PastTrading").count(), 2);
     }
 
     /// An order is matched against the venue feed at the feed's own instants, by bar or by trade,

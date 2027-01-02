@@ -1297,7 +1297,7 @@ fn a_liquidation_with_no_full_window_pays_no_impact_and_warns() {
     );
 }
 
-/// `venue`, given `history` of its one instrument.
+/// `venue`, given `history` of its one instrument, for a session that starts much later.
 fn given(
     venue: SimulatedVenue,
     history: impl IntoIterator<Item = (i64, MarketObservation)>,
@@ -1305,6 +1305,7 @@ fn given(
     let name = instrument_name();
     let history = history.into_iter();
     venue.with_market_history(
+        Timestamp::MAX,
         history.map(|(seconds, observation)| (&name, time(seconds), observation)),
     )
 }
@@ -1366,6 +1367,16 @@ fn trading_in_both_the_history_and_the_market_counts_once() {
     );
 }
 
+/// A bar told again says nothing new, and lacks nothing either.
+#[test]
+fn a_bar_told_again_is_not_reported_as_left_out() {
+    let mut venue = given(venue_of(&config()), minutes(0, &FULL[..2])).unwrap();
+    assert!(observe(&mut venue, bar("100", "102", "300"), 120).is_empty());
+    let reason = refusal(&buy(&mut venue, "1"));
+    assert!(reason.contains("has 120s in 2"), "{reason}");
+    assert!(!reason.contains("left out"), "{reason}");
+}
+
 #[test]
 fn too_short_a_history_leaves_the_rest_to_the_market() {
     let mut venue = given(venue_of(&config()), minutes(0, &FULL[..2])).unwrap();
@@ -1420,7 +1431,7 @@ fn history_is_counted_by_the_session_it_traded_in() {
         (&name, close, daily),
         (&name, close + MINUTE * 120, bar("100", "100", "10")),
     ];
-    let venue = venue.with_market_history(history).unwrap();
+    let venue = venue.with_market_history(Timestamp::MAX, history).unwrap();
     let steps = windows(&venue.snapshot()).1[0][1]["steps"].clone();
     let steps = steps.as_array().unwrap().iter();
     let covered: Vec<_> = steps.map(|step| step["covered"]["secs"].clone()).collect();
@@ -1455,12 +1466,16 @@ fn history_a_venue_cannot_use_is_refused() {
         given(venue_of(&without), []).unwrap_err(),
         MarketHistoryError::NoMarketImpact
     );
+    assert_eq!(
+        given(SimulatedVenue::new(&config(), spot_instruments()), []).unwrap_err(),
+        MarketHistoryError::NoMarketFeed
+    );
 
     let other = InstrumentNameExchange::new("other");
     let history = [(&other, time(60), bar("1", "1", "1"))];
     assert_eq!(
         venue_of(&config())
-            .with_market_history(history)
+            .with_market_history(Timestamp::MAX, history)
             .unwrap_err(),
         MarketHistoryError::UnknownInstrument(other)
     );
@@ -1486,8 +1501,11 @@ fn history_a_venue_cannot_use_is_refused() {
 #[test]
 fn history_must_end_before_the_session_starts() {
     let checked = |history: &[(i64, MarketObservation)]| {
-        let venue = given(venue_of(&config()), history.iter().copied()).unwrap();
-        venue.check_market_history(time(120))
+        let name = instrument_name();
+        let history = history.iter();
+        let history = history.map(|(seconds, observation)| (&name, time(*seconds), *observation));
+        let venue = venue_of(&config());
+        venue.with_market_history(time(120), history).map(drop)
     };
     let into = |seconds| {
         Err(MarketHistoryError::IntoSession {
@@ -1502,20 +1520,112 @@ fn history_must_end_before_the_session_starts() {
     assert_eq!(checked(&[(119, trade()), (120, bar())]), Ok(()));
     assert_eq!(checked(&[(60, bar()), (121, bar())]), into(121));
     assert_eq!(checked(&[(120, bar()), (120, trade())]), into(120));
-    assert_eq!(checked(&[(121, bar()), (130, trade())]), into(130));
-    // Neither kind hides the other, whichever is later.
-    assert_eq!(checked(&[(100, trade()), (130, bar())]), into(130));
+    // What a feed says beside a bar is part of it.
+    let both = bar().with_trade(trade().trade);
+    assert_eq!(checked(&[(120, both)]), Ok(()));
+    // A quote is no history, so it says nothing of when that ends.
+    assert_eq!(
+        checked(&[(130, MarketObservation::new(traded("1")))]),
+        Ok(())
+    );
+}
 
-    // Nor does one instrument's history that ends in time hide another's.
-    let (name, other) = (instrument_name(), InstrumentNameExchange::new("other"));
-    let mut instruments = spot_instruments();
-    instruments.insert(other.clone(), instruments[&name].clone());
-    let venue = SimulatedVenue::new_market_driven(&config(), instruments);
-    let history = [(&name, time(130), bar()), (&other, time(60), bar())];
-    let venue = venue.with_market_history(history).unwrap();
-    assert_eq!(venue.check_market_history(time(120)), into(130));
+/// A trade the step under way holds already is counted once: from the market after the history,
+/// from the history after a restore, and from the history given twice. Several at one instant are
+/// each their own.
+#[test]
+fn a_trade_in_both_the_history_and_the_market_counts_once() {
+    // Of four hours, so that the steps are a minute long and one holds every trade here.
+    let long = MarketImpactConfig::new(d("0.1"))
+        .and_then(|config| config.with_window(MINUTE * 240))
+        .unwrap();
+    let config = config().with_market_impact(long);
+    let trades = [(41, "4"), (42, "5"), (42, "6")].map(|(at, size)| (at, print("100", size)));
+    let counted = |venue: &SimulatedVenue| {
+        let volume = &windows(&venue.snapshot()).1[0][1]["trades"]["volume"];
+        d(volume.as_str().unwrap())
+    };
+    let observed = |mut venue: SimulatedVenue| {
+        for (seconds, observation) in trades {
+            assert!(observe(&mut venue, observation, seconds).is_empty());
+        }
+        venue
+    };
 
-    let mut without = config();
-    without.market_impact = None;
-    assert_eq!(venue_of(&without).check_market_history(time(0)), Ok(()));
+    let once = || given(venue_of(&config), trades).unwrap();
+    assert_eq!(counted(&once()), d("15"));
+    let twice = given(once(), trades).unwrap();
+    assert_eq!(counted(&twice), d("15"));
+    let mut handed_over = observed(once());
+    assert_eq!(counted(&handed_over), d("15"));
+    assert!(observe(&mut handed_over, print("100", "7"), 43).is_empty());
+    assert_eq!(counted(&handed_over), d("22"));
+
+    let snapshot = observed(venue_of(&config)).snapshot();
+    let restored = SimulatedVenue::from_snapshot(&config, spot_instruments(), snapshot).unwrap();
+    let missed = trades.into_iter().chain([(43, print("100", "7"))]);
+    let restored = given(restored, missed).unwrap();
+    assert_eq!(counted(&restored), d("22"));
+}
+
+/// A daily bar that an early close cut short covers the session it ended in, and not the night
+/// before: as the second of the market's bars, of a history's, and as the market's first after a
+/// history.
+#[test]
+fn a_daily_bar_cut_short_covers_its_session_after_a_history() {
+    let calendar = DailySession::new(
+        jiff::civil::time(9, 30, 0, 0),
+        jiff::civil::time(16, 0, 0, 0),
+        rustrade_instrument::zone::new_york().clone(),
+    )
+    .unwrap();
+    let sessions = SessionConfig::new(SessionCalendarConfig::Daily(calendar))
+        .with_when_closed(ClosedSessionPolicy::Hold);
+    let config = config().with_sessions(sessions);
+    let daily = bar("100", "100", "1000");
+    let day = daily.bar.unwrap().with_period(Duration::from_secs(86_400));
+    let daily = daily.with_bar(Some(day));
+    // Monday's close, and 13:00 on Tuesday.
+    let days = ["2023-11-13T21:00:00Z", "2023-11-14T18:00:00Z"]
+        .map(|ended| ended.parse::<Timestamp>().unwrap());
+    let name = instrument_name();
+    for in_history in 0..=2 {
+        let (history, market) = days.split_at(in_history);
+        let history = history.iter().map(|ended| (&name, *ended, daily));
+        let venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        let mut venue = venue.with_market_history(days[1], history).unwrap();
+        for ended in market {
+            assert!(venue.apply_market(&name, daily, *ended).is_empty());
+        }
+        let steps = windows(&venue.snapshot()).1[0][1]["steps"].clone();
+        let steps = steps.as_array().unwrap().iter();
+        let covered: Vec<_> = steps.map(|step| step["covered"]["secs"].clone()).collect();
+        assert_eq!(covered, [23_400, 12_600], "{in_history} in the history");
+    }
+}
+
+/// On a feed of bars and trades, an order held for the next bar is priced on what was counted at
+/// the last one. A history with nothing new for the window leaves that as it was.
+#[test]
+fn a_history_that_adds_nothing_leaves_what_a_held_order_is_priced_on() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let config = config().with_market_order_timing(timing);
+    let mut original = full(&config);
+    // Each closes the step of the one before it, so the window moves on from the last bar.
+    for seconds in [181, 182, 183] {
+        assert!(observe(&mut original, print("102", "50"), seconds).is_empty());
+    }
+    let restored = || {
+        let snapshot = original.snapshot();
+        SimulatedVenue::from_snapshot(&config, spot_instruments(), snapshot).unwrap()
+    };
+    let at_bar = |venue: &SimulatedVenue| windows(&venue.snapshot()).1[0][1]["at_bar"].clone();
+    let before = at_bar(&restored());
+
+    let known = minutes(0, &FULL);
+    let known = known.into_iter().chain([(183, print("102", "50"))]);
+    let venue = given(restored(), known).unwrap();
+    assert_eq!(at_bar(&venue), before);
+    let venue = given(restored(), [(184, print("102", "50"))]).unwrap();
+    assert_ne!(at_bar(&venue), before);
 }
