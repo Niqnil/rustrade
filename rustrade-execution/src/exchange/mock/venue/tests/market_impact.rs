@@ -400,6 +400,29 @@ fn an_order_held_for_the_next_bar_is_priced_on_the_window_before_it() {
     assert_near(trades[0].price, "91.167883");
 }
 
+/// As the market order below it, for a limit order that waits for a fresh bar and takes at its
+/// open.
+#[test]
+fn a_limit_order_held_for_the_next_bar_is_not_priced_on_the_trades_within_it() {
+    let timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    let max_age = Duration::from_secs(90);
+    let config = config()
+        .with_market_order_timing(timing)
+        .with_stale_market(StaleMarketPolicy::Wait { max_age });
+    let mut venue = full(&config);
+    advance(&mut venue, time(600));
+    rested_open(&venue.open_order(limit_request("held", Side::Buy, "5000", "150", gtc())));
+    for nth in 0..5 {
+        // Traded, but of no fresh market, so the order waits on.
+        let trade = print("102", "10000").with_fresh(false);
+        assert!(observe(&mut venue, trade, 610 + nth).is_empty());
+    }
+    let events = observe(&mut venue, bar("102", "102", "10"), 660);
+    let trades = trades_in(&events);
+    assert_eq!(trades[0].quantity, d("100"));
+    assert_near(trades[0].price, "102.215035");
+}
+
 /// A bar may open before every trade told since the last one, so none of them prices an order held
 /// for it, whether the venue was restored in between or not.
 #[test]
@@ -1015,9 +1038,9 @@ fn bars_shorter_than_a_step_are_joined() {
     assert!(price(1) > d("100"));
 }
 
-/// A stock account that falls short is sold out of as a taker of the size it must sell.
-#[test]
-fn a_margin_call_pays_the_impact() {
+/// The bars of a minute after 300 shares of stock were bought at 100 for 10,000 and a loan, and
+/// what the venue then sells of them to end a margin call.
+fn sold_on_margin(bars: &[(&str, &str, &str)]) -> (Decimal, Decimal) {
     use super::{
         options::{option_name, spy_name, trades},
         us_equity::{config_with, finra, instruments},
@@ -1031,24 +1054,50 @@ fn a_margin_call_pays_the_impact() {
         config_with("10000", finra().with_enforcement(enforcement)).with_market_impact(impact());
     let mut venue = SimulatedVenue::new_market_driven(&config, instruments());
     advance(&mut venue, time(0));
-    let mut stock = |observation, seconds| {
-        let _ = venue.apply_market(&option_name(), MarketObservation::new(traded("5")), time(0));
-        venue.apply_market(&spy_name(), observation, time(seconds))
-    };
+    let _ = venue.apply_market(&option_name(), MarketObservation::new(traded("5")), time(0));
     for nth in 1..=3 {
-        assert!(stock(bar("100", "100", "1600"), nth * 60).is_empty());
+        let quiet = bar("100", "100", "1600");
+        assert!(
+            venue
+                .apply_market(&spy_name(), quiet, time(nth * 60))
+                .is_empty()
+        );
     }
     let bought = venue.open_order(request(spy_name(), Side::Buy, "300", None));
     assert_eq!(filled_trade(&bought).price, d("100"));
-    let events = venue.apply_market(&spy_name(), bar("100", "80", "1600"), time(240));
-    let sold = trades(&events);
-    assert_eq!(sold[0].origin, TradeOrigin::Liquidation);
+
+    let mut sold = None;
+    for (nth, (open, close, volume)) in (4..).zip(bars) {
+        assert_eq!(sold, None);
+        let events = venue.apply_market(&spy_name(), bar(open, close, volume), time(nth * 60));
+        if let Some(trade) = trades(&events).first() {
+            assert_eq!(trade.origin, TradeOrigin::Liquidation);
+            assert_eq!(taken(&venue, 0).1, trade.quantity);
+            sold = Some((trade.quantity, trade.price));
+        }
+    }
+    sold.unwrap()
+}
+
+/// A stock account that falls short is sold out of as a taker of the size it must sell.
+#[test]
+fn a_margin_call_pays_the_impact() {
+    let (quantity, price) = sold_on_margin(&[("100", "80", "1600")]);
     // 2,000 short, and a share frees 20. At a volatility of 20% in 4,800 traded, 104 shares would
     // cost more than the 80 to spare, though not at the price of the 100 that free the 2,000. So
     // 105 are sold, and priced as 105.
-    assert_eq!(sold[0].quantity, d("105"));
-    assert_near(sold[0].price, "79.218891");
-    assert_eq!(taken(&venue, 0), (d("300"), d("105")));
+    assert_eq!(quantity, d("105"));
+    assert_near(price, "79.218891");
+}
+
+/// So little trades that selling half of the position would lose more than it frees, and yet a few
+/// shares end a shortfall of 87.5. One no quantity ends takes all of it.
+#[test]
+fn a_margin_call_sells_what_ends_it_however_much_more_would_cost() {
+    let swings = [("100", "200", "30"), ("200", "100", "30")];
+    let sold = |last| sold_on_margin(&[swings[0], swings[1], last]);
+    assert_eq!(sold(("100", "88.5", "30")).0, d("7"));
+    assert_eq!(sold(("100", "70", "30")).0, d("300"));
 }
 
 #[test]
