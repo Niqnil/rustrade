@@ -447,8 +447,8 @@ where
 /// matched against all of it.
 ///
 /// Returns [`RustradeError::ExecutionBuilder`] when a simulated venue cannot be built, and when its
-/// [market history](SimVenueOptions::with_market_history) does not end before the run's first
-/// event.
+/// [market history](SimVenueOptions::with_market_history) has a bar that ended after the run's
+/// first event, or a trade at it or later.
 ///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are

@@ -77,10 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     counts towards the volatility.
   - **To trade from the first instant, give the venue what traded before it:**
     `SimVenueOptions::with_market_history` takes a `MarketHistory` of past bars or trades, in a
-    backtest, a `SimStepper` and paper trading alike. It fills the window and nothing else. A
-    history that goes on past the start is refused, and trading it shares with the first live bars
-    or trades counts once. A driver of its own calls `SimulatedVenue::with_market_history`.
-    **Breaking** only if you build a `SimVenue` yourself: it gains the field `market_history`.
+    backtest, a `SimStepper` and paper trading alike. It fills the window and nothing else. A bar
+    that ended after the start, or a trade at it or later, is refused, and trading the history
+    shares with the first live bars or trades counts once. A driver of its own calls
+    `SimulatedVenue::with_market_history`. **Breaking** only if you build a `SimVenue` or take one
+    apart yourself: it gains the field `market_history`.
   - It needs each bar's period and volume, or each trade's size, in the unit orders are sized in.
     Where the feed gives a book's size, that still decides the fill, at no impact.
   - Liquidations pay it, and are not held to the largest share.

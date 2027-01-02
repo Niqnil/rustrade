@@ -852,8 +852,8 @@ where
     ///
     /// # Panics
     /// Panics if a venue's initial snapshot references an asset or instrument absent from that
-    /// venue's own index — see the type-level `# Panics` — and if a venue's [`MarketHistory`] goes
-    /// on past `clock`'s instant.
+    /// venue's own index — see the type-level `# Panics` — and if a venue's [`MarketHistory`] has
+    /// a bar that ended after `clock`'s instant, or a trade at it or later.
     pub fn new(
         venues: FnvIndexMap<ExchangeIndex, SimVenue>,
         source: Source,

@@ -58,8 +58,8 @@ pub(super) struct Impact {
     /// How many of the venue's own trades paid no impact because their window was not full. What
     /// its warning is rate-limited by. Not part of a snapshot.
     unmeasured: Throttled,
-    /// The last trade of the history given for an instrument: one from the market up to then is in
-    /// the history. Not part of a snapshot.
+    /// For an instrument given a history, the latest trade of it, or of the window before it. One
+    /// told up to then is counted already. Not part of a snapshot.
     history_trades: FnvHashMap<InstrumentNameExchange, Timestamp>,
 }
 
@@ -317,7 +317,12 @@ impl Impact {
 
     /// Takes the trades of `instrument` up to `time` as counted, whatever delivers them again.
     fn trades_counted_to(&mut self, instrument: &InstrumentNameExchange, time: Timestamp) {
-        self.history_trades.insert(instrument.clone(), time);
+        let counted = self
+            .history_trades
+            .entry(instrument.clone())
+            .or_insert(time);
+        // A history may end before the one given before it, or before what a restored window holds.
+        *counted = time.max(*counted);
     }
 
     /// Remembers what `instrument`'s window counts now as what it did at the last bar.
@@ -975,7 +980,7 @@ impl SimulatedVenue {
     ///   such as the time the venue was down, and nothing from before that.
     ///
     /// # Caller obligations
-    /// - Give the instant the session starts at, which a later observation is not before.
+    /// - Give the instant the session starts at.
     /// - Call it after [`with_session_calendar`](Self::with_session_calendar), if that is called:
     ///   what trades in a closed session is not counted, and a daily bar covers its session.
     /// - Give prices and volumes on the scale the instrument trades at when the session starts:

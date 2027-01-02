@@ -293,7 +293,8 @@ where
     /// # Errors
     /// [`SimStepError::Misconfigured`] if a venue's opening account references an asset or
     /// instrument absent from that venue's own index, or if its
-    /// [`MarketHistory`](super::MarketHistory) goes on past `clock`'s instant.
+    /// [`MarketHistory`](super::MarketHistory) has a bar that ended after `clock`'s instant, or a
+    /// trade at it or later.
     pub fn new(
         venues: FnvIndexMap<ExchangeIndex, SimVenue>,
         clock: HistoricalClock,

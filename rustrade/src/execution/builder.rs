@@ -241,8 +241,8 @@ impl<'a> ExecutionBuilder<'a> {
     ///   or one [`SimulatedVenue::from_snapshot`](rustrade_execution::exchange::mock::SimulatedVenue::from_snapshot)
     ///   refuses.
     /// - a latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
-    /// - `options` carry a [`MarketHistory`](crate::execution::sim::MarketHistory) that goes on
-    ///   past `clock`'s instant, as one with the bar still under way does.
+    /// - `options` carry a [`MarketHistory`](crate::execution::sim::MarketHistory) with a bar that
+    ///   ended after `clock`'s instant, as the bar still under way does, or a trade at it or later.
     ///
     /// Any of [`add_mock`](Self::add_mock)'s and
     /// [`SimExecutionBuilder::add_venue_with_options`]'s errors apply too, among them

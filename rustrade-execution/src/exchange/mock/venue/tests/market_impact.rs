@@ -1556,6 +1556,8 @@ fn a_trade_in_both_the_history_and_the_market_counts_once() {
     assert_eq!(counted(&once()), d("15"));
     let twice = given(once(), trades).unwrap();
     assert_eq!(counted(&twice), d("15"));
+    let shorter = given(given(venue_of(&config), trades).unwrap(), [trades[0]]).unwrap();
+    assert_eq!(counted(&observed(shorter)), d("15"));
     let mut handed_over = observed(once());
     assert_eq!(counted(&handed_over), d("15"));
     assert!(observe(&mut handed_over, print("100", "7"), 43).is_empty());
@@ -1566,6 +1568,40 @@ fn a_trade_in_both_the_history_and_the_market_counts_once() {
     let missed = trades.into_iter().chain([(43, print("100", "7"))]);
     let restored = given(restored, missed).unwrap();
     assert_eq!(counted(&restored), d("22"));
+}
+
+/// Each instrument's history is its own: in order of its own time, and holding its own trades.
+#[test]
+fn each_instruments_history_is_its_own() {
+    let (name, other) = (instrument_name(), InstrumentNameExchange::new("other"));
+    let mut instruments = spot_instruments();
+    instruments.insert(other.clone(), instruments[&name].clone());
+    let venue = SimulatedVenue::new_market_driven(&config(), instruments);
+    let history = [
+        (&name, time(100), print("100", "4")),
+        (&other, time(60), print("100", "5")),
+    ];
+    let venue = venue.with_market_history(Timestamp::MAX, history);
+    let mut venue = venue.unwrap();
+    // After its own history, and before the end of the first's.
+    let events = venue.apply_market(&other, print("100", "7"), time(61));
+    assert!(events.is_empty());
+    assert!(observe(&mut venue, print("100", "4"), 100).is_empty());
+
+    let (_, windows) = windows(&venue.snapshot());
+    let traded = |instrument: &InstrumentNameExchange| {
+        let mut windows = windows.iter();
+        let window = windows.find(|window| window[0] == instrument.name().as_str());
+        let window = &window.unwrap()[1];
+        let steps = window["steps"].as_array().unwrap().iter();
+        let building = window.get("building");
+        let trades = window.get("trades");
+        let parts = steps.chain(building).chain(trades);
+        parts
+            .map(|part| d(part["volume"].as_str().unwrap()))
+            .sum::<Decimal>()
+    };
+    assert_eq!((traded(&name), traded(&other)), (d("4"), d("12")));
 }
 
 /// A daily bar that an early close cut short covers the session it ended in, and not the night
