@@ -44,8 +44,10 @@ const THIN: f64 = 1.3;
 const CRISP: &str = " shape-rendering=\"crispEdges\"";
 /// How far apart two markers of one bar are.
 const MARK: f64 = 9.0;
-/// How high the solid edge of a band is.
+/// How high the solid edge of a band is, and the least it is wide, to be seen however short the
+/// outage.
 const EDGE: f64 = 3.0;
+const LEAST_EDGE: f64 = 4.0;
 
 /// The colours of a theme.
 struct Palette {
@@ -666,7 +668,7 @@ impl<'a> Drawing<'a> {
             for (first, last) in places {
                 let half = self.step / 2.0;
                 let (left, right) = (self.x(*first) - half, self.x(*last) + half);
-                let wide = (right - left).max(1.0);
+                let (wide, middle) = (right - left, left.midpoint(right));
                 for frame in &self.frames {
                     let (top, tall) = (frame.plot, frame.height);
                     write!(tint, "M{left:.2} {top:.1}h{wide:.2}v{tall:.1}h-{wide:.2}z")?;
@@ -674,7 +676,8 @@ impl<'a> Drawing<'a> {
                         Cause::Prices => top,
                         _ => top + tall - EDGE,
                     };
-                    write!(edge, "M{left:.2} {top:.1}h{wide:.2}v{EDGE}h-{wide:.2}z")?;
+                    let (from, wide) = (left.min(middle - LEAST_EDGE / 2.0), wide.max(LEAST_EDGE));
+                    write!(edge, "M{from:.2} {top:.1}h{wide:.2}v{EDGE}h-{wide:.2}z")?;
                 }
             }
             let colour = self.palette.of_cause(*cause);

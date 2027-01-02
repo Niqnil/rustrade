@@ -347,7 +347,7 @@ fn an_image_of_a_range_has_the_outages_in_it() {
     assert!(!image::says(&svg, DIFFERED));
 }
 
-/// An outage of one bar among thousands is as wide as the bars merged with it, not lost.
+/// An outage of one bar among thousands has an edge wider than the bars merged with it, to be seen.
 #[test]
 fn a_short_outage_shows_however_many_bars_are_merged() {
     let marks = [(700, down(0, "MarketData")), (700, up(0, "MarketData"))];
@@ -358,7 +358,14 @@ fn a_short_outage_shows_however_many_bars_are_merged() {
         .to_svg(View::Instrument(AAA), &ImageOptions::default())
         .unwrap();
     let (left, right) = bands(&svg, PRICES)[0];
-    assert!(right - left >= 1.0, "{left} to {right}");
+    assert!(image::near(right - left, 4.0), "{left} to {right}");
+    // Bar 700 of 5,000, over the width of a panel.
+    let (_, end) = image::panels(&svg)[0];
+    let middle = 12.0 + (end - 12.0) * 700.0 / 5_000.0;
+    assert!(
+        (left.midpoint(right) - middle).abs() < 4.0,
+        "{left} to {right}"
+    );
 }
 
 /// Many differences found at one place of an image have one marker.

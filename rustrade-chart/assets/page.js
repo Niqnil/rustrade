@@ -9,7 +9,7 @@
   const key = document.getElementById('key');
   const dark = window.matchMedia('(prefers-color-scheme: dark)');
   const UP = '#26a69a', DOWN = '#ef5350', FLIP = '#ab47bc', FALL = '#e57373', LINES = ['#2962ff', '#ff9800', '#9c27b0', '#009688', '#795548'];
-  const MOST_IN_TIP = 12, REACH = 6, MOST_PLACES = 15, TINT = 0.16, EDGE = 3;
+  const MOST_IN_TIP = 12, REACH = 6, MOST_PLACES = 15, TINT = 0.16, EDGE = 3, LEAST_EDGE = 4;
   let chart = null, asked = 0;
 
   // The JSON of a view's data.
@@ -81,7 +81,9 @@
             context.fillRect(start, 0, end - start, bitmapSize.height);
             context.globalAlpha = 1;
             const edge = Math.round(EDGE * down);
-            context.fillRect(start, cause === 'prices' ? 0 : bitmapSize.height - edge, end - start, edge);
+            // Wide enough to see, however short the outage.
+            const more = Math.max(0, Math.round((LEAST_EDGE * across - (end - start)) / 2));
+            context.fillRect(start - more, cause === 'prices' ? 0 : bitmapSize.height - edge, end - start + 2 * more, edge);
           } else {
             const middle = Math.round((left + right) / 2 * across), wing = 4 * across, top = 4 * down;
             if (middle <= done || middle < -wing || middle > bitmapSize.width + wing) continue;
